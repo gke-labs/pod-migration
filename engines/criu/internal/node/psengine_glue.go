@@ -203,11 +203,10 @@ func (r *Node) PSEngineRestore(ctx context.Context, in PSEngineRestoreInputs) (i
 		ImageName:     in.ImageName,
 	})
 	if err != nil {
-		msg := err.Error()
 		if out != nil && len(out.Notes) > 0 {
-			msg += " | " + truncate(joinNotes(out.Notes), 1500)
+			return 0, 0, fmt.Errorf("%w | %s", err, truncate(joinNotes(out.Notes), 1500))
 		}
-		return 0, 0, fmt.Errorf("%s", msg)
+		return 0, 0, err
 	}
 	return out.Pid, out.DurationMs, nil
 }
