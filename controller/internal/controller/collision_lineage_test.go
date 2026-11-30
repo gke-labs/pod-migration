@@ -2321,10 +2321,12 @@ func TestCollisionResolution_ContenderLoop_SecondaryContenderForbiddenSkipped(t 
 		},
 	}
 
-	// pod2: competing contender assigned to same PMJ, but its owner Get returns 403 Forbidden
+	// pod2: competing contender assigned to same PMJ, but its owner Get returns 403 Forbidden.
+	// Named "sample-ray-a-worker-002" so it lexicographically precedes pod1 ("sample-ray-head-001");
+	// this proves that skipping pod2 (rather than sorting order) is what allows pod1 to win.
 	pod2 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "sample-ray-worker-002",
+			Name:      "sample-ray-a-worker-002",
 			Namespace: "default",
 			UID:       "pod2-uid",
 			Labels: map[string]string{

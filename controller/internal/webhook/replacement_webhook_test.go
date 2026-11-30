@@ -1611,3 +1611,147 @@ func TestPodGateInjector_APIReaderFallback_ReusesClientParentResolution(t *testi
 		t.Fatalf("Expected 0 ReplicaSet GET calls via APIReader (parent workload must be reused from Client resolution), got %d", apiReaderRSGetCount)
 	}
 }
+
+func TestPodGateInjector_OperatorOwned_APIReaderFallback_OwnerForbidden_ScrubsAndBypassesColdStart(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	podName := "custom-op-pod"
+	gvisorClass := "gvisor"
+	isController := true
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      podName,
+			Labels: map[string]string{
+				"pod-migration.gke.io/enabled": "true",
+			},
+			Annotations: map[string]string{
+				util.AnnotationAssignedPMJ:    "stale-pmj",
+				engine.CRIUInjectedAnnotation: "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "custom.io/v1",
+					Kind:       "CustomCR",
+					Name:       "sample-custom",
+					UID:        "custom-uid-123",
+					Controller: &isController,
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorClass,
+		},
+	}
+
+	rawPod, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatalf("Failed to marshal pod: %v", err)
+	}
+
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Name:      podName,
+			Namespace: namespace,
+			Object: runtime.RawExtension{
+				Raw: rawPod,
+			},
+		},
+	}
+
+	// Bare PMJ in APIReader that would match pod.Name if owner unreadability is not enforced
+	barePMJ := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "bare-pmj-match",
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef:       corev1.LocalObjectReference{Name: podName},
+			TargetPodUID: "uid-old",
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase: pmv1alpha1.PodMigrationJobPhaseEvicting,
+		},
+	}
+
+	// Client returns NotFound for the custom owner (simulating cache miss / deleted / un-synced cache)
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&pmv1alpha1.PodMigrationJob{}, util.PMJParentKeyIndexKey, util.PMJParentKeyIndexValue).
+		WithIndex(&corev1.Pod{}, util.PodAssignedPMJIndexKey, util.PodAssignedPMJIndexValue).
+		WithObjects(pod).
+		Build()
+	cl := interceptor.NewClient(baseClient, interceptor.Funcs{
+		Get: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Name == "sample-custom" {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "custom.io", Resource: "customcrs"}, key.Name)
+			}
+			return client.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	// APIReader returns 403 Forbidden on the live lookup of the custom owner, and has barePMJ
+	baseAPIReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&pmv1alpha1.PodMigrationJob{}, util.PMJParentKeyIndexKey, util.PMJParentKeyIndexValue).
+		WithIndex(&corev1.Pod{}, util.PodAssignedPMJIndexKey, util.PodAssignedPMJIndexValue).
+		WithObjects(pod, barePMJ).
+		Build()
+	trackedAPIReader := interceptor.NewClient(baseAPIReader, interceptor.Funcs{
+		Get: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Name == "sample-custom" {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "custom.io", Resource: "customcrs"}, key.Name, nil)
+			}
+			return client.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	handler := &PodGateInjector{
+		Client:    cl,
+		APIReader: trackedAPIReader,
+	}
+	_ = handler.InjectDecoder(admission.NewDecoder(scheme))
+
+	resp := handler.Handle(context.Background(), req)
+	if !resp.Allowed {
+		t.Fatalf("Expected allowed, got denied: %v", resp.Result)
+	}
+
+	// Gate must NOT be added (must not match barePMJ when owner read is Forbidden on live APIReader)
+	for _, patch := range resp.Patches {
+		if patch.Path == "/spec/schedulingGates" || patch.Path == "/spec/schedulingGates/-" {
+			t.Fatalf("Expected NO scheduling gate injected when live owner read is Forbidden, but got patch: %+v", patch)
+		}
+	}
+
+	hasColdStartBypass := false
+	scrubbedAssignedPMJ := false
+	for _, patch := range resp.Patches {
+		if patch.Path == "/metadata/annotations" {
+			if valMap, ok := patch.Value.(map[string]interface{}); ok {
+				if val, exists := valMap["podsnapshot.gke.io/ps-name"]; exists && val == "" {
+					hasColdStartBypass = true
+				}
+				if _, exists := valMap[util.AnnotationAssignedPMJ]; !exists {
+					scrubbedAssignedPMJ = true
+				}
+			}
+		} else if patch.Path == "/metadata/annotations/podsnapshot.gke.io~1ps-name" && patch.Value == "" {
+			hasColdStartBypass = true
+		} else if patch.Operation == "remove" && patch.Path == "/metadata/annotations/pod-migration.gke.io~1assigned-pmj" {
+			scrubbedAssignedPMJ = true
+		}
+	}
+
+	if !hasColdStartBypass {
+		t.Errorf("Expected cold start bypass annotation podsnapshot.gke.io/ps-name: \"\" in patches, got %+v", resp.Patches)
+	}
+	if !scrubbedAssignedPMJ {
+		t.Errorf("Expected assigned-pmj annotation to be scrubbed, got patches: %+v", resp.Patches)
+	}
+}

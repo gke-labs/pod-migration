@@ -364,7 +364,7 @@ If a pod is owned by a custom operator CRD that the controller does not have RBA
 
 ### Granting RBAC for Custom Operators
 
-To enable live migration for pods managed by other custom operators, grant the controller ServiceAccount (`pod-migration-controller-manager` in the installation namespace) `get` access on the custom resource:
+To enable live migration for pods managed by other custom operators, grant the controller ServiceAccount (`pod-migration-controller` in the installation namespace) `get` access on the custom resource:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -386,7 +386,7 @@ roleRef:
   name: pod-migration-custom-operators
 subjects:
   - kind: ServiceAccount
-    name: pod-migration-controller-manager
+    name: pod-migration-controller
     namespace: pod-migration-system
 ```
 

@@ -176,10 +176,11 @@ func TestScale100PodConcurrentDrain(t *testing.T) {
 		maxHeapIncreaseBytes   = int64(32 * 1024 * 1024)
 	)
 	// Uncached API Reader ceilings:
-	// In this 100-pod concurrent drain fixture, exactly 200 uncached GETs are executed:
-	// 1. 100 PodSnapshot GETs from PodMigrationJobReconciler verifying durable snapshot
-	//    readiness directly via APIReader before entering Restoring phase.
-	// 2. 100 ReplicaSet GETs from PodGateReconciler invoking ResolveCollision -> ResolveParentWorkload
+	// In this 100-pod concurrent drain fixture, exactly 200 uncached GETs are executed,
+	// all originating from PodGateReconciler:
+	// 1. 100 PodSnapshot reads via snapshot.PodSnapshotUnrestorable at pod_gate_controller.go:400
+	//    verifying durable snapshot readiness directly via APIReader before releasing the gate in Restoring phase.
+	// 2. 100 ReplicaSet GETs via ResolveCollision -> ResolveParentWorkload
 	//    to verify workload lineage directly via APIReader for each gated replacement pod.
 	// We budget ReplicaSet and PodSnapshot GETs separately at podCount + 10 so neither
 	// lineage nor snapshot verification costs can silently grow.
