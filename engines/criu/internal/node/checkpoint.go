@@ -23,11 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
 
 // ErrContainerdCachedCRIU indicates that containerd ran a CheckpointContainer call before
@@ -135,20 +138,83 @@ func (k *kubeletCheckpoint) checkpoint(ctx context.Context, ns, pod, container s
 	return res, nil
 }
 
+const (
+	// DefaultCheckpointMaxEntries is the maximum number of tar entries allowed
+	// in checkpoint.tar (C10 R6).
+	DefaultCheckpointMaxEntries = 4096
+	// DefaultCheckpointMaxBytes is the maximum total unpacked payload bytes
+	// allowed in checkpoint.tar (C10 R6), shared with the download cap.
+	DefaultCheckpointMaxBytes = contract.MaxCheckpointTarBytes
+
+	// checkpointTarOverheadPerEntry bounds raw tar framing (headers, PAX
+	// records, 512-byte padding) per entry so a crafted tar with oversized
+	// extended headers cannot bypass the payload byte cap.
+	checkpointTarOverheadPerEntry int64 = 64 << 10
+)
+
+// Package-level unpack limits that unit tests may override with small values.
+var (
+	checkpointMaxEntries = DefaultCheckpointMaxEntries
+	checkpointMaxBytes   = DefaultCheckpointMaxBytes
+)
+
+// maxBytesReader wraps r and fails closed with contract.ErrArchiveRejected once
+// more than max bytes have been read from it.
+type maxBytesReader struct {
+	r    io.Reader
+	n    int64
+	max  int64
+	name string
+}
+
+func (m *maxBytesReader) Read(p []byte) (int, error) {
+	if m.max < 0 || m.n > m.max {
+		return 0, fmt.Errorf("%w: %s exceeds %d bytes", contract.ErrArchiveRejected, m.name, m.max)
+	}
+	rem := m.max - m.n
+	if rem < math.MaxInt64 && int64(len(p)) > rem+1 {
+		p = p[:rem+1]
+	}
+	n, err := m.r.Read(p)
+	m.n += int64(n)
+	if m.n > m.max {
+		return 0, fmt.Errorf("%w: %s exceeds %d bytes", contract.ErrArchiveRejected, m.name, m.max)
+	}
+	return n, err
+}
+
+func rawTarReadLimit(maxBytes int64, maxEntries int) int64 {
+	if maxBytes < 0 {
+		return 0
+	}
+	entries := int64(maxEntries)
+	if entries < 0 {
+		entries = 0
+	}
+	overhead := (entries + 2) * checkpointTarOverheadPerEntry
+	if maxBytes > math.MaxInt64-overhead {
+		return math.MaxInt64
+	}
+	return maxBytes + overhead
+}
+
 func checkSafeTarHeader(hdr *tar.Header) error {
 	name := filepath.Clean(hdr.Name)
 	if strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
-		return fmt.Errorf("checkpoint tar has unsafe path %q", hdr.Name)
+		return fmt.Errorf("%w: checkpoint tar has unsafe path %q", contract.ErrArchiveRejected, hdr.Name)
 	}
 	if hdr.Typeflag == tar.TypeGNUSparse {
-		return fmt.Errorf("sparse tar entry %q not supported", hdr.Name)
+		return fmt.Errorf("%w: sparse tar entry %q not supported", contract.ErrArchiveRejected, hdr.Name)
 	}
 	if hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg {
-		return fmt.Errorf("unsupported tar entry type: %v", hdr.Typeflag)
+		return fmt.Errorf("%w: unsupported tar entry type %q for %q", contract.ErrArchiveRejected, hdr.Typeflag, hdr.Name)
+	}
+	if hdr.Typeflag == tar.TypeReg && name == "." {
+		return fmt.Errorf("%w: checkpoint tar has unsafe path %q", contract.ErrArchiveRejected, hdr.Name)
 	}
 	for k := range hdr.PAXRecords {
 		if strings.HasPrefix(k, "GNU.sparse.") || k == "GNU.sparse" {
-			return fmt.Errorf("PAX sparse tar entry %q not supported", hdr.Name)
+			return fmt.Errorf("%w: PAX sparse tar entry %q not supported", contract.ErrArchiveRejected, hdr.Name)
 		}
 	}
 	return nil
@@ -162,24 +228,41 @@ func validateCheckpointTarFile(tarPath string) error {
 		return err
 	}
 	defer f.Close()
+	maxEntries := checkpointMaxEntries
+	maxBytes := checkpointMaxBytes
 	var entries []string
-	tr := tar.NewReader(io.LimitReader(f, 8<<30))
+	tr := tar.NewReader(&maxBytesReader{
+		r:    f,
+		max:  rawTarReadLimit(maxBytes, maxEntries),
+		name: "checkpoint archive stream",
+	})
 	var entryCount int
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
-		entryCount++
-		if entryCount > 4096 {
-			return fmt.Errorf("tar file has more than 4096 entries")
-		}
 		if err != nil {
-			return fmt.Errorf("read checkpoint tar: %w", err)
+			if errors.Is(err, contract.ErrArchiveRejected) {
+				return err
+			}
+			return fmt.Errorf("%w: read checkpoint tar: %w", contract.ErrArchiveRejected, err)
+		}
+		entryCount++
+		if entryCount > maxEntries {
+			return fmt.Errorf("%w: checkpoint archive has more than %d entries", contract.ErrArchiveRejected, maxEntries)
 		}
 		if err := checkSafeTarHeader(hdr); err != nil {
 			return err
 		}
+		if hdr.Size < 0 {
+			return fmt.Errorf("%w: checkpoint archive entry %q has negative size %d", contract.ErrArchiveRejected, hdr.Name, hdr.Size)
+		}
+		if hdr.Size > maxBytes-totalBytes {
+			return fmt.Errorf("%w: checkpoint archive exceeds %d bytes", contract.ErrArchiveRejected, maxBytes)
+		}
+		totalBytes += hdr.Size
 		entries = append(entries, hdr.Name)
 	}
 	return ValidateCheckpointTar(entries)
@@ -194,24 +277,41 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 	}
 	defer f.Close()
 
+	maxEntries := checkpointMaxEntries
+	maxBytes := checkpointMaxBytes
 	var entries []string
-	tr := tar.NewReader(io.LimitReader(f, 8<<30))
+	tr := tar.NewReader(&maxBytesReader{
+		r:    f,
+		max:  rawTarReadLimit(maxBytes, maxEntries),
+		name: "checkpoint archive stream",
+	})
 	var entryCount int
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
-		entryCount++
-		if entryCount > 4096 {
-			return entries, fmt.Errorf("tar file has more than 4096 entries")
-		}
 		if err != nil {
-			return entries, fmt.Errorf("read checkpoint tar: %w", err)
+			if errors.Is(err, contract.ErrArchiveRejected) {
+				return entries, err
+			}
+			return entries, fmt.Errorf("%w: read checkpoint tar: %w", contract.ErrArchiveRejected, err)
+		}
+		entryCount++
+		if entryCount > maxEntries {
+			return entries, fmt.Errorf("%w: checkpoint archive has more than %d entries", contract.ErrArchiveRejected, maxEntries)
 		}
 		if err := checkSafeTarHeader(hdr); err != nil {
 			return entries, err
 		}
+		if hdr.Size < 0 {
+			return entries, fmt.Errorf("%w: checkpoint archive entry %q has negative size %d", contract.ErrArchiveRejected, hdr.Name, hdr.Size)
+		}
+		if hdr.Size > maxBytes-totalBytes {
+			return entries, fmt.Errorf("%w: checkpoint archive exceeds %d bytes", contract.ErrArchiveRejected, maxBytes)
+		}
+		totalBytes += hdr.Size
 		name := filepath.Clean(hdr.Name)
 		entries = append(entries, hdr.Name)
 		target := filepath.Join(dst, name)
@@ -229,10 +329,18 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 				return entries, err
 			}
 			if _, err := io.Copy(w, tr); err != nil {
-				w.Close()
+				_ = w.Close()
+				if errors.Is(err, contract.ErrArchiveRejected) {
+					return entries, err
+				}
+				if errors.Is(err, io.ErrUnexpectedEOF) {
+					return entries, fmt.Errorf("%w: read checkpoint tar entry %q: %w", contract.ErrArchiveRejected, hdr.Name, err)
+				}
 				return entries, err
 			}
-			w.Close()
+			if err := w.Close(); err != nil {
+				return entries, err
+			}
 		}
 	}
 	if err := ValidateCheckpointTar(entries); err != nil {

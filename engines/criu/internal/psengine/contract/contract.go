@@ -28,6 +28,7 @@ package contract
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -158,8 +159,21 @@ const (
 	// admission policy on the reason annotation doesn't list values, so a
 	// new code needs no policy change.
 	RestoreReasonIncompatibleNode = "RestoreIncompatibleNode"
+	// RestoreReasonArchiveRejected: the archive exceeded a download, unpack or
+	// rootfs-diff byte or entry limit, contained a disallowed entry (unsafe
+	// path, non-directory/regular entry in checkpoint.tar, block/char device in
+	// rootfs-diff.tar, or sparse entry), or checkpoint.tar was unreadable or
+	// missing required files (C10 R6). Truncated or corrupt rootfs-diff.tar
+	// streams and other malformed-archive errors still report
+	// RestoreReasonFailed.
+	RestoreReasonArchiveRejected = "ArchiveRejected"
 	// RestoreReasonFailed: any other failure.
 	RestoreReasonFailed = "RestoreFailed"
+
+	// MaxCheckpointTarBytes is the maximum size of checkpoint.tar (8 GiB),
+	// enforced on checkpoint upload, restore download, and archive unpack
+	// (C10 R6).
+	MaxCheckpointTarBytes int64 = 8 << 30
 
 	// AnnotationSnapshot records the snapshot name restored into the pod, stamped
 	// by the node agent upon successful restore. Unlike */ps-name, which CompleteRestore
@@ -168,6 +182,12 @@ const (
 	// belong to this pod.
 	AnnotationSnapshot = "pod-migrate.io/psengine-snapshot"
 )
+
+// ErrArchiveRejected marks an archive refused by R6 size, entry-count,
+// path-safety, entry-type, or checkpoint.tar validation checks (C10 R6).
+// Truncated or corrupt rootfs-diff.tar streams and other malformed-archive
+// errors do not wrap it and still classify as RestoreReasonFailed.
+var ErrArchiveRejected = errors.New("archive rejected")
 
 // The engine's API group and what follows from it. They hold DefaultGroup
 // until SetGroup changes them. They aren't synchronized: main sets the group

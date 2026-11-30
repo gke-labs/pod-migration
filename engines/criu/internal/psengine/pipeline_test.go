@@ -40,8 +40,9 @@ import (
 )
 
 type fakeNodeOps struct {
-	tarContent string
-	failDump   bool
+	tarContent  string
+	specContent []byte
+	failDump    bool
 	// checkpointErr, when set, is returned by Checkpoint (after afterCheckpoint).
 	checkpointErr error
 	freezeErr     error
@@ -122,6 +123,9 @@ func (f *fakeNodeOps) AfterCommit() {
 
 func (f *fakeNodeOps) SourceInfo(_ context.Context, ns, pod, podUID, container string) ([]byte, string, error) {
 	f.events = append(f.events, "sourceinfo")
+	if len(f.specContent) > 0 {
+		return f.specContent, "docker.io/library/redis:7", nil
+	}
 	return []byte(`{"ociVersion":"1.1.0"}`), "docker.io/library/redis:7", nil
 }
 
@@ -836,6 +840,78 @@ func TestPipeline_FailedThawOnCancelLeavesSourceFrozenAndRequeues(t *testing.T) 
 	if cond2 == nil || cond2.Reason != contract.ReasonCancelled {
 		t.Fatalf("want Cancelled outcome, got %+v", cond2)
 	}
+}
+
+func TestPipelineRejectsOversizedArchiveBeforeUpload(t *testing.T) {
+	t.Run("checkpoint.tar at ceiling succeeds and over ceiling thaws without upload", func(t *testing.T) {
+		origTarCap := maxCheckpointTarBytes
+		maxCheckpointTarBytes = 10
+		t.Cleanup(func() { maxCheckpointTarBytes = origTarCap })
+
+		// Exact ceiling (10 bytes) succeeds.
+		cOK := signedFixture(t)
+		storeOK := newMemStore()
+		opsOK := &fakeNodeOps{tarContent: "0123456789", t: t}
+		rOK := &NodeSnapshotReconciler{Signer: testArchiveSigner, ClusterUID: testClusterUID, Client: cOK, NodeName: "node-a", Ops: opsOK, Store: storeOK}
+		if _, err := rOK.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: cancelSnapshot}}); err != nil {
+			t.Fatal(err)
+		}
+		if ps := getSnapshot(t, cOK, cancelSnapshot); !contract.IsSnapshotReady(ps) {
+			t.Fatalf("archive at exact tar ceiling must succeed, got conditions: %+v", contract.Conditions(ps))
+		}
+
+		// 1 byte over ceiling (11 bytes) fails before uploading anything and thaws source.
+		cOver := signedFixture(t)
+		storeOver := newMemStore()
+		opsOver := &fakeNodeOps{tarContent: "0123456789X", t: t}
+		rOver := &NodeSnapshotReconciler{Signer: testArchiveSigner, ClusterUID: testClusterUID, Client: cOver, NodeName: "node-a", Ops: opsOver, Store: storeOver}
+		if _, err := rOver.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: cancelSnapshot}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(opsOver.unfrozen) != 1 {
+			t.Fatalf("oversized checkpoint.tar must thaw source: unfrozen=%v", opsOver.unfrozen)
+		}
+		if len(storeOver.objects) != 0 {
+			t.Fatalf("oversized checkpoint.tar must not upload any objects, got: %v", storeOver.order)
+		}
+		psOver := getSnapshot(t, cOver, cancelSnapshot)
+		if contract.IsSnapshotReady(psOver) {
+			t.Fatal("oversized checkpoint.tar must not mark snapshot Ready")
+		}
+		cond := condition(psOver, contract.CondCheckpoint)
+		if cond == nil || cond.Reason != contract.ReasonFailed || !strings.Contains(cond.Message, "exceeding maximum allowed archive size (10 bytes)") {
+			t.Fatalf("want Failed mentioning archive size ceiling, got %+v", cond)
+		}
+	})
+
+	t.Run("spec.json over metadata ceiling thaws without upload", func(t *testing.T) {
+		origMetaCap := maxMetadataBytes
+		maxMetadataBytes = 16
+		t.Cleanup(func() { maxMetadataBytes = origMetaCap })
+
+		c := signedFixture(t)
+		store := newMemStore()
+		ops := &fakeNodeOps{
+			tarContent:  "TARBYTES",
+			specContent: []byte(`{"ociVersion":"1.1.0"}`), // 22 bytes > 16
+			t:           t,
+		}
+		r := &NodeSnapshotReconciler{Signer: testArchiveSigner, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, Store: store}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: cancelSnapshot}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(ops.unfrozen) != 1 {
+			t.Fatalf("oversized spec.json must thaw source: unfrozen=%v", ops.unfrozen)
+		}
+		if len(store.objects) != 0 {
+			t.Fatalf("oversized spec.json must not upload any objects, got: %v", store.order)
+		}
+		ps := getSnapshot(t, c, cancelSnapshot)
+		cond := condition(ps, contract.CondCheckpoint)
+		if cond == nil || cond.Reason != contract.ReasonFailed || !strings.Contains(cond.Message, "exceeding maximum allowed size (16 bytes)") {
+			t.Fatalf("want Failed mentioning metadata size ceiling, got %+v", cond)
+		}
+	})
 }
 
 // TestPipeline_ThawPassesSourcePodUID pins that Unfreeze receives the exact
