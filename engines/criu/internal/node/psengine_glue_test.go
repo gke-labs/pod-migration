@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,8 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/errdefs"
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
+	"github.com/go-logr/logr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type fakeGlueTask struct {
@@ -372,4 +375,74 @@ func TestPSEngineExtract_MissingRequiredFileReturnsArchiveRejected(t *testing.T)
 	if !strings.Contains(err.Error(), "checkpoint/pstree.img") {
 		t.Fatalf("PSEngineExtract err = %v, want error naming missing checkpoint/pstree.img", err)
 	}
+}
+
+// A checkpoint tar that fails validation is removed. PSEngineCheckpoint then
+// returns no path, and the pipeline removes only a path it gets back, so
+// otherwise the kubelet's tar would stay on the node.
+func TestPSEngineCheckpoint_RemovesRejectedTar(t *testing.T) {
+	// checkpoint runs PSEngineCheckpoint against a fake kubelet that reports
+	// tarPath, and counts the errors it logs.
+	checkpoint := func(t *testing.T, tarPath string) (string, int32, error) {
+		t.Helper()
+		k := testKubelet(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string][]string{"items": {tarPath}})
+		}, 10*time.Second)
+		sink := &errSink{}
+		ctx := logf.IntoContext(context.Background(), logr.New(sink))
+		got, err := (&Node{Kubelet: k}).PSEngineCheckpoint(ctx, "default", "web-0", "app")
+		return got, sink.errCalls.Load(), err
+	}
+
+	t.Run("rejected tar is removed", func(t *testing.T) {
+		tarPath := createTestTar(t, append(baseCheckpointHeaders(), tar.Header{
+			Name: "checkpoint/link", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "pstree.img",
+		}))
+		got, errLogs, err := checkpoint(t, tarPath)
+		if got != "" || !errors.Is(err, contract.ErrArchiveRejected) {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and ErrArchiveRejected", got, err)
+		}
+		if _, statErr := os.Stat(tarPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("rejected tar is still on disk (stat err = %v)", statErr)
+		}
+		if errLogs != 0 {
+			t.Fatalf("logged %d errors, want 0", errLogs)
+		}
+	})
+
+	t.Run("valid tar is kept for the pipeline", func(t *testing.T) {
+		tarPath := createTestTar(t, baseCheckpointHeaders())
+		got, _, err := checkpoint(t, tarPath)
+		if err != nil || got != tarPath {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want %q, nil", got, err, tarPath)
+		}
+		if _, statErr := os.Stat(tarPath); statErr != nil {
+			t.Fatalf("valid tar was removed: %v", statErr)
+		}
+	})
+
+	t.Run("tar already gone is not logged", func(t *testing.T) {
+		got, errLogs, err := checkpoint(t, filepath.Join(t.TempDir(), "gone.tar"))
+		if got != "" || err == nil {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and an error", got, err)
+		}
+		if errLogs != 0 {
+			t.Fatalf("logged %d errors for a tar that was already gone, want 0", errLogs)
+		}
+	})
+
+	t.Run("failed removal is logged and the validation error returned", func(t *testing.T) {
+		// A non-empty directory fails validation, and os.Remove can't remove it.
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "keep"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, errLogs, err := checkpoint(t, dir)
+		if got != "" || !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "tar invalid") {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and the validation error", got, err)
+		}
+		if errLogs != 1 {
+			t.Fatalf("logged %d errors, want 1 for the failed removal", errLogs)
+		}
+	})
 }

@@ -53,12 +53,29 @@ const (
 	// DefaultRootfsDiffMaxEntries is the maximum number of tar entries
 	// accepted when applying rootfs-diff.tar (C10 R6).
 	DefaultRootfsDiffMaxEntries = 100000
+	// DefaultRootfsDiffMaxNameBytes is the longest entry name or link name
+	// accepted when applying rootfs-diff.tar (C10 R6). 4096 is Linux's
+	// PATH_MAX.
+	DefaultRootfsDiffMaxNameBytes = 4096
+	// DefaultRootfsDiffMaxHeaderMetaBytes is the most header metadata (entry
+	// names, link names, and PAX record keys and values) accepted when
+	// applying rootfs-diff.tar, summed over all entries (C10 R6). containerd's
+	// archive.Apply keeps directory headers, and a path for every entry, until
+	// the whole archive has been applied. See rootfsDiffHeaderMetaBytes.
+	DefaultRootfsDiffMaxHeaderMetaBytes int64 = 64 << 20
+
+	// rootfsDiffMapEntryBytes is what each entry of a header's PAXRecords
+	// and Xattrs maps costs in the rootfs-diff.tar header metadata budget on
+	// top of its key and value: about the memory of the map entry itself.
+	rootfsDiffMapEntryBytes int64 = 128
 )
 
 // Package-level rootfs-diff limits that unit tests may override with small values.
 var (
-	rootfsDiffMaxBytes   = DefaultRootfsDiffMaxBytes
-	rootfsDiffMaxEntries = DefaultRootfsDiffMaxEntries
+	rootfsDiffMaxBytes           = DefaultRootfsDiffMaxBytes
+	rootfsDiffMaxEntries         = DefaultRootfsDiffMaxEntries
+	rootfsDiffMaxNameBytes       = DefaultRootfsDiffMaxNameBytes
+	rootfsDiffMaxHeaderMetaBytes = DefaultRootfsDiffMaxHeaderMetaBytes
 )
 
 // Host paths. /var/lib/pod-migrate is a Bidirectional hostPath mount at the
@@ -586,17 +603,68 @@ func (r *restorer) prepareRootfs(ctx context.Context, imageName, key, bundleDir,
 	return rootfs, nil
 }
 
-// rootfsDiffFilter enforces C10 R6 entry count, device-node rejection, and
-// declared-size bounds when applying rootfs-diff.tar through containerd's
-// archive.Apply.
-func rootfsDiffFilter(maxEntries int, maxBytes int64) archive.Filter {
+// rootfsDiffHeaderMetaBytes is what an entry's header costs against the
+// rootfs-diff.tar header metadata budget. archive.Apply keeps each directory's
+// header until it has applied the whole archive, so this counts what such a
+// header holds: its header metadata, the copy of extended attributes that
+// Go's tar reader also keeps in Xattrs, and rootfsDiffMapEntryBytes for each
+// map entry.
+func rootfsDiffHeaderMetaBytes(hdr *tar.Header) int64 {
+	n := tarHeaderMetaBytes(hdr)
+	for k, v := range hdr.Xattrs { //nolint:staticcheck // the tar reader still fills Xattrs
+		n += int64(len(k)) + int64(len(v))
+	}
+	return n + rootfsDiffMapEntryBytes*int64(len(hdr.PAXRecords)+len(hdr.Xattrs)) //nolint:staticcheck // as above
+}
+
+// detachTarHeader replaces the strings in hdr with copies that share no
+// memory with the tar reader's buffers. The reader returns PAX keys and
+// values as slices of the whole extended header (up to 1 MiB), so a kept
+// header that counts a few bytes could otherwise keep that buffer alive.
+func detachTarHeader(hdr *tar.Header) {
+	hdr.Name = strings.Clone(hdr.Name)
+	hdr.Linkname = strings.Clone(hdr.Linkname)
+	hdr.Uname = strings.Clone(hdr.Uname)
+	hdr.Gname = strings.Clone(hdr.Gname)
+	hdr.PAXRecords = cloneStringMap(hdr.PAXRecords)
+	hdr.Xattrs = cloneStringMap(hdr.Xattrs) //nolint:staticcheck // the tar reader still fills Xattrs
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[strings.Clone(k)] = strings.Clone(v)
+	}
+	return out
+}
+
+// rootfsDiffFilter enforces the C10 R6 limits when applying rootfs-diff.tar
+// through containerd's archive.Apply: entry count, name and link name length,
+// header metadata summed over entries, device-node and sparse rejection, and
+// declared-size bounds. It detaches each header it accepts from the tar
+// reader's buffers, because archive.Apply keeps directory headers.
+func rootfsDiffFilter(maxEntries int, maxBytes int64, maxNameBytes int, maxHeaderMeta int64) archive.Filter {
 	var entryCount int
-	var totalFileBytes int64
+	var totalFileBytes, headerMeta int64
 	return func(hdr *tar.Header) (bool, error) {
 		entryCount++
 		if entryCount > maxEntries {
 			return false, fmt.Errorf("%w: rootfs-diff archive has more than %d entries", contract.ErrArchiveRejected, maxEntries)
 		}
+		// Before the errors below quote the name. archive.Apply has already
+		// cleaned hdr.Name; checkTarHeaderNames also checks the PAX path and
+		// linkpath as written.
+		if err := checkTarHeaderNames(hdr, maxNameBytes, "rootfs-diff archive"); err != nil {
+			return false, err
+		}
+		meta := rootfsDiffHeaderMetaBytes(hdr)
+		if meta > maxHeaderMeta-headerMeta {
+			return false, fmt.Errorf("%w: rootfs-diff archive header metadata exceeds %d bytes", contract.ErrArchiveRejected, maxHeaderMeta)
+		}
+		headerMeta += meta
 		if hdr.Typeflag == tar.TypeBlock || hdr.Typeflag == tar.TypeChar {
 			return false, fmt.Errorf("%w: rootfs-diff archive contains disallowed device entry %q (type %q)", contract.ErrArchiveRejected, hdr.Name, hdr.Typeflag)
 		}
@@ -615,6 +683,9 @@ func rootfsDiffFilter(maxEntries int, maxBytes int64) archive.Filter {
 			return false, fmt.Errorf("%w: rootfs-diff archive exceeds %d bytes", contract.ErrArchiveRejected, maxBytes)
 		}
 		totalFileBytes += hdr.Size
+		// archive.Apply keeps this header if it is a directory: it must hold
+		// no more than what was counted above.
+		detachTarHeader(hdr)
 		return true, nil
 	}
 }
@@ -635,6 +706,8 @@ func (r *restorer) applyRootfsDiff(ctx context.Context, rootfs, rootfsDiffTar st
 
 	maxBytes := rootfsDiffMaxBytes
 	maxEntries := rootfsDiffMaxEntries
+	maxNameBytes := rootfsDiffMaxNameBytes
+	maxHeaderMeta := rootfsDiffMaxHeaderMetaBytes
 	bounded := &maxBytesReader{
 		r:    dec,
 		max:  maxBytes,
@@ -646,7 +719,8 @@ func (r *restorer) applyRootfsDiff(ctx context.Context, rootfs, rootfsDiffTar st
 		}
 		return nil
 	}
-	if _, err := archive.Apply(ctx, rootfs, bounded, archive.WithFilter(rootfsDiffFilter(maxEntries, maxBytes))); err != nil {
+	filter := rootfsDiffFilter(maxEntries, maxBytes, maxNameBytes, maxHeaderMeta)
+	if _, err := archive.Apply(ctx, rootfs, bounded, archive.WithFilter(filter)); err != nil {
 		return fmt.Errorf("apply rootfs-diff: %w", err)
 	}
 	return nil

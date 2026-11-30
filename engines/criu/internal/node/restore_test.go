@@ -29,11 +29,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/errdefs"
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
@@ -2576,5 +2578,230 @@ func TestApplyRootfsDiff_CorruptStreamIsNotArchiveRejected(t *testing.T) {
 	}
 	if errors.Is(err, contract.ErrArchiveRejected) {
 		t.Fatalf("corrupt rootfs-diff stream unexpectedly wrapped ErrArchiveRejected: %v", err)
+	}
+}
+
+// Entry names, link names and header metadata in rootfs-diff.tar are capped
+// (C10 R6), failing closed and rolling back. archive.Apply cleans names
+// before the filter sees them, so the filter also checks the PAX path and
+// linkpath as written.
+func TestPrepareRootfs_RejectsRootfsDiffHeaderLimits(t *testing.T) {
+	apply := func(t *testing.T, entries []rootfsTarEntry) (string, error) {
+		t.Helper()
+		tmpDir := t.TempDir()
+		bundleDir := filepath.Join(tmpDir, "bundles", "pm-header-limits")
+		diffPath := writeRootfsDiffTar(t, true, entries)
+		r := newPrepareRootfsRestorer(tmpDir, nil, nil)
+		_, err := r.prepareRootfs(context.Background(), "app:v1", "pm-header-limits", bundleDir, diffPath, nil)
+		return bundleDir, err
+	}
+	wantRejected := func(t *testing.T, bundleDir string, err error, wantErrSub string) {
+		t.Helper()
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), wantErrSub) {
+			t.Fatalf("err = %v, want ErrArchiveRejected with %q", err, wantErrSub)
+		}
+		if _, statErr := os.Stat(bundleDir); !os.IsNotExist(statErr) {
+			t.Fatalf("rollback did not remove bundleDir %s", bundleDir)
+		}
+	}
+	appDir := rootfsTarEntry{hdr: tar.Header{Name: "app", Mode: 0o755, Typeflag: tar.TypeDir}}
+
+	t.Run("names and link names", func(t *testing.T) {
+		orig := rootfsDiffMaxNameBytes
+		rootfsDiffMaxNameBytes = 32
+		t.Cleanup(func() { rootfsDiffMaxNameBytes = orig })
+
+		atCap := "app/" + strings.Repeat("a", 32-len("app/"))
+		if _, err := apply(t, []rootfsTarEntry{
+			appDir,
+			{hdr: tar.Header{Name: atCap, Mode: 0o644, Typeflag: tar.TypeReg}, body: []byte("ok")},
+			{hdr: tar.Header{Name: "app/current", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: strings.Repeat("l", 32)}},
+		}); err != nil {
+			t.Fatalf("prepareRootfs rejected names at the cap: %v", err)
+		}
+
+		// archive.Apply cleans this to "app/pax.txt", but it is 37 bytes as
+		// written in the PAX path record.
+		uncleaned := "app/" + strings.Repeat("./", 13) + "pax.txt"
+		cases := []struct {
+			name       string
+			hdr        tar.Header
+			wantErrSub string
+		}{
+			{
+				name:       "name over the cap",
+				hdr:        tar.Header{Name: atCap + "b", Mode: 0o644, Typeflag: tar.TypeReg},
+				wantErrSub: "33-byte name, exceeding 32 bytes",
+			},
+			{
+				name:       "symlink target over the cap",
+				hdr:        tar.Header{Name: "app/current", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: strings.Repeat("l", 33)},
+				wantErrSub: "33-byte link name, exceeding 32 bytes",
+			},
+			{
+				name:       "PAX path over the cap",
+				hdr:        tar.Header{Name: uncleaned, Mode: 0o644, Typeflag: tar.TypeReg, PAXRecords: map[string]string{"path": uncleaned}},
+				wantErrSub: fmt.Sprintf("%d-byte PAX path, exceeding 32 bytes", len(uncleaned)),
+			},
+			{
+				// The length check runs before the checks whose errors quote the name.
+				name:       "device entry with a long name",
+				hdr:        tar.Header{Name: atCap + "b", Mode: 0o600, Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3},
+				wantErrSub: "33-byte name, exceeding 32 bytes",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				bundleDir, err := apply(t, []rootfsTarEntry{appDir, {hdr: tc.hdr}})
+				wantRejected(t, bundleDir, err, tc.wantErrSub)
+			})
+		}
+	})
+
+	t.Run("header metadata", func(t *testing.T) {
+		orig := rootfsDiffMaxHeaderMetaBytes
+		t.Cleanup(func() { rootfsDiffMaxHeaderMetaBytes = orig })
+
+		// The last entry carries a link name and a PAX record, and crosses
+		// the budget.
+		entries := []rootfsTarEntry{
+			appDir,
+			{hdr: tar.Header{Name: "app/state.txt", Mode: 0o644, Typeflag: tar.TypeReg}, body: []byte("warm-state")},
+			{hdr: tar.Header{
+				Name: "app/current", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "state.txt",
+				PAXRecords: map[string]string{"comment": strings.Repeat("c", 200)},
+			}},
+		}
+		total := headerMetaTotal(t, writeRootfsDiffTar(t, false, entries), func(h *tar.Header) int64 {
+			h.Name = filepath.Clean(h.Name) // as archive.Apply does before the filter
+			return rootfsDiffHeaderMetaBytes(h)
+		})
+
+		rootfsDiffMaxHeaderMetaBytes = total
+		if _, err := apply(t, entries); err != nil {
+			t.Fatalf("prepareRootfs rejected header metadata at the budget (%d bytes): %v", total, err)
+		}
+		rootfsDiffMaxHeaderMetaBytes = total - 1
+		bundleDir, err := apply(t, entries)
+		wantRejected(t, bundleDir, err, fmt.Sprintf("rootfs-diff archive header metadata exceeds %d bytes", total-1))
+	})
+
+	t.Run("PAX records also count their map entries", func(t *testing.T) {
+		orig := rootfsDiffMaxHeaderMetaBytes
+		rootfsDiffMaxHeaderMetaBytes = 4096
+		t.Cleanup(func() { rootfsDiffMaxHeaderMetaBytes = orig })
+
+		// 64 one-letter values under three-letter keys: 256 bytes of keys and
+		// values, but 64 map entries that archive.Apply keeps with the header.
+		records := map[string]string{}
+		for i := 0; i < 64; i++ {
+			records[fmt.Sprintf("k%02d", i)] = "v"
+		}
+		bundleDir, err := apply(t, []rootfsTarEntry{
+			{hdr: tar.Header{Name: "app", Mode: 0o755, Typeflag: tar.TypeDir, PAXRecords: records}},
+		})
+		wantRejected(t, bundleDir, err, "rootfs-diff archive header metadata exceeds 4096 bytes")
+	})
+
+	t.Run("default name cap", func(t *testing.T) {
+		long := strings.Repeat("d/", DefaultRootfsDiffMaxNameBytes/2) + "x"
+		bundleDir, err := apply(t, []rootfsTarEntry{{hdr: tar.Header{Name: long, Mode: 0o644, Typeflag: tar.TypeReg}}})
+		wantRejected(t, bundleDir, err, fmt.Sprintf("%d-byte name, exceeding %d bytes", len(long), DefaultRootfsDiffMaxNameBytes))
+	})
+}
+
+func TestRootfsDiffHeaderMetaBytes(t *testing.T) {
+	hdr := &tar.Header{
+		Name:       "abc",                                         // 3
+		PAXRecords: map[string]string{"SCHILY.xattr.user.a": "b"}, // 19+1
+		Xattrs:     map[string]string{"user.a": "b"},              // 6+1
+	}
+	// 30 bytes of strings, and 128 bytes for each of the two map entries.
+	if got, want := rootfsDiffHeaderMetaBytes(hdr), int64(30+2*128); got != want {
+		t.Fatalf("rootfsDiffHeaderMetaBytes = %d, want %d", got, want)
+	}
+}
+
+// detachTarHeader leaves no string in the header pointing into the buffer it
+// was parsed from, and changes no value.
+func TestDetachTarHeader(t *testing.T) {
+	buf := strings.Repeat("abcdefghij", 10)
+	start := uintptr(unsafe.Pointer(unsafe.StringData(buf)))
+	inBuf := func(s string) bool {
+		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		return len(s) > 0 && p >= start && p < start+uintptr(len(buf))
+	}
+	hdr := &tar.Header{
+		Name: buf[0:10], Linkname: buf[10:20], Uname: buf[20:30], Gname: buf[30:40],
+		PAXRecords: map[string]string{buf[40:50]: buf[50:60]},
+		Xattrs:     map[string]string{buf[60:70]: buf[70:80]},
+	}
+	detachTarHeader(hdr)
+
+	got := []string{hdr.Name, hdr.Linkname, hdr.Uname, hdr.Gname}
+	for k, v := range hdr.PAXRecords {
+		got = append(got, k, v)
+	}
+	for k, v := range hdr.Xattrs {
+		got = append(got, k, v)
+	}
+	if len(got) != 8 {
+		t.Fatalf("detachTarHeader changed the header's fields: %+v", hdr)
+	}
+	for i, s := range got {
+		if inBuf(s) {
+			t.Errorf("string %d (%q) still points into the parsed buffer", i, s)
+		}
+	}
+	want := &tar.Header{
+		Name: buf[0:10], Linkname: buf[10:20], Uname: buf[20:30], Gname: buf[30:40],
+		PAXRecords: map[string]string{buf[40:50]: buf[50:60]},
+		Xattrs:     map[string]string{buf[60:70]: buf[70:80]},
+	}
+	if !reflect.DeepEqual(hdr, want) {
+		t.Fatalf("detachTarHeader changed values: got %+v, want %+v", hdr, want)
+	}
+
+	empty := &tar.Header{Name: "x"}
+	detachTarHeader(empty)
+	if empty.PAXRecords != nil || empty.Xattrs != nil {
+		t.Fatalf("detachTarHeader made nil maps non-nil: %+v", empty)
+	}
+}
+
+// The directory headers archive.Apply keeps until it finishes hold copies,
+// not slices of the extended headers they were read from: each directory
+// here counts a few bytes against the budget but arrives in a 1 MiB
+// extended header.
+func TestRootfsDiffFilter_KeptHeadersDoNotHoldExtendedHeaders(t *testing.T) {
+	const n = 12
+	var buf bytes.Buffer
+	for i := 0; i < n; i++ {
+		writeRawPAXEntry(t, &buf, repeatedPAXRecords(""), fmt.Sprintf("d%02d/", i), tar.TypeDir, 0o755)
+	}
+	buf.Write(make([]byte, 1024))
+
+	inner := rootfsDiffFilter(rootfsDiffMaxEntries, rootfsDiffMaxBytes, rootfsDiffMaxNameBytes, rootfsDiffMaxHeaderMetaBytes)
+	var seen int
+	var before, atLast int64
+	filter := func(hdr *tar.Header) (bool, error) {
+		seen++
+		if seen == 1 {
+			before = heapAllocAfterGC()
+		}
+		ok, err := inner(hdr)
+		if seen == n {
+			atLast = heapAllocAfterGC()
+		}
+		return ok, err
+	}
+	if _, err := archive.Apply(context.Background(), t.TempDir(), bytes.NewReader(buf.Bytes()), archive.WithFilter(filter)); err != nil {
+		t.Fatalf("archive.Apply: %v", err)
+	}
+	if seen != n {
+		t.Fatalf("the filter saw %d entries, want %d", seen, n)
+	}
+	if held := atLast - before; held > 6<<20 {
+		t.Fatalf("archive.Apply holds %d more bytes after %d directories, want well under the %d MiB of extended headers they came from", held, n, n)
 	}
 }

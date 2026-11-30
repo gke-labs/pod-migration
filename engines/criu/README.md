@@ -53,13 +53,20 @@
 >   cap on `checkpoint.tar` (shared with unpack via `contract.MaxCheckpointTarBytes`).
 >   `checkpoint.tar` is validated and unpacked as directories and regular files
 >   only (rejecting `..` traversal, absolute paths, symlinks, hardlinks, device
->   nodes, FIFOs and GNU/PAX sparse entries) with explicit caps of 4096 entries
->   and 8 GiB total payload bytes checked before writing. `rootfs-diff.tar` is
->   applied into the mounted containerd snapshot through containerd's
->   `archive.Apply` with a counting reader capping decompressed bytes at 8 GiB
->   and an `archive.WithFilter` capping entries at 100,000 and rejecting block
->   and character device entries and sparse entries. Any violation fails the
->   restore closed with `ArchiveRejected` so the replacement cold-starts.
+>   nodes, FIFOs and GNU/PAX sparse entries) with explicit caps of 4096 entries,
+>   8 GiB total payload bytes, 4096-byte entry and link names, and 1 MiB of
+>   header metadata (names, link names and PAX records, summed over entries),
+>   checked before writing. `rootfs-diff.tar` is applied into the mounted
+>   containerd snapshot through containerd's `archive.Apply` with a counting
+>   reader capping decompressed bytes at 8 GiB and an `archive.WithFilter`
+>   capping entries at 100,000, entry and link names at 4096 bytes and header
+>   metadata at 64 MiB (where each PAX record also counts 128 bytes, for the
+>   map entry `archive.Apply` keeps, and extended attributes count twice), and
+>   rejecting block and character device entries and sparse entries. The
+>   `rootfs-diff.tar` limits are checked only at restore: a checkpoint whose
+>   `rootfs-diff.tar` exceeds them is still uploaded, and its restore is
+>   refused. Any violation fails the restore closed with `ArchiveRejected` so
+>   the replacement cold-starts.
 > - **Agent RBAC Breadth (`pod-migrate-psengine-agent`):** The node DaemonSet holds
 >   cluster-wide `pods` (`get`, `list`, `watch`, `update`, `patch`), `nodes` (`get`,
 >   `patch`), and `nodes/checkpoint` (`create`) permissions to annotate restored pods
@@ -855,7 +862,7 @@ agent's log does. The reasons:
 | `ArchiveSignatureInvalid`      | `manifest.json` is malformed, unsigned (for example written by an agent from before archive signing), signed with a key the agent doesn't hold, or its signature doesn't match. |
 | `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                    |
 | `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
-| `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte or entry limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
+| `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte, entry, name-length or header-metadata limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. The `rootfs-diff.tar` limits are checked only here, at restore, not when the checkpoint is taken. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
 | `RestoreFailed`                | Any other failure.                                                                                                                                                              |
 
 **Upgrading.** An agent from before archive signing can't read a signed

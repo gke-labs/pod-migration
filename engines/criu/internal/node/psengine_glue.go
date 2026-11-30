@@ -38,7 +38,7 @@ import (
 )
 
 // PSEngineCheckpoint drives the kubelet ContainerCheckpoint API and validates
-// the resulting tar.
+// the resulting tar, removing it when it fails validation.
 func (r *Node) PSEngineCheckpoint(ctx context.Context, ns, pod, container string) (string, error) {
 	preIno, _ := r.statCurrentSocket()
 	res, err := r.Kubelet.checkpoint(ctx, ns, pod, container)
@@ -54,6 +54,12 @@ func (r *Node) PSEngineCheckpoint(ctx context.Context, ns, pod, container string
 		return "", err
 	}
 	if err := validateCheckpointTarFile(res.TarPath); err != nil {
+		// The caller removes only a path it gets back, so remove the
+		// kubelet's tar here. A failed removal is logged; the validation
+		// error is what the caller acts on.
+		if rmErr := os.Remove(res.TarPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			logf.FromContext(ctx).Error(rmErr, "failed to remove rejected checkpoint tar", "path", res.TarPath)
+		}
 		return "", fmt.Errorf("tar invalid: %w", err)
 	}
 	return res.TarPath, nil
