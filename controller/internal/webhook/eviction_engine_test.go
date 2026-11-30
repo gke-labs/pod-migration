@@ -511,6 +511,7 @@ func TestEvictionGate_IneligiblePodRecordsEvent(t *testing.T) {
 	runc := "runc"
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name:        "node-a",
+		Labels:      map[string]string{engine.CRIUNodeLabel: "true"},
 		Annotations: map[string]string{engine.CRIUNodeReadyAnnotation: "true"},
 	}}
 	// No command: the container relies on the image's entrypoint, which

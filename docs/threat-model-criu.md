@@ -53,7 +53,7 @@ The CRIU snapshot engine enables live process checkpoint and restore for `runc` 
 
 ## 2. Privileged Node Agent Analysis & Blast Radius
 
-The node agent (`pod-migrate-agent`) runs as a Kubernetes `DaemonSet` in the `pod-migration-criu-system` namespace.
+The node agent (`pod-migrate-agent`) runs as a Kubernetes `DaemonSet` in the `pod-migration-criu-system` namespace, scheduled only onto Linux, non-`gVisor` nodes explicitly labeled `pod-migrate.io/criu-node=true`. Nodes without that label do not run the agent and therefore do not mount the `pod-migrate-archive-signing-keys` Secret or the agent's projected GCS token.
 
 ### Host Privileges & Justifications
 
@@ -86,7 +86,7 @@ images). A compromised agent could write anywhere on the host through
 
 ### Blast Radius & Mitigations
 
-- **Compromise Impact**: If the `pod-migrate-agent` container is compromised, the attacker achieves root on the host node and access to local containerd sockets, and to the archive signing keys, so it can sign archives that any node restores (R2). It also gets the agent's projected service account token, and with it bucket access as the agent: it can read, delete or corrupt archives (R5).
+- **Compromise Impact**: If the `pod-migrate-agent` container is compromised, the attacker achieves root on the host node and access to local containerd sockets, and to the archive signing keys, so it can sign archives that any node restores (R2). It also gets the agent's projected service account token, and with it bucket access as the agent: it can read, delete or corrupt archives (R5). Because `pod-migrate-agent` runs only on nodes labeled `pod-migrate.io/criu-node=true`, compromising an unlabeled node does not expose the agent, the archive signing keys, or the agent's token.
 - **Cluster RBAC Scope**: The agent uses a ClusterRole (`pod-migrate-psengine-agent`) granting cluster-wide permissions:
   - `nodes/checkpoint` (`create`): Triggers kubelet container checkpoints (cluster-wide scope in Kubernetes RBAC).
   - `nodes` (`get`, `patch`): Publishes readiness and capability annotations (`pod-migrate.io/criu-ready`, `pod-migrate.io/criu-version`), and the restore placement facts (#257): the `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` labels and the `pod-migrate.io/criu-node-facts` and `pod-migrate.io/criu-node-cpu-features` annotations. They stay on the `Node` after the engine is uninstalled.
@@ -135,7 +135,7 @@ A central risk in process checkpoint and restore is **unauthorized privilege gai
 - **No Key, No Checkpoint**: An agent without a signing key or the cluster UID fails a work order before it freezes the source, and an agent without keys refuses every archive.
 - **No Job, No Commit**: An archive that no restore would accept is never committed with its source kept frozen for eviction. Right before signing, the agent reads the work order and its trigger past the cache and takes the job from the trigger's controller reference. It reads again for a few seconds while a trigger that was created again takes the work order over (#262), cancels the checkpoint if the trigger or the work order is gone, and fails it before `manifest.json` is uploaded if no job can be bound. At the commit point it reads the trigger again by name and fails if another PodMigrationJob controls it by then. Each time, the source thaws.
 - **Residual Risks**:
-  - Anyone who can read Secrets in `pod-migration-criu-system`, or who compromises a node agent, can sign an archive. With a MAC, every agent holds the key, so one compromised node can forge archives that any node restores.
+  - Anyone who can read Secrets in `pod-migration-criu-system`, or who compromises a node agent, can sign an archive. The agent—and therefore the archive signing key it mounts—is present only on nodes labeled `pod-migrate.io/criu-node=true`; because signing uses a shared MAC, every labeled CRIU node's agent holds the key, so one compromised CRIU node can forge archives that any other CRIU node restores.
   - Signing doesn't stop anyone from reading an archive. Only a bucket that only the CRIU engine uses, granting object access to its two service accounts alone, keeps others out (R5, section 4). Even then, whoever can get a token for either of them, has storage access through the project, or compromises a node, can read archives, and delete or corrupt them (forcing cold starts).
   - Archives written before signing are refused, and their replacements start cold.
   - The commit point reads the trigger once more, after `manifest.json` is uploaded. A trigger that passes to another PodMigrationJob after that read isn't seen: the snapshot goes Ready, and that job's restore refuses the archive (cold start).

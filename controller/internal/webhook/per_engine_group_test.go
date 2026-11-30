@@ -101,6 +101,7 @@ func TestEvictionGate_SideBySideGVisorAndCRIUAPIGroups(t *testing.T) {
 	readyNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "node-criu-ready",
+			Labels:      map[string]string{engine.CRIUNodeLabel: "true"},
 			Annotations: map[string]string{engine.CRIUNodeReadyAnnotation: "true"},
 		},
 	}

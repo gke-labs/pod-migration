@@ -189,6 +189,9 @@ func TestEvictionGate_EngineSkippedMigrationMetrics(t *testing.T) {
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "node-1",
+			Labels: map[string]string{
+				engine.CRIUNodeLabel: "true",
+			},
 			Annotations: map[string]string{
 				engine.CRIUNodeReadyAnnotation: "true",
 			},

@@ -141,6 +141,7 @@ func TestPublishNodeFacts(t *testing.T) {
 		stale := map[string]string{
 			contract.MissingCPUFlagLabelPrefix + "avx2": "true", // the node has avx2 now
 			contract.LabelPrefix + "retired-label":      "x",    // a label from another format
+			contract.LabelCRIUNode:                      "true", // operator opt-in label must be kept
 			"team":                                      "a",
 		}
 		c := newFactsClient(t, factsNode(stale, map[string]string{contract.AnnotationNodeCPUFeatures: "old"}), interceptor.Funcs{})
@@ -158,6 +159,9 @@ func TestPublishNodeFacts(t *testing.T) {
 			if _, ok := got.Labels[key]; ok {
 				t.Errorf("stale label %s kept", key)
 			}
+		}
+		if got.Labels[contract.LabelCRIUNode] != "true" {
+			t.Errorf("%s label was not preserved: %v", contract.LabelCRIUNode, got.Labels)
 		}
 		if got.Labels["team"] != "a" {
 			t.Error("unrelated label removed")

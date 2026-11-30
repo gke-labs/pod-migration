@@ -88,11 +88,28 @@ func TestCRIU_Eligible(t *testing.T) {
 	readyNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "node-ready",
+			Labels:      map[string]string{CRIUNodeLabel: "true"},
 			Annotations: map[string]string{CRIUNodeReadyAnnotation: "true"},
 		},
 	}
 	unreadyNode := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "node-unready"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-unready",
+			Labels: map[string]string{CRIUNodeLabel: "true"},
+		},
+	}
+	unlabeledReadyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-unlabeled-ready",
+			Annotations: map[string]string{CRIUNodeReadyAnnotation: "true"},
+		},
+	}
+	falseLabelReadyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-false-label-ready",
+			Labels:      map[string]string{CRIUNodeLabel: "false"},
+			Annotations: map[string]string{CRIUNodeReadyAnnotation: "true"},
+		},
 	}
 
 	singlePod := &corev1.Pod{
@@ -133,8 +150,14 @@ func TestCRIU_Eligible(t *testing.T) {
 	if v := e.Eligible(unscheduledPod, nil); v.OK || v.Code != "node_not_ready" {
 		t.Errorf("Eligible(unscheduledPod, nil node) = %+v, want refused with Code=node_not_ready", v)
 	}
-	if v := e.Eligible(singlePod, unreadyNode); v.OK || v.Code != "node_not_ready" {
-		t.Errorf("Eligible(singlePod, unreadyNode) = %+v, want refused with Code=node_not_ready", v)
+	if v := e.Eligible(singlePod, unreadyNode); v.OK || v.Code != "node_not_ready" || !strings.Contains(v.Reason, CRIUNodeReadyAnnotation) {
+		t.Errorf("Eligible(singlePod, unreadyNode) = %+v, want refused with Code=node_not_ready mentioning %s", v, CRIUNodeReadyAnnotation)
+	}
+	if v := e.Eligible(singlePod, unlabeledReadyNode); v.OK || v.Code != "node_not_ready" || !strings.Contains(v.Reason, CRIUNodeLabel) {
+		t.Errorf("Eligible(singlePod, unlabeledReadyNode) = %+v, want refused with Code=node_not_ready mentioning %s", v, CRIUNodeLabel)
+	}
+	if v := e.Eligible(singlePod, falseLabelReadyNode); v.OK || v.Code != "node_not_ready" || !strings.Contains(v.Reason, CRIUNodeLabel) {
+		t.Errorf("Eligible(singlePod, falseLabelReadyNode) = %+v, want refused with Code=node_not_ready mentioning %s", v, CRIUNodeLabel)
 	}
 	if v := e.Eligible(multiPod, readyNode); v.OK || v.Code != "multi_container" {
 		t.Errorf("Eligible(multiPod, readyNode) = %+v, want refused with Code=multi_container", v)
@@ -157,6 +180,7 @@ func TestCRIU_EligibleMirrorsEngineRefusals(t *testing.T) {
 	readyNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "node-ready",
+			Labels:      map[string]string{CRIUNodeLabel: "true"},
 			Annotations: map[string]string{CRIUNodeReadyAnnotation: "true"},
 		},
 	}

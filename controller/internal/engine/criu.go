@@ -43,6 +43,10 @@ const (
 	// the CRIU engine from those owned by GKE Pod Snapshots.
 	CRIUPolicyLabel = util.LabelSnapshotEngine
 
+	// CRIUNodeLabel is the operator opt-in label required on a Node to run the
+	// CRIU node agent DaemonSet and serve CRIU migrations.
+	CRIUNodeLabel = "pod-migrate.io/criu-node"
+
 	// CRIUNodeReadyAnnotation is published on a Node by the CRIU node agent once
 	// its node-capability probe confirms CRIU + containerd readiness.
 	CRIUNodeReadyAnnotation = "pod-migrate.io/criu-ready"
@@ -138,7 +142,8 @@ func (*CRIU) RuntimeClasses() []string {
 //   - no native sidecar initContainers;
 //   - no hostNetwork (#229);
 //   - not already restored by the engine, and not wrapped by its holder (#236);
-//   - a cached source node verified CRIU-ready (pod-migrate.io/criu-ready=true).
+//   - a cached source node opted into CRIU (label pod-migrate.io/criu-node=true)
+//     and verified CRIU-ready (annotation pod-migrate.io/criu-ready=true).
 //
 // If node is nil (unscheduled pod or source node missing from cache), Eligible
 // fails closed so no PodMigrationJob is spawned for an unverified node.
@@ -171,9 +176,12 @@ func (*CRIU) Eligible(pod *corev1.Pod, node *corev1.Node) Verdict {
 	}
 	if node == nil {
 		if pod.Spec.NodeName != "" {
-			return Verdict{Code: "node_not_ready", Reason: fmt.Sprintf("source node %s not found; cannot verify %s=true", pod.Spec.NodeName, CRIUNodeReadyAnnotation)}
+			return Verdict{Code: "node_not_ready", Reason: fmt.Sprintf("source node %s not found; cannot verify %s=true and %s=true", pod.Spec.NodeName, CRIUNodeLabel, CRIUNodeReadyAnnotation)}
 		}
-		return Verdict{Code: "node_not_ready", Reason: fmt.Sprintf("pod is not scheduled on a CRIU-ready node (missing %s=true)", CRIUNodeReadyAnnotation)}
+		return Verdict{Code: "node_not_ready", Reason: fmt.Sprintf("pod is not scheduled on a CRIU-ready node (missing %s=true and %s=true)", CRIUNodeLabel, CRIUNodeReadyAnnotation)}
+	}
+	if node.Labels[CRIUNodeLabel] != "true" {
+		return Verdict{Code: "node_not_ready", Reason: fmt.Sprintf("source node %s is not opted into CRIU (missing label %s=true)", node.Name, CRIUNodeLabel)}
 	}
 	if node.Annotations[CRIUNodeReadyAnnotation] != "true" {
 		return Verdict{Code: "node_not_ready", Reason: fmt.Sprintf("source node %s is not CRIU-ready (missing %s=true)", node.Name, CRIUNodeReadyAnnotation)}
