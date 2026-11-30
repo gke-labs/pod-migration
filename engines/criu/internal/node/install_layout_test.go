@@ -413,6 +413,9 @@ func TestUseLayout_WiresRestorer(t *testing.T) {
 	if n.installBundleFn == nil {
 		t.Error("useLayout must set the install")
 	}
+	if n.removeWrapperFn == nil {
+		t.Error("useLayout must set the wrapper removal (C10 R4)")
+	}
 }
 
 // Bootstrap runs the kernel check with the node's layout's bundle.

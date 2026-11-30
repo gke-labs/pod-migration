@@ -39,7 +39,7 @@ CLUSTER="${CLUSTER:-pm-e2e}"
 # digest or checksum.
 #
 # kind v0.33.0 node images ship containerd 2.3.4: older kind releases ship a
-# containerd that the CRIU agent refuses (CheckContainerdVersion).
+# containerd that the CRIU agent refuses (C10 R4).
 NODE_IMAGE="${NODE_IMAGE:-kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed}"
 CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.21.3}"
 # sha256 of that release's cert-manager.yaml.

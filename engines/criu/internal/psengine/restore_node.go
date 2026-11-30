@@ -115,6 +115,11 @@ type NodeRestoreReconciler struct {
 	// ClusterUID is this cluster's UID (ReadClusterUID); an archive bound to
 	// another cluster, or to none, is refused.
 	ClusterUID string
+	// NodeState reports the agent's verdict on this node's containerd (C10
+	// R4): a restore waits until there is one, and is refused, starting the
+	// replacement cold, on a node whose containerd has a known unsafe
+	// restore path. Nil skips the check (tests).
+	NodeState func() NodeState
 
 	ParallelUploadConfig ParallelUploadConfig
 
@@ -261,7 +266,27 @@ func (r *NodeRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	defer r.inflight.Delete(req.String())
 
-	err := r.restore(ctx, pod, psName)
+	// C10 R4: no restore on a node whose containerd has a known unsafe
+	// restore path, nor before the agent has checked it. A restore that
+	// waited nodeStateWaitLimit for that is refused, before the holder starts
+	// the app cold.
+	var err error
+	if r.NodeState != nil {
+		switch st := r.NodeState(); {
+		case !st.Decided:
+			if holderRunningFor(pod, time.Now()) < nodeStateWaitLimit {
+				logger.V(1).Info("waiting for the node agent to check this node's containerd before restoring")
+				return ctrl.Result{RequeueAfter: nodeStateWait}, nil
+			}
+			err = fmt.Errorf("%w: the node agent couldn't check node %s's containerd for a known unsafe restore path in time",
+				errNodeNotReady, r.NodeName)
+		case !st.Safe:
+			err = fmt.Errorf("%w: node %s isn't CRIU-ready: %s", errNodeNotReady, r.NodeName, st.Reason)
+		}
+	}
+	if err == nil {
+		err = r.restore(ctx, pod, psName)
+	}
 	status := contract.RestoreStatusRestored
 	reason := ""
 	if err != nil {
@@ -498,6 +523,8 @@ func restoreFailureReason(err error) string {
 		return contract.RestoreReasonDigestMismatch
 	case errors.Is(err, contract.ErrArchiveRejected):
 		return contract.RestoreReasonArchiveRejected
+	case errors.Is(err, errNodeNotReady):
+		return contract.RestoreReasonNodeNotReady
 	default:
 		return contract.RestoreReasonFailed
 	}

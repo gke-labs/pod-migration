@@ -167,6 +167,10 @@ const (
 	RestoreReasonArchiveRejected = "ArchiveRejected"
 	// RestoreReasonFailed: any other failure.
 	RestoreReasonFailed = "RestoreFailed"
+	// RestoreReasonNodeNotReady: the node agent doesn't restore on its node,
+	// whose containerd has a known unsafe restore path (C10 R4); the node
+	// carries pod-migrate.io/criu-ready=false with why.
+	RestoreReasonNodeNotReady = "NodeNotReady"
 
 	// MaxCheckpointTarBytes is the maximum size of checkpoint.tar (8 GiB),
 	// enforced on checkpoint upload, restore download, and archive unpack

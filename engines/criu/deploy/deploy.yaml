@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # WARNING: EXPERIMENTAL — FOR NON-PRODUCTION TEST CLUSTERS ONLY: the security
-# requirements R1, R3 and R4 are still open (C10 in
-# docs/design/engine-contract.md). Checkpoint archives carry provenance (R2,
-# #244): the node agent signs each manifest with a key from the
+# requirements R1 and R3 are still open (C10 in
+# docs/design/engine-contract.md). The node agent keeps its CRIU off containerd's
+# PATH, and marks the node not ready, where containerd has a known unsafe
+# restore path (R4, GHSA-p7v4-vr35-mj6f). Checkpoint archives carry
+# provenance (R2, #244): the node agent signs each manifest with a key from the
 # pod-migrate-archive-signing-keys Secret (create it before the agent starts,
 # see engines/criu/README.md) and refuses unsigned or misbound archives. The
 # engine uses the bucket as its own service accounts (R5, #244): the

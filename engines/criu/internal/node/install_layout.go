@@ -36,8 +36,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -206,4 +209,67 @@ func usrLocalIs(hostRoot, src string) (bool, error) {
 		return false, fmt.Errorf("host /usr/local: %w", err)
 	}
 	return os.SameFile(srcInfo, cur), nil
+}
+
+// maxWrapperBytes bounds what removeCRIUWrapper reads to tell the agent's
+// wrapper from another criu: the wrapper is a two-line script.
+const maxWrapperBytes = 4096
+
+// foreignCRIUError reports a criu where the agent puts its wrapper that the
+// agent didn't write, which removeCRIUWrapper leaves in place.
+type foreignCRIUError struct{ path string }
+
+func (e *foreignCRIUError) Error() string {
+	return fmt.Sprintf("%s isn't the agent's criu wrapper, so the agent left it in place", e.path)
+}
+
+// removeCRIUWrapper takes the agent's criu wrapper off containerd's PATH in
+// layout l, on the host whose root the agent sees at hostRoot, so that
+// containerd no longer finds CRIU (C10 R4). It removes only a regular file
+// that runs this layout's bundle, which is what the agent writes there; a
+// criu of the node's own, a symlink, or anything else is left in place and
+// reported as a foreignCRIUError. The bundle, which isn't on containerd's
+// PATH, and COS's /usr/local bind stay. It reports whether it removed one.
+func removeCRIUWrapper(hostRoot string, l criuLayout) (bool, error) {
+	dir, err := resolvePathInRoot(hostRoot, l.wrapperDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("criu wrapper directory %s: %w", l.wrapperDir, err)
+	}
+	p := filepath.Join(dir, "criu")
+	fi, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	hostPath := path.Join(l.wrapperDir, "criu")
+	if !fi.Mode().IsRegular() || fi.Size() > maxWrapperBytes {
+		return false, &foreignCRIUError{path: hostPath}
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return false, err
+	}
+	if !isAgentCRIUWrapper(data, l.bundleDir) {
+		return false, &foreignCRIUError{path: hostPath}
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
+}
+
+// isAgentCRIUWrapper reports whether data is a criu wrapper the agent wrote
+// for a bundle in bundleDir: renderCRIUWrapper's script, or any earlier
+// version of it, a shell script that runs that bundle's criu.bin.
+func isAgentCRIUWrapper(data []byte, bundleDir string) bool {
+	if string(data) == renderCRIUWrapper(bundleDir) {
+		return true
+	}
+	s := string(data)
+	return strings.HasPrefix(s, "#!/bin/sh\n") && strings.Contains(s, bundleDir+"/criu.bin")
 }
