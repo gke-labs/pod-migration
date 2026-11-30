@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -239,16 +240,24 @@ type fakeRestoreOps struct {
 	siblingRunning bool
 	failIt         bool
 	failCleanup    bool
+	extractErr     error
+	restoreErr     error
 	extracted      []string
 	holderSignals  []int
 }
 
 func (f *fakeRestoreOps) Extract(tarPath, dstDir string) error {
 	f.extracted = append(f.extracted, tarPath)
+	if f.extractErr != nil {
+		return f.extractErr
+	}
 	return os.MkdirAll(dstDir, 0o700)
 }
 
 func (f *fakeRestoreOps) Restore(_ context.Context, in RestoreInputs) (int, int64, error) {
+	if f.restoreErr != nil {
+		return 0, 0, f.restoreErr
+	}
 	if f.failIt {
 		return 0, 0, context.DeadlineExceeded
 	}
@@ -1163,6 +1172,9 @@ func TestNodeRestore_RejectsOversizedMetadata(t *testing.T) {
 		if got.Annotations[contract.AnnotationRestoreStatus] != contract.RestoreStatusFailed {
 			t.Fatalf("restore status: %q, want %q", got.Annotations[contract.AnnotationRestoreStatus], contract.RestoreStatusFailed)
 		}
+		if got.Annotations[contract.AnnotationRestoreReason] != contract.RestoreReasonArchiveRejected {
+			t.Fatalf("restore reason: %q, want %q", got.Annotations[contract.AnnotationRestoreReason], contract.RestoreReasonArchiveRejected)
+		}
 
 		for _, fetched := range store.gets {
 			if strings.Contains(fetched, "spec.json") {
@@ -1199,6 +1211,9 @@ func TestNodeRestore_RejectsOversizedMetadata(t *testing.T) {
 		if got.Annotations[contract.AnnotationRestoreStatus] != contract.RestoreStatusFailed {
 			t.Fatalf("restore status: %q, want %q", got.Annotations[contract.AnnotationRestoreStatus], contract.RestoreStatusFailed)
 		}
+		if got.Annotations[contract.AnnotationRestoreReason] != contract.RestoreReasonArchiveRejected {
+			t.Fatalf("restore reason: %q, want %q", got.Annotations[contract.AnnotationRestoreReason], contract.RestoreReasonArchiveRejected)
+		}
 
 		// It got past the manifest's signature and bindings to spec.json.
 		if !strings.Contains(strings.Join(store.gets, ","), "spec.json") {
@@ -1210,4 +1225,153 @@ func TestNodeRestore_RejectsOversizedMetadata(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRestoreFailureReason(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "signing key unavailable", err: fmt.Errorf("wrap: %w", ErrSigningKeyUnavailable), want: contract.RestoreReasonSigningKeyUnavailable},
+		{name: "signature invalid", err: fmt.Errorf("wrap: %w", ErrSignatureInvalid), want: contract.RestoreReasonSignatureInvalid},
+		{name: "binding mismatch", err: fmt.Errorf("wrap: %w", errArchiveBindingMismatch), want: contract.RestoreReasonBindingMismatch},
+		{name: "digest mismatch", err: fmt.Errorf("wrap: %w", errArchiveDigestMismatch), want: contract.RestoreReasonDigestMismatch},
+		{name: "checkpoint entry cap", err: fmt.Errorf("extract: %w: checkpoint archive has more than 4096 entries", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
+		{name: "checkpoint byte cap", err: fmt.Errorf("extract: %w: checkpoint archive exceeds 8589934592 bytes", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
+		{name: "rootfs-diff device rejected", err: fmt.Errorf("apply rootfs-diff: %w: disallowed device entry | note", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
+		{name: "download size cap", err: fmt.Errorf("fetch checkpoint.tar: %w: checkpoint.tar exceeds maximum allowed download size", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
+		{name: "other failure", err: errors.New("runc restore exited 1"), want: contract.RestoreReasonFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restoreFailureReason(tc.err); got != tc.want {
+				t.Fatalf("restoreFailureReason(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeRestore_ArchiveRejectedFallsBackToColdStart(t *testing.T) {
+	cases := []struct {
+		name              string
+		setupStore        func(t *testing.T) *trackingStore
+		ops               *fakeRestoreOps
+		wantExtracted     int
+		wantRestored      int
+		wantNoTarDownload bool
+		wantEventMatch    string
+	}{
+		{
+			name: "extract rejects oversized or disallowed checkpoint.tar",
+			setupStore: func(t *testing.T) *trackingStore {
+				return &trackingStore{memStore: readySnapshotWithArchive(t, newMemStore())}
+			},
+			ops: &fakeRestoreOps{
+				extractErr: fmt.Errorf("%w: checkpoint archive has more than 4096 entries", contract.ErrArchiveRejected),
+			},
+			wantExtracted:  1,
+			wantRestored:   0,
+			wantEventMatch: "more than 4096 entries",
+		},
+		{
+			name: "restore rejects rootfs-diff device node or limit violation",
+			setupStore: func(t *testing.T) *trackingStore {
+				return &trackingStore{memStore: readySnapshotWithArchive(t, newMemStore())}
+			},
+			ops: &fakeRestoreOps{
+				restoreErr: fmt.Errorf("apply rootfs-diff: %w: rootfs-diff archive contains disallowed device entry", contract.ErrArchiveRejected),
+			},
+			wantExtracted:  1,
+			wantRestored:   0,
+			wantEventMatch: "disallowed device entry",
+		},
+		{
+			name: "manifest declares checkpoint.tar over shared 8 GiB cap",
+			setupStore: func(t *testing.T) *trackingStore {
+				store := &trackingStore{memStore: newMemStore()}
+				mf := boundManifest("ps-web-0-deadbeef")
+				specJSON := []byte(`{"ociVersion":"1.1.0"}`)
+				mf.SpecSHA256, _, _ = SHA256Reader(bytes.NewReader(specJSON))
+				mf.TarSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+				mf.TarBytes = contract.MaxCheckpointTarBytes + 1
+				payload, err := json.Marshal(mf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				env, err := testArchiveSigner.Sign(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prefix := mf.Bucket + "/" + ArchivePrefix(mf.Path, mf.Snapshot) + "/"
+				store.objects[prefix+"manifest.json"] = env
+				store.objects[prefix+"spec.json"] = specJSON
+				store.objects[prefix+"checkpoint.tar"] = []byte("never-fetched")
+				return store
+			},
+			ops:               &fakeRestoreOps{},
+			wantExtracted:     0,
+			wantRestored:      0,
+			wantNoTarDownload: true,
+			wantEventMatch:    "exceeds maximum allowed download size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := workOrderSnapshot("ps-web-0-deadbeef")
+			_ = contract.SetCondition(ps, metav1.Condition{Type: contract.CondReady, Status: metav1.ConditionTrue, Reason: contract.ReasonSucceeded})
+			pod := replacementPodOnNode("ps-web-0-deadbeef")
+			c := newClient(t, ps, pod)
+			rec := record.NewFakeRecorder(10)
+			store := tc.setupStore(t)
+			r := &NodeRestoreReconciler{
+				Keyring:    testArchiveKeyring,
+				ClusterUID: testClusterUID,
+				Client:     c,
+				NodeName:   "node-a",
+				Ops:        tc.ops,
+				Store:      store,
+				WorkDir:    t.TempDir(),
+				Recorder:   rec,
+			}
+
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantNoTarDownload {
+				for _, fetched := range store.gets {
+					if strings.Contains(fetched, "checkpoint.tar") {
+						t.Fatalf("checkpoint.tar was fetched (%s); oversized manifest.TarBytes must fail before download", fetched)
+					}
+				}
+			}
+			if len(tc.ops.extracted) != tc.wantExtracted {
+				t.Fatalf("extracted count = %d, want %d", len(tc.ops.extracted), tc.wantExtracted)
+			}
+			if len(tc.ops.restored) != tc.wantRestored {
+				t.Fatalf("restored count = %d, want %d", len(tc.ops.restored), tc.wantRestored)
+			}
+			got := &corev1.Pod{}
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "web-1"}, got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Annotations[contract.AnnotationRestoreStatus] != contract.RestoreStatusFailed {
+				t.Fatalf("restore status = %q, want %q", got.Annotations[contract.AnnotationRestoreStatus], contract.RestoreStatusFailed)
+			}
+			if got.Annotations[contract.AnnotationRestoreReason] != contract.RestoreReasonArchiveRejected {
+				t.Fatalf("restore reason = %q, want %q", got.Annotations[contract.AnnotationRestoreReason], contract.RestoreReasonArchiveRejected)
+			}
+			select {
+			case ev := <-rec.Events:
+				if !strings.Contains(ev, "Warning RestoreFailed") ||
+					!strings.Contains(ev, contract.RestoreReasonArchiveRejected) ||
+					!strings.Contains(ev, tc.wantEventMatch) {
+					t.Fatalf("event = %q, want Warning RestoreFailed with %q and %q", ev, contract.RestoreReasonArchiveRejected, tc.wantEventMatch)
+				}
+			default:
+				t.Fatal("expected Warning RestoreFailed event, got none")
+			}
+		})
+	}
 }

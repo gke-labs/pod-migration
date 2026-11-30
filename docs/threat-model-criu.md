@@ -139,10 +139,11 @@ A central risk in process checkpoint and restore is **unauthorized privilege gai
   - Signing doesn't stop anyone from reading an archive. Only a bucket that only the CRIU engine uses, granting object access to its two service accounts alone, keeps others out (R5, section 4). Even then, whoever can get a token for either of them, has storage access through the project, or compromises a node, can read archives, and delete or corrupt them (forcing cold starts).
   - Archives written before signing are refused, and their replacements start cold.
   - The commit point reads the trigger once more, after `manifest.json` is uploaded. A trigger that passes to another PodMigrationJob after that read isn't seen: the snapshot goes Ready, and that job's restore refuses the archive (cold start).
-- **Archive Size Bounds**: Strict caps prevent denial-of-service via resource exhaustion:
-  - Metadata files (`manifest.json`, `spec.json`): Capped at 4 MiB.
-  - Archive payload (`checkpoint.tar`): Capped at 8 GiB.
-- **Safe Unpacking**: The filesystem layer (`rootfs-diff.tar`) is applied strictly via containerd's `archive.Apply` into a mounted, isolated snapshot root. Unpacking rejects directory traversal (`..`), path escapes, and tar-slip attempts (regular files and dirs only; sparse files rejected).
+- **Archive Size Bounds (R6, in place for CRIU)**: Explicit byte and entry caps prevent denial-of-service via resource exhaustion; any violation fails the restore closed with `ArchiveRejected` so the replacement cold-starts:
+  - Metadata files (`manifest.json`, `spec.json`): Capped at 4 MiB on download.
+  - Checkpoint archive (`checkpoint.tar`): Capped at 8 GiB on download (shared constant `contract.MaxCheckpointTarBytes`), and explicitly counted on validate and unpack at most 4096 entries and 8 GiB total payload bytes summed across entry headers and checked before writing (with a bounded raw stream limit against oversized tar framing/PAX headers).
+  - Filesystem diff (`rootfs-diff.tar`): Decompressed stream wrapped in a counting reader that fails closed after 8 GiB decompressed bytes, with an `archive.WithFilter` cap of 100,000 entries and cumulative declared size checked before extraction.
+- **Safe Unpacking (R6, in place for CRIU)**: `checkpoint.tar` validation and extraction allow directories and regular files only, rejecting `..` traversal, absolute paths, symlinks, hardlinks, block and character device nodes, FIFOs, and GNU/PAX sparse entries while stripping special permission bits (`mode & 0o777`). The filesystem layer (`rootfs-diff.tar`) is applied strictly via containerd's `archive.Apply` into a mounted, isolated snapshot root, with `archive.WithFilter` rejecting block and character device nodes and GNU/PAX sparse entries. Any violation fails the restore closed with `pod-migrate.io/psengine-restore-reason: ArchiveRejected`.
 
 ### R3. OCI Spec Adaptation & Privilege Boundaries (Partial; R3 is still open, see C10 in `docs/design/engine-contract.md`)
 

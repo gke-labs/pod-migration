@@ -16,9 +16,13 @@
 package node
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -32,6 +36,7 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/errdefs"
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -2187,4 +2192,324 @@ func TestRestorer_RuncCallsUseHostRuncPATH(t *testing.T) {
 			t.Errorf("runc call %d env = %v, want %v", i, env, hostRuncEnv)
 		}
 	}
+}
+
+type rootfsTarEntry struct {
+	hdr  tar.Header
+	body []byte
+}
+
+func writeRootfsDiffTar(t *testing.T, gzipped bool, entries []rootfsTarEntry) string {
+	t.Helper()
+	uid := os.Getuid()
+	gid := os.Getgid()
+	var buf bytes.Buffer
+	var out io.Writer = &buf
+	var gzw *gzip.Writer
+	if gzipped {
+		gzw = gzip.NewWriter(&buf)
+		out = gzw
+	}
+	tw := tar.NewWriter(out)
+	for _, e := range entries {
+		h := e.hdr
+		h.Uid = uid
+		h.Gid = gid
+		if h.Typeflag == tar.TypeReg {
+			h.Size = int64(len(e.body))
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatalf("write tar header %q: %v", h.Name, err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatalf("write tar body %q: %v", h.Name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if gzw != nil {
+		if err := gzw.Close(); err != nil {
+			t.Fatalf("close gzip writer: %v", err)
+		}
+	}
+	tarPath := filepath.Join(t.TempDir(), "rootfs-diff.tar")
+	if err := os.WriteFile(tarPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write rootfs-diff.tar: %v", err)
+	}
+	return tarPath
+}
+
+func newPrepareRootfsRestorer(tmpDir string, seedTarget func(target string) error, cleaned *[]string) *restorer {
+	return &restorer{
+		pmRootDir: tmpDir,
+		getImageChainIDFn: func(ctx context.Context, imageName string) (string, error) {
+			return "sha256:parent123", nil
+		},
+		createLeaseFn: func(ctx context.Context, id string, labels map[string]string) error {
+			return nil
+		},
+		prepareSnapshotFn: func(ctx context.Context, k, parent string) ([]mount.Mount, error) {
+			return nil, nil
+		},
+		mountAllFn: func(mounts []mount.Mount, target string) error {
+			if seedTarget != nil {
+				return seedTarget(target)
+			}
+			return nil
+		},
+		unmountTreeFn: func(dir string) error {
+			if cleaned != nil {
+				*cleaned = append(*cleaned, "unmount:"+dir)
+			}
+			return nil
+		},
+		removeSnapshotFn: func(ctx context.Context, k string) error {
+			if cleaned != nil {
+				*cleaned = append(*cleaned, "snapshot-remove:"+k)
+			}
+			return nil
+		},
+		deleteLeaseFn: func(ctx context.Context, lid string) error {
+			if cleaned != nil {
+				*cleaned = append(*cleaned, "lease-delete:"+lid)
+			}
+			return nil
+		},
+	}
+}
+
+func TestPrepareRootfs_AppliesValidRootfsDiff(t *testing.T) {
+	for _, gzipped := range []bool{false, true} {
+		name := "plain"
+		if gzipped {
+			name = "gzipped"
+		}
+		t.Run(name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			bundleDir := filepath.Join(tmpDir, "bundles", "pm-valid-diff")
+			diffPath := writeRootfsDiffTar(t, gzipped, []rootfsTarEntry{
+				{hdr: tar.Header{Name: "app", Mode: 0o755, Typeflag: tar.TypeDir}},
+				{hdr: tar.Header{Name: "app/state.txt", Mode: 0o644, Typeflag: tar.TypeReg}, body: []byte("warm-state")},
+				{hdr: tar.Header{Name: "app/current", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "state.txt"}},
+				{hdr: tar.Header{Name: ".wh.removed.txt", Mode: 0o644, Typeflag: tar.TypeReg}},
+			})
+			r := newPrepareRootfsRestorer(tmpDir, func(target string) error {
+				return os.WriteFile(filepath.Join(target, "removed.txt"), []byte("old"), 0o644)
+			}, nil)
+
+			rootfs, err := r.prepareRootfs(context.Background(), "app:v1", "pm-valid-diff", bundleDir, diffPath, nil)
+			if err != nil {
+				t.Fatalf("prepareRootfs failed on valid %s diff: %v", name, err)
+			}
+			got, err := os.ReadFile(filepath.Join(rootfs, "app", "state.txt"))
+			if err != nil || string(got) != "warm-state" {
+				t.Fatalf("app/state.txt = %q, err=%v; want warm-state", string(got), err)
+			}
+			linkTarget, err := os.Readlink(filepath.Join(rootfs, "app", "current"))
+			if err != nil || linkTarget != "state.txt" {
+				t.Fatalf("app/current symlink = %q, err=%v; want state.txt", linkTarget, err)
+			}
+			if _, err := os.Stat(filepath.Join(rootfs, "removed.txt")); !os.IsNotExist(err) {
+				t.Fatalf("whiteout did not delete removed.txt")
+			}
+			for _, d := range []string{"tmp", "run"} {
+				if fi, err := os.Stat(filepath.Join(rootfs, d)); err != nil || !fi.IsDir() {
+					t.Fatalf("expected %s dir in rootfs, got fi=%v err=%v", d, fi, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPrepareRootfs_RejectsRootfsDiffLimitsAndDevices(t *testing.T) {
+	t.Run("too many entries", func(t *testing.T) {
+		origEntries := rootfsDiffMaxEntries
+		rootfsDiffMaxEntries = 5
+		t.Cleanup(func() { rootfsDiffMaxEntries = origEntries })
+
+		makeEntries := func(n int) []rootfsTarEntry {
+			out := make([]rootfsTarEntry, n)
+			for i := 0; i < n; i++ {
+				out[i] = rootfsTarEntry{
+					hdr:  tar.Header{Name: fmt.Sprintf("f-%d.txt", i), Mode: 0o644, Typeflag: tar.TypeReg},
+					body: []byte("ok"),
+				}
+			}
+			return out
+		}
+
+		// Exact cap (5 entries) must pass.
+		okDir := t.TempDir()
+		okDiff := writeRootfsDiffTar(t, true, makeEntries(5))
+		rOK := newPrepareRootfsRestorer(okDir, nil, nil)
+		if _, err := rOK.prepareRootfs(context.Background(), "app:v1", "pm-ok", filepath.Join(okDir, "bundles", "pm-ok"), okDiff, nil); err != nil {
+			t.Fatalf("prepareRootfs rejected diff at entry cap: %v", err)
+		}
+
+		// Cap + 1 (6 entries) must fail closed and roll back.
+		badDir := t.TempDir()
+		badBundle := filepath.Join(badDir, "bundles", "pm-over-entries")
+		badDiff := writeRootfsDiffTar(t, true, makeEntries(6))
+		var cleaned []string
+		rBad := newPrepareRootfsRestorer(badDir, nil, &cleaned)
+		_, err := rBad.prepareRootfs(context.Background(), "app:v1", "pm-over-entries", badBundle, badDiff, nil)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "rootfs-diff archive has more than 5 entries") {
+			t.Fatalf("err = %v, want ErrArchiveRejected with 'rootfs-diff archive has more than 5 entries'", err)
+		}
+		if _, statErr := os.Stat(badBundle); !os.IsNotExist(statErr) {
+			t.Fatalf("rollback did not remove bundleDir %s", badBundle)
+		}
+	})
+
+	t.Run("too many decompressed bytes (gzip expansion)", func(t *testing.T) {
+		origBytes := rootfsDiffMaxBytes
+		rootfsDiffMaxBytes = 4096
+		t.Cleanup(func() { rootfsDiffMaxBytes = origBytes })
+
+		// Small gzip (<200 bytes on disk) that expands to 64 KiB (> 4096 bytes).
+		diffPath := writeRootfsDiffTar(t, true, []rootfsTarEntry{
+			{hdr: tar.Header{Name: "bomb.bin", Mode: 0o644, Typeflag: tar.TypeReg}, body: make([]byte, 64*1024)},
+		})
+		fi, err := os.Stat(diffPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() >= 4096 {
+			t.Fatalf("test fixture expected compressed size < 4096, got %d", fi.Size())
+		}
+
+		tmpDir := t.TempDir()
+		bundleDir := filepath.Join(tmpDir, "bundles", "pm-gzip-bomb")
+		var cleaned []string
+		r := newPrepareRootfsRestorer(tmpDir, nil, &cleaned)
+		_, err = r.prepareRootfs(context.Background(), "app:v1", "pm-gzip-bomb", bundleDir, diffPath, nil)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "rootfs-diff archive exceeds 4096 bytes") {
+			t.Fatalf("err = %v, want ErrArchiveRejected with 'rootfs-diff archive exceeds 4096 bytes'", err)
+		}
+		if _, statErr := os.Stat(bundleDir); !os.IsNotExist(statErr) {
+			t.Fatalf("rollback did not remove bundleDir %s", bundleDir)
+		}
+	})
+
+	t.Run("decompressed stream byte cap enforced by counting reader even with zero-size files", func(t *testing.T) {
+		origBytes := rootfsDiffMaxBytes
+		rootfsDiffMaxBytes = 1024
+		t.Cleanup(func() { rootfsDiffMaxBytes = origBytes })
+
+		// 5 zero-byte files have sum(hdr.Size) == 0, but their decompressed tar headers
+		// total 5*512 + 1024 = 3584 bytes > 1024, specifically exercising maxBytesReader.
+		entries := make([]rootfsTarEntry, 5)
+		for i := range entries {
+			entries[i] = rootfsTarEntry{hdr: tar.Header{Name: fmt.Sprintf("empty-%d", i), Mode: 0o644, Typeflag: tar.TypeReg}}
+		}
+		diffPath := writeRootfsDiffTar(t, true, entries)
+
+		tmpDir := t.TempDir()
+		bundleDir := filepath.Join(tmpDir, "bundles", "pm-header-bomb")
+		r := newPrepareRootfsRestorer(tmpDir, nil, nil)
+		_, err := r.prepareRootfs(context.Background(), "app:v1", "pm-header-bomb", bundleDir, diffPath, nil)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "rootfs-diff archive exceeds 1024 bytes") {
+			t.Fatalf("err = %v, want ErrArchiveRejected with 'rootfs-diff archive exceeds 1024 bytes'", err)
+		}
+	})
+
+	deviceCases := []struct {
+		name     string
+		typeflag byte
+		devName  string
+		major    int64
+		minor    int64
+	}{
+		{name: "character device", typeflag: tar.TypeChar, devName: "dev/null", major: 1, minor: 3},
+		{name: "block device", typeflag: tar.TypeBlock, devName: "dev/sda", major: 8, minor: 0},
+	}
+	for _, tc := range deviceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			diffPath := writeRootfsDiffTar(t, true, []rootfsTarEntry{
+				{hdr: tar.Header{Name: "ok.txt", Mode: 0o644, Typeflag: tar.TypeReg}, body: []byte("hi")},
+				{hdr: tar.Header{Name: tc.devName, Mode: 0o600, Typeflag: tc.typeflag, Devmajor: tc.major, Devminor: tc.minor}},
+			})
+			tmpDir := t.TempDir()
+			bundleDir := filepath.Join(tmpDir, "bundles", "pm-dev")
+			var cleaned []string
+			r := newPrepareRootfsRestorer(tmpDir, nil, &cleaned)
+			_, err := r.prepareRootfs(context.Background(), "app:v1", "pm-dev", bundleDir, diffPath, nil)
+			if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "disallowed device entry") {
+				t.Fatalf("err = %v, want ErrArchiveRejected mentioning 'disallowed device entry'", err)
+			}
+			if _, statErr := os.Stat(bundleDir); !os.IsNotExist(statErr) {
+				t.Fatalf("rollback did not remove bundleDir %s", bundleDir)
+			}
+		})
+	}
+
+	t.Run("GNU sparse entry rejected", func(t *testing.T) {
+		tarPath := filepath.Join(t.TempDir(), "rootfs-diff.tar")
+		f, err := os.Create(tarPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRawOldGNUSparseHeader(f, "sparse.bin", 5, 100000); err != nil {
+			t.Fatal(err)
+		}
+		var dataPadded [512]byte
+		copy(dataPadded[:], []byte("12345"))
+		if _, err := f.Write(dataPadded[:]); err != nil {
+			t.Fatal(err)
+		}
+		var zeroBlocks [1024]byte
+		if _, err := f.Write(zeroBlocks[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		tmpDir := t.TempDir()
+		r := newPrepareRootfsRestorer(tmpDir, nil, nil)
+		_, err = r.prepareRootfs(context.Background(), "app:v1", "pm-sparse", filepath.Join(tmpDir, "bundles", "pm-sparse"), tarPath, nil)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "sparse") {
+			t.Fatalf("err = %v, want ErrArchiveRejected mentioning 'sparse'", err)
+		}
+	})
+
+	t.Run("PAX sparse entry rejected", func(t *testing.T) {
+		tarPath := filepath.Join(t.TempDir(), "rootfs-diff.tar")
+		f, err := os.Create(tarPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paxPayload := []byte("24 GNU.sparse.size=1000\n")
+		if err := writeRawTarHeader(f, "PaxHeaders.X/sparse.bin", tar.TypeXHeader, int64(len(paxPayload))); err != nil {
+			t.Fatal(err)
+		}
+		var paxPadded [512]byte
+		copy(paxPadded[:], paxPayload)
+		if _, err := f.Write(paxPadded[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRawTarHeader(f, "sparse.bin", tar.TypeReg, 5); err != nil {
+			t.Fatal(err)
+		}
+		var regPadded [512]byte
+		copy(regPadded[:], []byte("12345"))
+		if _, err := f.Write(regPadded[:]); err != nil {
+			t.Fatal(err)
+		}
+		var zeroBlocks [1024]byte
+		if _, err := f.Write(zeroBlocks[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		tmpDir := t.TempDir()
+		r := newPrepareRootfsRestorer(tmpDir, nil, nil)
+		_, err = r.prepareRootfs(context.Background(), "app:v1", "pm-pax-sparse", filepath.Join(tmpDir, "bundles", "pm-pax-sparse"), tarPath, nil)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "PAX sparse") {
+			t.Fatalf("err = %v, want ErrArchiveRejected mentioning 'PAX sparse'", err)
+		}
+	})
 }

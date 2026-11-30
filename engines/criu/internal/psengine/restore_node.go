@@ -366,7 +366,6 @@ func (r *NodeRestoreReconciler) restore(ctx context.Context, pod *corev1.Pod, ps
 
 	const (
 		maxMetadataBytes = 4 << 20 // 4 MiB max for metadata files (manifest.json, spec.json)
-		maxTarBytes      = 8 << 30 // 8 GiB max for checkpoint.tar archive
 	)
 
 	prefix := ArchivePrefix(spec.Path, psName)
@@ -415,7 +414,7 @@ func (r *NodeRestoreReconciler) restore(ctx context.Context, pod *corev1.Pod, ps
 		return fmt.Errorf("fetch spec.json: %w", err)
 	}
 	tarPath := filepath.Join(dir, "checkpoint.tar")
-	if _, err := r.fetch(ctx, spec.Bucket, path.Join(prefix, "checkpoint.tar"), tarPath, mf.TarSHA256, mf.TarBytes, maxTarBytes); err != nil {
+	if _, err := r.fetch(ctx, spec.Bucket, path.Join(prefix, "checkpoint.tar"), tarPath, mf.TarSHA256, mf.TarBytes, contract.MaxCheckpointTarBytes); err != nil {
 		return fmt.Errorf("fetch checkpoint.tar: %w", err)
 	}
 
@@ -488,6 +487,8 @@ func restoreFailureReason(err error) string {
 		return contract.RestoreReasonBindingMismatch
 	case errors.Is(err, errArchiveDigestMismatch):
 		return contract.RestoreReasonDigestMismatch
+	case errors.Is(err, contract.ErrArchiveRejected):
+		return contract.RestoreReasonArchiveRejected
 	default:
 		return contract.RestoreReasonFailed
 	}
@@ -498,7 +499,7 @@ func restoreFailureReason(err error) string {
 // spec); for the tar the caller reads from dst.
 func (r *NodeRestoreReconciler) fetch(ctx context.Context, bucket, object, dst, expectedSHA string, expectedSize, maxBytes int64) ([]byte, error) {
 	if maxBytes > 0 && expectedSize > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum allowed download size (%d bytes)", object, maxBytes)
+		return nil, fmt.Errorf("%w: %s exceeds maximum allowed download size (%d bytes)", contract.ErrArchiveRejected, object, maxBytes)
 	}
 	cfg := r.parallelConfig()
 	if rangeStore, ok := r.Store.(RangeObjectStore); ok && expectedSize >= cfg.ThresholdBytes {
@@ -526,7 +527,7 @@ func (r *NodeRestoreReconciler) fetch(ctx context.Context, bucket, object, dst, 
 		return nil, cerr
 	}
 	if maxBytes > 0 && n > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum allowed download size (%d bytes)", object, maxBytes)
+		return nil, fmt.Errorf("%w: %s exceeds maximum allowed download size (%d bytes)", contract.ErrArchiveRejected, object, maxBytes)
 	}
 	if expectedSHA != "" {
 		if got := hex.EncodeToString(h.Sum(nil)); got != expectedSHA {
@@ -538,7 +539,7 @@ func (r *NodeRestoreReconciler) fetch(ctx context.Context, bucket, object, dst, 
 
 func (r *NodeRestoreReconciler) parallelFetch(ctx context.Context, s RangeObjectStore, bucket, object, dst, expectedSHA string, totalBytes, maxBytes int64, cfg ParallelUploadConfig) ([]byte, error) {
 	if maxBytes > 0 && totalBytes > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum allowed download size (%d bytes)", object, maxBytes)
+		return nil, fmt.Errorf("%w: %s exceeds maximum allowed download size (%d bytes)", contract.ErrArchiveRejected, object, maxBytes)
 	}
 
 	f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)

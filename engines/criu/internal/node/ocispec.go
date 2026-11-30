@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -389,7 +390,7 @@ func ValidateCheckpointTar(entries []string) error {
 			missing = append(missing, "checkpoint/pstree.img")
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("checkpoint tar invalid, missing: %s", strings.Join(missing, ", "))
+			return fmt.Errorf("%w: checkpoint tar invalid, missing: %s", contract.ErrArchiveRejected, strings.Join(missing, ", "))
 		}
 		return nil
 	}
@@ -403,7 +404,7 @@ func ValidateCheckpointTar(entries []string) error {
 		missing = append(missing, "pstree.img")
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("checkpoint tar invalid, missing: %s", strings.Join(missing, ", "))
+		return fmt.Errorf("%w: checkpoint tar invalid, missing: %s", contract.ErrArchiveRejected, strings.Join(missing, ", "))
 	}
 	return nil
 }

@@ -16,6 +16,7 @@
 package node
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,10 +39,26 @@ import (
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/containerd/errdefs"
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 	"github.com/moby/sys/mountinfo"
 	"github.com/opencontainers/image-spec/identity"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+const (
+	// DefaultRootfsDiffMaxBytes is the maximum number of decompressed bytes
+	// accepted when applying rootfs-diff.tar (C10 R6).
+	DefaultRootfsDiffMaxBytes = contract.MaxCheckpointTarBytes
+	// DefaultRootfsDiffMaxEntries is the maximum number of tar entries
+	// accepted when applying rootfs-diff.tar (C10 R6).
+	DefaultRootfsDiffMaxEntries = 100000
+)
+
+// Package-level rootfs-diff limits that unit tests may override with small values.
+var (
+	rootfsDiffMaxBytes   = DefaultRootfsDiffMaxBytes
+	rootfsDiffMaxEntries = DefaultRootfsDiffMaxEntries
 )
 
 // Host paths. /var/lib/pod-migrate is a Bidirectional hostPath mount at the
@@ -555,26 +572,8 @@ func (r *restorer) prepareRootfs(ctx context.Context, imageName, key, bundleDir,
 	}
 	rootfs = targetRootfs
 	if _, err := os.Stat(rootfsDiffTar); err == nil {
-		f, err := os.Open(rootfsDiffTar)
-		if err != nil {
+		if err := r.applyRootfsDiff(ctx, rootfs, rootfsDiffTar); err != nil {
 			return rootfs, err
-		}
-		defer f.Close()
-		// containerd 2.x writes rootfs-diff.tar gzip-compressed despite the
-		// name; DecompressStream auto-detects plain/gz/zstd.
-		dec, err := compression.DecompressStream(f)
-		if err != nil {
-			return rootfs, fmt.Errorf("rootfs-diff decompress: %w", err)
-		}
-		defer dec.Close()
-		if r.applyDiffFn != nil {
-			if err := r.applyDiffFn(ctx, rootfs, dec); err != nil {
-				return rootfs, fmt.Errorf("apply rootfs-diff: %w", err)
-			}
-		} else {
-			if _, err := archive.Apply(ctx, rootfs, dec); err != nil {
-				return rootfs, fmt.Errorf("apply rootfs-diff: %w", err)
-			}
 		}
 	}
 	// Scratch images ship no /tmp — CRIU's pivot-root bookkeeping needs a
@@ -585,6 +584,72 @@ func (r *restorer) prepareRootfs(ctx context.Context, imageName, key, bundleDir,
 		}
 	}
 	return rootfs, nil
+}
+
+// rootfsDiffFilter enforces C10 R6 entry count, device-node rejection, and
+// declared-size bounds when applying rootfs-diff.tar through containerd's
+// archive.Apply.
+func rootfsDiffFilter(maxEntries int, maxBytes int64) archive.Filter {
+	var entryCount int
+	var totalFileBytes int64
+	return func(hdr *tar.Header) (bool, error) {
+		entryCount++
+		if entryCount > maxEntries {
+			return false, fmt.Errorf("%w: rootfs-diff archive has more than %d entries", contract.ErrArchiveRejected, maxEntries)
+		}
+		if hdr.Typeflag == tar.TypeBlock || hdr.Typeflag == tar.TypeChar {
+			return false, fmt.Errorf("%w: rootfs-diff archive contains disallowed device entry %q (type %q)", contract.ErrArchiveRejected, hdr.Name, hdr.Typeflag)
+		}
+		if hdr.Typeflag == tar.TypeGNUSparse {
+			return false, fmt.Errorf("%w: rootfs-diff archive contains unsupported sparse entry %q", contract.ErrArchiveRejected, hdr.Name)
+		}
+		for k := range hdr.PAXRecords {
+			if strings.HasPrefix(k, "GNU.sparse.") || k == "GNU.sparse" {
+				return false, fmt.Errorf("%w: rootfs-diff archive contains unsupported PAX sparse entry %q", contract.ErrArchiveRejected, hdr.Name)
+			}
+		}
+		if hdr.Size < 0 {
+			return false, fmt.Errorf("%w: rootfs-diff archive entry %q has negative size %d", contract.ErrArchiveRejected, hdr.Name, hdr.Size)
+		}
+		if hdr.Size > maxBytes-totalFileBytes {
+			return false, fmt.Errorf("%w: rootfs-diff archive exceeds %d bytes", contract.ErrArchiveRejected, maxBytes)
+		}
+		totalFileBytes += hdr.Size
+		return true, nil
+	}
+}
+
+func (r *restorer) applyRootfsDiff(ctx context.Context, rootfs, rootfsDiffTar string) error {
+	f, err := os.Open(rootfsDiffTar)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// containerd 2.x writes rootfs-diff.tar gzip-compressed despite the
+	// name; DecompressStream auto-detects plain/gz/zstd.
+	dec, err := compression.DecompressStream(f)
+	if err != nil {
+		return fmt.Errorf("rootfs-diff decompress: %w", err)
+	}
+	defer dec.Close()
+
+	maxBytes := rootfsDiffMaxBytes
+	maxEntries := rootfsDiffMaxEntries
+	bounded := &maxBytesReader{
+		r:    dec,
+		max:  maxBytes,
+		name: "rootfs-diff archive",
+	}
+	if r.applyDiffFn != nil {
+		if err := r.applyDiffFn(ctx, rootfs, bounded); err != nil {
+			return fmt.Errorf("apply rootfs-diff: %w", err)
+		}
+		return nil
+	}
+	if _, err := archive.Apply(ctx, rootfs, bounded, archive.WithFilter(rootfsDiffFilter(maxEntries, maxBytes))); err != nil {
+		return fmt.Errorf("apply rootfs-diff: %w", err)
+	}
+	return nil
 }
 
 type restoreInputs struct {

@@ -28,6 +28,7 @@ package contract
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -151,8 +152,16 @@ const (
 	// RestoreReasonDigestMismatch: spec.json or checkpoint.tar doesn't match
 	// the digests in the signed manifest.
 	RestoreReasonDigestMismatch = "ArchiveDigestMismatch"
+	// RestoreReasonArchiveRejected: the archive exceeded a download, unpack or
+	// rootfs-diff byte or entry limit, or contained a disallowed or malformed
+	// tar entry (C10 R6).
+	RestoreReasonArchiveRejected = "ArchiveRejected"
 	// RestoreReasonFailed: any other failure.
 	RestoreReasonFailed = "RestoreFailed"
+
+	// MaxCheckpointTarBytes is the maximum size of checkpoint.tar (8 GiB),
+	// enforced on download and when validating or unpacking the archive (C10 R6).
+	MaxCheckpointTarBytes int64 = 8 << 30
 
 	// AnnotationSnapshot records the snapshot name restored into the pod, stamped
 	// by the node agent upon successful restore. Unlike */ps-name, which CompleteRestore
@@ -161,6 +170,10 @@ const (
 	// belong to this pod.
 	AnnotationSnapshot = "pod-migrate.io/psengine-snapshot"
 )
+
+// ErrArchiveRejected marks a checkpoint or rootfs-diff archive refused for
+// violating size, entry count, path safety, or entry type limits (C10 R6).
+var ErrArchiveRejected = errors.New("archive rejected")
 
 // The engine's API group and what follows from it. They hold DefaultGroup
 // until SetGroup changes them. They aren't synchronized: main sets the group

@@ -17,12 +17,18 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/errdefs"
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
 
 type fakeGlueTask struct {
@@ -279,5 +285,73 @@ func TestPSEngineUnfreezeContainer_TaskLookupErrors(t *testing.T) {
 	}
 	if err := nodeTaskErr.PSEngineUnfreezeContainer(ctx, "ns", "pod", "pod-uid-42", "ctr"); err == nil {
 		t.Fatal("expected error on non-notfound task lookup error, got nil")
+	}
+}
+
+func TestPSEngineRestore_PreservesArchiveRejectedError(t *testing.T) {
+	ctx := context.Background()
+	srcSpecBytes, err := json.Marshal(sampleSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, withNotes := range []bool{false, true} {
+		name := "without notes"
+		if withNotes {
+			name = "with notes"
+		}
+		t.Run(name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			holderSpec := sampleTargetSpec()
+			n := &Node{
+				Restorer: &restorer{
+					pmRootDir: tmpDir,
+					findContainerFn: func(ctx context.Context, podNS, podName, podUID, containerName string) (*containerRef, error) {
+						return &containerRef{
+							ID:        "holder-1",
+							SandboxID: "sb-1",
+							Pid:       1234,
+							Spec:      holderSpec,
+							ImageName: "app:v1",
+						}, nil
+					},
+					readProcCgroupFn: func(pid int) ([]byte, error) {
+						return []byte("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-holder.scope\n"), nil
+					},
+					openPodNetnsFn: func(holderPid int) (*os.File, error) {
+						return os.CreateTemp(t.TempDir(), "netns")
+					},
+					execNetnsFn: func(ctx context.Context, netns *os.File, name string, args ...string) (string, error) {
+						if withNotes {
+							return "", nil
+						}
+						return "not found", errors.New("not found")
+					},
+					runcDeleteFn:     func(ctx context.Context, cid string) error { return nil },
+					unmountTreeFn:    func(dir string) error { return nil },
+					removeSnapshotFn: func(ctx context.Context, k string) error { return nil },
+					deleteLeaseFn:    func(ctx context.Context, lid string) error { return nil },
+					prepareRootfsFn: func(ctx context.Context, imageName, key, bundleDir, rootfsDiffTar string, labels map[string]string) (string, error) {
+						return "", fmt.Errorf("apply rootfs-diff: %w: rootfs-diff archive contains disallowed device entry", contract.ErrArchiveRejected)
+					},
+				},
+			}
+			_, _, err := n.PSEngineRestore(ctx, PSEngineRestoreInputs{
+				SnapshotName:  "ps-1",
+				PodNamespace:  "default",
+				TargetPod:     "web-1",
+				ContainerName: "app",
+				SourcePodUID:  "src-uid",
+				TargetPodUID:  "tgt-uid",
+				CheckpointDir: filepath.Join(tmpDir, "chk"),
+				SpecJSON:      srcSpecBytes,
+				ImageName:     "app:v1",
+			})
+			if !errors.Is(err, contract.ErrArchiveRejected) {
+				t.Fatalf("PSEngineRestore err = %v, want errors.Is(err, contract.ErrArchiveRejected)", err)
+			}
+			if withNotes && !strings.Contains(err.Error(), " | ") {
+				t.Fatalf("expected notes separator in error when notes present, got: %v", err)
+			}
+		})
 	}
 }
