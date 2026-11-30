@@ -927,6 +927,10 @@ func TestNodePreemptionReconciler_IneligiblePodRecordsEvent(t *testing.T) {
 	_ = pmv1alpha1.AddToScheme(scheme)
 
 	node := createTestNode("spot-node-ineligible", true, "taint-gke")
+	if node.Labels == nil {
+		node.Labels = map[string]string{}
+	}
+	node.Labels[engine.CRIUNodeLabel] = "true"
 	if node.Annotations == nil {
 		node.Annotations = map[string]string{}
 	}

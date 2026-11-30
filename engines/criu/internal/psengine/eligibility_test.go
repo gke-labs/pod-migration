@@ -159,6 +159,18 @@ func TestPSMTLaterPassDoesNotRejudgeRunningWorkOrder(t *testing.T) {
 				}
 			},
 		},
+		"node lost criu-node label": {
+			change: func(t *testing.T, c client.Client) {
+				node := &corev1.Node{}
+				if err := c.Get(context.Background(), types.NamespacedName{Name: "node-a"}, node); err != nil {
+					t.Fatal(err)
+				}
+				delete(node.Labels, contract.LabelCRIUNode)
+				if err := c.Update(context.Background(), node); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -229,6 +241,22 @@ func TestPSMTFirstPassOutcomesUnchanged(t *testing.T) {
 				return objs
 			},
 			wantReason: contract.ReasonRefused, wantMsg: "not opted in",
+		},
+		"node missing criu-node label": {
+			mutate: func(objs []client.Object) []client.Object {
+				n := criuNode("node-a", true)
+				delete(n.Labels, contract.LabelCRIUNode)
+				return replaceNode(objs, n)
+			},
+			wantReason: contract.ReasonRefused, wantMsg: contract.LabelCRIUNode,
+		},
+		"node criu-node label false": {
+			mutate: func(objs []client.Object) []client.Object {
+				n := criuNode("node-a", true)
+				n.Labels[contract.LabelCRIUNode] = "false"
+				return replaceNode(objs, n)
+			},
+			wantReason: contract.ReasonRefused, wantMsg: contract.LabelCRIUNode,
 		},
 		"node not criu-ready": {
 			mutate: func(objs []client.Object) []client.Object {

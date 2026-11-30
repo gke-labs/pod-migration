@@ -441,6 +441,9 @@ func (r *Runner) auditC2Eligibility(eng engine.Engine) ClauseResult {
 		readyNode := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "criu-ready-node",
+				Labels: map[string]string{
+					engine.CRIUNodeLabel: "true",
+				},
 				Annotations: map[string]string{
 					engine.CRIUNodeReadyAnnotation: "true",
 				},

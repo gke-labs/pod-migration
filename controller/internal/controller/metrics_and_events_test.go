@@ -1417,6 +1417,9 @@ func TestCoverageMetrics_CRIUAPIGroupResolution(t *testing.T) {
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "criu-node",
+			Labels: map[string]string{
+				engine.CRIUNodeLabel: "true",
+			},
 			Annotations: map[string]string{
 				engine.CRIUNodeReadyAnnotation: "true",
 			},

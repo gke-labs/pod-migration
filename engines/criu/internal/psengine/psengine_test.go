@@ -225,6 +225,7 @@ func sourcePod(name string, containers int, node string) *corev1.Pod {
 func criuNode(name string, ready bool) *corev1.Node {
 	n := &corev1.Node{}
 	n.Name = name
+	n.Labels = map[string]string{contract.LabelCRIUNode: "true"}
 	if ready {
 		n.Annotations = map[string]string{NodeReadyLabel: "true"}
 	}
@@ -481,6 +482,64 @@ func TestPSMTRefusesNonReadyNode(t *testing.T) {
 	cond := condition(ps, contract.CondCheckpoint)
 	if cond == nil || cond.Reason != contract.ReasonRefused {
 		t.Fatalf("want Refused, got %+v", cond)
+	}
+}
+
+func TestPSMTNodeOptInLabelEligibility(t *testing.T) {
+	cases := []struct {
+		name      string
+		labels    map[string]string
+		wantAllow bool
+	}{
+		{
+			name:      "criu-ready annotation without criu-node label",
+			labels:    nil,
+			wantAllow: false,
+		},
+		{
+			name:      "criu-ready annotation with criu-node=false",
+			labels:    map[string]string{contract.LabelCRIUNode: "false"},
+			wantAllow: false,
+		},
+		{
+			name:      "both criu-node=true label and criu-ready=true annotation",
+			labels:    map[string]string{contract.LabelCRIUNode: "true"},
+			wantAllow: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "node-b",
+					Labels:      tc.labels,
+					Annotations: map[string]string{NodeReadyLabel: "true"},
+				},
+			}
+			c := newClient(t,
+				pssc("pssc-x", "bkt", ""),
+				readyEnginePSP(t, "psp-criu", "default", "pssc-x"),
+				sourcePod("web-0", 1, "node-b"),
+				node,
+				psmtFor("web-0"),
+			)
+			cp := &fakeCheckpointer{}
+			reconcilePSMT(t, c, cp, "psmt-web-0-deadbeef")
+			ps := getSnapshot(t, c, contract.PodSnapshotName("web-0", "deadbeef-0000-1111"))
+			if tc.wantAllow {
+				if len(cp.got) != 1 {
+					t.Fatalf("eligible node must checkpoint, got %d calls", len(cp.got))
+				}
+				return
+			}
+			if len(cp.got) != 0 {
+				t.Fatalf("unlabeled node must be refused, got %d checkpoint calls", len(cp.got))
+			}
+			cond := condition(ps, contract.CondCheckpoint)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != contract.ReasonRefused || !strings.Contains(cond.Message, contract.LabelCRIUNode) {
+				t.Fatalf("want Checkpoint=False/Refused mentioning %s, got %+v", contract.LabelCRIUNode, cond)
+			}
+		})
 	}
 }
 
