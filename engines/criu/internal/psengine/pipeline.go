@@ -678,15 +678,25 @@ func (r *NodeSnapshotReconciler) run(parent context.Context, key types.Namespace
 	if err != nil {
 		return fmt.Errorf("source spec capture: %w", err)
 	}
+	if int64(len(specJSON)) > maxMetadataBytes {
+		return fmt.Errorf("%w: spec.json is %d bytes, exceeding maximum allowed size (%d bytes)", contract.ErrArchiveRejected, len(specJSON), maxMetadataBytes)
+	}
 
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return err
 	}
+	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > maxCheckpointTarBytes {
+		f.Close()
+		return fmt.Errorf("%w: checkpoint.tar is %d bytes, exceeding maximum allowed archive size (%d bytes)", contract.ErrArchiveRejected, fi.Size(), maxCheckpointTarBytes)
+	}
 	tarSHA, tarBytes, err := SHA256Reader(f)
 	f.Close()
 	if err != nil {
 		return fmt.Errorf("hash tar: %w", err)
+	}
+	if tarBytes > maxCheckpointTarBytes {
+		return fmt.Errorf("%w: checkpoint.tar is %d bytes, exceeding maximum allowed archive size (%d bytes)", contract.ErrArchiveRejected, tarBytes, maxCheckpointTarBytes)
 	}
 	specSHA, _, err := SHA256Reader(strings.NewReader(string(specJSON)))
 	if err != nil {

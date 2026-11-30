@@ -1239,8 +1239,10 @@ func TestRestoreFailureReason(t *testing.T) {
 		{name: "digest mismatch", err: fmt.Errorf("wrap: %w", errArchiveDigestMismatch), want: contract.RestoreReasonDigestMismatch},
 		{name: "checkpoint entry cap", err: fmt.Errorf("extract: %w: checkpoint archive has more than 4096 entries", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
 		{name: "checkpoint byte cap", err: fmt.Errorf("extract: %w: checkpoint archive exceeds 8589934592 bytes", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
+		{name: "checkpoint missing required file", err: fmt.Errorf("extract: %w: checkpoint tar invalid, missing: checkpoint/pstree.img", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
 		{name: "rootfs-diff device rejected", err: fmt.Errorf("apply rootfs-diff: %w: disallowed device entry | note", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
 		{name: "download size cap", err: fmt.Errorf("fetch checkpoint.tar: %w: checkpoint.tar exceeds maximum allowed download size", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
+		{name: "corrupt rootfs-diff stream", err: errors.New("apply rootfs-diff: unexpected EOF"), want: contract.RestoreReasonFailed},
 		{name: "other failure", err: errors.New("runc restore exited 1"), want: contract.RestoreReasonFailed},
 	}
 	for _, tc := range cases {

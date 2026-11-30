@@ -2513,3 +2513,68 @@ func TestPrepareRootfs_RejectsRootfsDiffLimitsAndDevices(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyRootfsDiff_DeclaredSizeCheckRejectsBeforeWrite(t *testing.T) {
+	origBytes := rootfsDiffMaxBytes
+	rootfsDiffMaxBytes = 2048
+	t.Cleanup(func() { rootfsDiffMaxBytes = origBytes })
+
+	t.Run("single oversized entry rejected before creating file", func(t *testing.T) {
+		// Header is 512 bytes (<= 2048), so maxBytesReader has not tripped when
+		// rootfsDiffFilter runs; the declared-size check must reject before any
+		// file is created in rootfs.
+		diffPath := writeRootfsDiffTar(t, false, []rootfsTarEntry{
+			{hdr: tar.Header{Name: "too-big.bin", Mode: 0o644, Typeflag: tar.TypeReg}, body: make([]byte, 2049)},
+		})
+		rootfs := t.TempDir()
+		err := (&restorer{}).applyRootfsDiff(context.Background(), rootfs, diffPath)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "rootfs-diff archive exceeds 2048 bytes") {
+			t.Fatalf("err = %v, want ErrArchiveRejected with 'rootfs-diff archive exceeds 2048 bytes'", err)
+		}
+		entries, readErr := os.ReadDir(rootfs)
+		if readErr != nil {
+			t.Fatalf("read rootfs: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected rootfs to remain empty when declared-size check rejects first entry, found %d entries", len(entries))
+		}
+	})
+
+	t.Run("cumulative overflow rejected before creating second file", func(t *testing.T) {
+		// First entry occupies 512 (hdr) + 512 (padded 500-byte body) = 1024 bytes;
+		// second header ends at 1536 bytes (<= 2048), so maxBytesReader has not
+		// tripped yet when rootfsDiffFilter rejects second.bin (500 + 1600 > 2048).
+		diffPath := writeRootfsDiffTar(t, false, []rootfsTarEntry{
+			{hdr: tar.Header{Name: "first.txt", Mode: 0o644, Typeflag: tar.TypeReg}, body: bytes.Repeat([]byte("a"), 500)},
+			{hdr: tar.Header{Name: "second.bin", Mode: 0o644, Typeflag: tar.TypeReg}, body: make([]byte, 1600)},
+		})
+		rootfs := t.TempDir()
+		err := (&restorer{}).applyRootfsDiff(context.Background(), rootfs, diffPath)
+		if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "rootfs-diff archive exceeds 2048 bytes") {
+			t.Fatalf("err = %v, want ErrArchiveRejected with 'rootfs-diff archive exceeds 2048 bytes'", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(rootfs, "first.txt")); statErr != nil {
+			t.Fatalf("expected first.txt to be written before second entry was checked: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(rootfs, "second.bin")); !os.IsNotExist(statErr) {
+			t.Fatalf("second.bin was created before declared-size rejection (statErr=%v)", statErr)
+		}
+	})
+}
+
+func TestApplyRootfsDiff_CorruptStreamIsNotArchiveRejected(t *testing.T) {
+	// Gzip magic bytes followed by corrupt/truncated payload: decompress/apply
+	// fails, and the error must not wrap ErrArchiveRejected so restore reports
+	// RestoreFailed rather than ArchiveRejected.
+	diffPath := filepath.Join(t.TempDir(), "rootfs-diff.tar")
+	if err := os.WriteFile(diffPath, []byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := (&restorer{}).applyRootfsDiff(context.Background(), t.TempDir(), diffPath)
+	if err == nil {
+		t.Fatal("expected error for corrupt gzip rootfs-diff.tar, got nil")
+	}
+	if errors.Is(err, contract.ErrArchiveRejected) {
+		t.Fatalf("corrupt rootfs-diff stream unexpectedly wrapped ErrArchiveRejected: %v", err)
+	}
+}

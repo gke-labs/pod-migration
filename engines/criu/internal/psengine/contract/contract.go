@@ -153,14 +153,19 @@ const (
 	// the digests in the signed manifest.
 	RestoreReasonDigestMismatch = "ArchiveDigestMismatch"
 	// RestoreReasonArchiveRejected: the archive exceeded a download, unpack or
-	// rootfs-diff byte or entry limit, or contained a disallowed or malformed
-	// tar entry (C10 R6).
+	// rootfs-diff byte or entry limit, contained a disallowed entry (unsafe
+	// path, non-directory/regular entry in checkpoint.tar, block/char device in
+	// rootfs-diff.tar, or sparse entry), or checkpoint.tar was unreadable or
+	// missing required files (C10 R6). Truncated or corrupt rootfs-diff.tar
+	// streams and other malformed-archive errors still report
+	// RestoreReasonFailed.
 	RestoreReasonArchiveRejected = "ArchiveRejected"
 	// RestoreReasonFailed: any other failure.
 	RestoreReasonFailed = "RestoreFailed"
 
 	// MaxCheckpointTarBytes is the maximum size of checkpoint.tar (8 GiB),
-	// enforced on download and when validating or unpacking the archive (C10 R6).
+	// enforced on checkpoint upload, restore download, and archive unpack
+	// (C10 R6).
 	MaxCheckpointTarBytes int64 = 8 << 30
 
 	// AnnotationSnapshot records the snapshot name restored into the pod, stamped
@@ -171,8 +176,10 @@ const (
 	AnnotationSnapshot = "pod-migrate.io/psengine-snapshot"
 )
 
-// ErrArchiveRejected marks a checkpoint or rootfs-diff archive refused for
-// violating size, entry count, path safety, or entry type limits (C10 R6).
+// ErrArchiveRejected marks an archive refused by R6 size, entry-count,
+// path-safety, entry-type, or checkpoint.tar validation checks (C10 R6).
+// Truncated or corrupt rootfs-diff.tar streams and other malformed-archive
+// errors do not wrap it and still classify as RestoreReasonFailed.
 var ErrArchiveRejected = errors.New("archive rejected")
 
 // The engine's API group and what follows from it. They hold DefaultGroup

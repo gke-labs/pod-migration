@@ -16,6 +16,7 @@
 package node
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -353,5 +354,22 @@ func TestPSEngineRestore_PreservesArchiveRejectedError(t *testing.T) {
 				t.Fatalf("expected notes separator in error when notes present, got: %v", err)
 			}
 		})
+	}
+}
+
+func TestPSEngineExtract_MissingRequiredFileReturnsArchiveRejected(t *testing.T) {
+	// Valid tar entries and headers, but missing checkpoint/pstree.img.
+	tarPath := createTestTar(t, []tar.Header{
+		{Name: "spec.dump", Mode: 0o644, Typeflag: tar.TypeReg, Size: 5},
+		{Name: "config.dump", Mode: 0o644, Typeflag: tar.TypeReg, Size: 5},
+		{Name: "checkpoint/pages-1.img", Mode: 0o644, Typeflag: tar.TypeReg, Size: 5},
+	})
+
+	err := (&Node{}).PSEngineExtract(tarPath, t.TempDir())
+	if !errors.Is(err, contract.ErrArchiveRejected) {
+		t.Fatalf("PSEngineExtract err = %v, want errors.Is(err, contract.ErrArchiveRejected)", err)
+	}
+	if !strings.Contains(err.Error(), "checkpoint/pstree.img") {
+		t.Fatalf("PSEngineExtract err = %v, want error naming missing checkpoint/pstree.img", err)
 	}
 }

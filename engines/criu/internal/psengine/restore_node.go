@@ -52,6 +52,19 @@ import (
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
 
+const (
+	// defaultMaxMetadataBytes is the maximum size of manifest.json and spec.json
+	// enforced on checkpoint upload and restore download (C10 R6).
+	defaultMaxMetadataBytes int64 = 4 << 20
+)
+
+// Package-level archive size ceilings shared between checkpoint upload and
+// restore download; tests may override them with small values.
+var (
+	maxMetadataBytes      = defaultMaxMetadataBytes
+	maxCheckpointTarBytes = contract.MaxCheckpointTarBytes
+)
+
 // RestoreInputs carries everything the mechanism layer needs (mirrors
 // internal/node/restore.go's restoreInputs).
 type RestoreInputs struct {
@@ -364,10 +377,6 @@ func (r *NodeRestoreReconciler) restore(ctx context.Context, pod *corev1.Pod, ps
 	// staged copies are scratch; GCS stays authoritative
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	const (
-		maxMetadataBytes = 4 << 20 // 4 MiB max for metadata files (manifest.json, spec.json)
-	)
-
 	prefix := ArchivePrefix(spec.Path, psName)
 
 	// manifest first — it is the upload-complete marker and integrity record.
@@ -414,7 +423,7 @@ func (r *NodeRestoreReconciler) restore(ctx context.Context, pod *corev1.Pod, ps
 		return fmt.Errorf("fetch spec.json: %w", err)
 	}
 	tarPath := filepath.Join(dir, "checkpoint.tar")
-	if _, err := r.fetch(ctx, spec.Bucket, path.Join(prefix, "checkpoint.tar"), tarPath, mf.TarSHA256, mf.TarBytes, contract.MaxCheckpointTarBytes); err != nil {
+	if _, err := r.fetch(ctx, spec.Bucket, path.Join(prefix, "checkpoint.tar"), tarPath, mf.TarSHA256, mf.TarBytes, maxCheckpointTarBytes); err != nil {
 		return fmt.Errorf("fetch checkpoint.tar: %w", err)
 	}
 

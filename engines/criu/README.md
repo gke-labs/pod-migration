@@ -47,9 +47,9 @@
 >   `serviceaccounts/token` for them), who has storage access through the
 >   project, or who compromises a node, can still read archives, and delete
 >   or corrupt them to force cold starts.
-> - **Hardened unpacking (`R6`):** `fetch()` enforces a 4 MiB download cap on
->   metadata (`manifest.json`, `spec.json`) and an 8 GiB cap on
->   `checkpoint.tar` (shared with unpack via `contract.MaxCheckpointTarBytes`).
+> - **Hardened unpacking (`R6`):** Both checkpoint upload and restore `fetch()`
+>   enforce a 4 MiB cap on metadata (`manifest.json`, `spec.json`) and an 8 GiB
+>   cap on `checkpoint.tar` (shared with unpack via `contract.MaxCheckpointTarBytes`).
 >   `checkpoint.tar` is validated and unpacked as directories and regular files
 >   only (rejecting `..` traversal, absolute paths, symlinks, hardlinks, device
 >   nodes, FIFOs and GNU/PAX sparse entries) with explicit caps of 4096 entries
@@ -849,7 +849,7 @@ agent's log does. The reasons:
 | `ArchiveSignatureInvalid`      | `manifest.json` is malformed, unsigned (for example written by an agent from before archive signing), signed with a key the agent doesn't hold, or its signature doesn't match. |
 | `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                    |
 | `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
-| `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte or entry limit, or contained a disallowed or malformed tar entry (path traversal, symlink, hardlink, device node, FIFO, sparse entry, or missing required checkpoint files). |
+| `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte or entry limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
 | `RestoreFailed`                | Any other failure.                                                                                                                                                              |
 
 **Upgrading.** An agent from before archive signing can't read a signed
