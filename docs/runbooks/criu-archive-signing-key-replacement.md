@@ -33,19 +33,36 @@ Because `(*Keyring).Open` accepts an archive signed with **any** key present in 
 The order of operations is critical: **remediate the exposure path before generating or deploying the new key**. Rolling out a new key while the compromise vector remains active immediately exposes the new key to the same adversary.
 
 1. **If a node running `pod-migrate-agent` was compromised:**
-   - Cordon and drain the compromised node:
-     ```bash
-     kubectl cordon <compromised-node>
-     kubectl drain <compromised-node> --ignore-daemonsets --delete-emptydir-data
-     ```
-   - Remove the node from the cluster (delete the VM or node resource) as the primary containment step before generating the new key:
-     ```bash
-     kubectl delete node <compromised-node>
-     ```
-     If the node cannot be immediately deleted, remove the CRIU opt-in label (`kubectl label node <compromised-node> pod-migrate.io/criu-node-`) and verify that no `pod-migrate-agent` pod remains running on the node:
-     ```bash
-     kubectl get pods -n pod-migration-criu-system -l app=pod-migrate-agent --field-selector spec.nodeName=<compromised-node>
-     ```
+   Permanently remove the compromised VM instance from the cluster before generating the new key.
+
+   > [!WARNING]
+   > Do **not** run `kubectl drain` on the node while it still carries `pod-migrate.io/criu-node=true`.
+   > In routine node removal ([Removing a node from CRIU](../../engines/criu/README.md#removing-a-node-from-criu)), the node is drained first so pods migrate warm and the agent cleans up restored container resources. For a compromised node, this order is dangerous: draining while opted in live-migrates workloads off the compromised host via CRIU checkpoints signed by that node's agent and restores them on healthy nodes, which still trust the old signing key. That risks executing untrusted archives signed by a compromised agent or moving potentially compromised workload memory onto clean nodes. Furthermore, local cleanup does not matter on a host that is about to be destroyed.
+
+   Choose one of the following containment options:
+
+   - **Delete the VM directly without draining (recommended during active compromise):**
+     Delete the underlying virtual machine instance from its cloud provider or node pool (e.g. via `gcloud compute instances delete` or by removing the instance from its instance group / node pool).
+
+     > [!IMPORTANT]
+     > Deleting the VM is the required containment step. Running only `kubectl delete node` removes only the Kubernetes Node API object while the underlying VM and its credentials continue running, allowing the kubelet to re-register the node (which would regain the opt-in label if the node pool carries `--node-labels=pod-migrate.io/criu-node=true`). After the VM is deleted, run `kubectl delete node <compromised-node>` only if needed to clean up any leftover Node object.
+
+   - **Or, if workloads must be rescheduled first:**
+     1. Remove the CRIU opt-in label:
+        ```bash
+        kubectl label node <compromised-node> pod-migrate.io/criu-node-
+        ```
+     2. Confirm that no `pod-migrate-agent` pod remains running on the node:
+        ```bash
+        kubectl get pods -n pod-migration-criu-system -l app=pod-migrate-agent --field-selector spec.nodeName=<compromised-node>
+        ```
+        With `pod-migrate.io/criu-node` removed, `pod-migrate-agent` terminates on that node so it stops mounting the signing key Secret. Any evictions from that node skip CRIU migration (`MigrationSkippedIneligible`) and restart cold, and restore placement ceases selecting this node.
+     3. Cordon and drain the node:
+        ```bash
+        kubectl cordon <compromised-node>
+        kubectl drain <compromised-node> --ignore-daemonsets --delete-emptydir-data
+        ```
+     4. Delete the underlying VM instance from its node pool / cloud provider, and clean up any leftover Node object with `kubectl delete node <compromised-node>`.
 
 2. **If an unauthorized principal gained access to Secrets in `pod-migration-criu-system`:**
    - Audit and revoke RBAC `RoleBinding` or `ClusterRoleBinding` resources granting `get`, `list`, or `watch` on `secrets`, `pods/exec`, or pod creation (`pods` create) in `pod-migration-criu-system`, as any of these permissions can be used to read or exfiltrate the mounted Secret.
