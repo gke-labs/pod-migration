@@ -84,7 +84,7 @@ func TestNodeRestore_WaitsForNodeVerdict(t *testing.T) {
 }
 
 // On a node whose containerd has a known unsafe restore path, the agent
-// doesn't restore: the replacement starts cold, with the reason NodeNotReady,
+// doesn't restore: the replacement starts cold, with the reason NodePostureUnsafe,
 // and an event that says why.
 func TestNodeRestore_UnsafeNodeStartsCold(t *testing.T) {
 	r, ops, rec := restoreFixture(t, fixedNodeState(NodeState{Decided: true, Reason: unsafeNodeReason}))
@@ -98,14 +98,14 @@ func TestNodeRestore_UnsafeNodeStartsCold(t *testing.T) {
 	if got := pod.Annotations[contract.AnnotationRestoreStatus]; got != contract.RestoreStatusFailed {
 		t.Fatalf("%s = %q, want failed", contract.AnnotationRestoreStatus, got)
 	}
-	if got := pod.Annotations[contract.AnnotationRestoreReason]; got != contract.RestoreReasonNodeNotReady {
-		t.Fatalf("%s = %q, want %s", contract.AnnotationRestoreReason, got, contract.RestoreReasonNodeNotReady)
+	if got := pod.Annotations[contract.AnnotationRestoreReason]; got != contract.RestoreReasonNodePostureUnsafe {
+		t.Fatalf("%s = %q, want %s", contract.AnnotationRestoreReason, got, contract.RestoreReasonNodePostureUnsafe)
 	}
 	select {
 	case ev := <-rec.Events:
-		if !strings.Contains(ev, "Warning RestoreFailed") || !strings.Contains(ev, contract.RestoreReasonNodeNotReady) ||
+		if !strings.Contains(ev, "Warning RestoreFailed") || !strings.Contains(ev, contract.RestoreReasonNodePostureUnsafe) ||
 			!strings.Contains(ev, "GHSA-p7v4-vr35-mj6f") {
-			t.Fatalf("event = %q, want a RestoreFailed warning naming NodeNotReady and the node's reason", ev)
+			t.Fatalf("event = %q, want a RestoreFailed warning naming NodePostureUnsafe and the node's reason", ev)
 		}
 	default:
 		t.Fatal("no RestoreFailed event")
@@ -145,8 +145,8 @@ func TestNodeRestore_StopsWaitingForNodeVerdictBeforeTheHolderGivesUp(t *testing
 		t.Fatalf("result = %+v, extracted = %v, restored = %v; want a refusal without a restore", res, ops.extracted, ops.restored)
 	}
 	if got.Annotations[contract.AnnotationRestoreStatus] != contract.RestoreStatusFailed ||
-		got.Annotations[contract.AnnotationRestoreReason] != contract.RestoreReasonNodeNotReady {
-		t.Fatalf("annotations = %v, want failed with %s", got.Annotations, contract.RestoreReasonNodeNotReady)
+		got.Annotations[contract.AnnotationRestoreReason] != contract.RestoreReasonNodePostureUnsafe {
+		t.Fatalf("annotations = %v, want failed with %s", got.Annotations, contract.RestoreReasonNodePostureUnsafe)
 	}
 }
 
@@ -253,7 +253,7 @@ func TestNodePipeline_StopsWaitingForNodeVerdict(t *testing.T) {
 	}
 	cond := condition(getSnapshot(t, r.Client, "ps-web-0-deadbeef"), contract.CondCheckpoint)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != contract.ReasonRefused ||
-		!strings.Contains(cond.Message, "couldn't check its containerd") || !strings.Contains(cond.Message, "not touched") {
+		!strings.Contains(cond.Message, "didn't confirm in time that its containerd has no known unsafe restore path and CRIU is installed") || !strings.Contains(cond.Message, "not touched") {
 		t.Fatalf("Checkpoint condition = %+v, want Refused with an untouched source", cond)
 	}
 }

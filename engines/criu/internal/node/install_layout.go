@@ -43,6 +43,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // hostRootDir is the host's root directory as the agent sees it: the root of
@@ -226,14 +227,14 @@ func (e *foreignCRIUError) Error() string {
 // removeCRIUWrapper takes the agent's criu wrapper off containerd's PATH in
 // layout l, on the host whose root the agent sees at hostRoot, so that
 // containerd no longer finds CRIU (C10 R4). It removes only a regular file
-// that runs this layout's bundle, which is what the agent writes there; a
+// that runs a known layout's bundle, which is what the agent writes there; a
 // criu of the node's own, a symlink, or anything else is left in place and
 // reported as a foreignCRIUError. The bundle, which isn't on containerd's
 // PATH, and COS's /usr/local bind stay. It reports whether it removed one.
 func removeCRIUWrapper(hostRoot string, l criuLayout) (bool, error) {
 	dir, err := resolvePathInRoot(hostRoot, l.wrapperDir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if notThere(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("criu wrapper directory %s: %w", l.wrapperDir, err)
@@ -241,7 +242,7 @@ func removeCRIUWrapper(hostRoot string, l criuLayout) (bool, error) {
 	p := filepath.Join(dir, "criu")
 	fi, err := os.Lstat(p)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if notThere(err) {
 			return false, nil
 		}
 		return false, err
@@ -254,13 +255,69 @@ func removeCRIUWrapper(hostRoot string, l criuLayout) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !isAgentCRIUWrapper(data, l.bundleDir) {
+	if !isAnyAgentCRIUWrapper(data, l) {
 		return false, &foreignCRIUError{path: hostPath}
 	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
 	return true, nil
+}
+
+// notThere reports whether err says a path isn't there: it doesn't exist,
+// or one of its directories is a file.
+func notThere(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// knownLayouts are the layouts the agent installs CRIU in.
+var knownLayouts = []criuLayout{defaultLayout, cosLayout}
+
+// removeCRIUWrappers takes the agent's criu wrapper off containerd's PATH
+// (C10 R4) in l, the layout detected at startup, and in every other known
+// layout: when detection fell back to the default on a COS node (its
+// /etc/os-release unreadable, say), the wrapper an earlier start installed
+// in the COS layout still goes. A criu the agent didn't write is reported
+// only at l's wrapper path, and any other error before it, so that the
+// caller tries again.
+func removeCRIUWrappers(hostRoot string, l criuLayout) (bool, error) {
+	removed := false
+	var foreign, other error
+	seen := map[string]bool{}
+	for _, ll := range append([]criuLayout{l}, knownLayouts...) {
+		if seen[ll.wrapperDir] {
+			continue
+		}
+		seen[ll.wrapperDir] = true
+		ok, err := removeCRIUWrapper(hostRoot, ll)
+		removed = removed || ok
+		var f *foreignCRIUError
+		switch {
+		case err == nil:
+		case errors.As(err, &f):
+			if ll.wrapperDir == l.wrapperDir {
+				foreign = err
+			}
+		case other == nil:
+			other = err
+		}
+	}
+	if other != nil {
+		return removed, other
+	}
+	return removed, foreign
+}
+
+// isAnyAgentCRIUWrapper reports whether data is a criu wrapper the agent
+// wrote for l's bundle or for another known layout's: on COS, the wrapper
+// behind the /usr/local bind mount is also at the default layout's path.
+func isAnyAgentCRIUWrapper(data []byte, l criuLayout) bool {
+	for _, ll := range append([]criuLayout{l}, knownLayouts...) {
+		if isAgentCRIUWrapper(data, ll.bundleDir) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAgentCRIUWrapper reports whether data is a criu wrapper the agent wrote

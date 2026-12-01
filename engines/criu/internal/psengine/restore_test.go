@@ -1243,7 +1243,7 @@ func TestRestoreFailureReason(t *testing.T) {
 		{name: "rootfs-diff device rejected", err: fmt.Errorf("apply rootfs-diff: %w: disallowed device entry | note", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
 		{name: "download size cap", err: fmt.Errorf("fetch checkpoint.tar: %w: checkpoint.tar exceeds maximum allowed download size", contract.ErrArchiveRejected), want: contract.RestoreReasonArchiveRejected},
 		{name: "corrupt rootfs-diff stream", err: errors.New("apply rootfs-diff: unexpected EOF"), want: contract.RestoreReasonFailed},
-		{name: "node not ready (C10 R4)", err: fmt.Errorf("%w: node node-a isn't CRIU-ready: containerd 2.2.5 has a known unsafe restore path", errNodeNotReady), want: contract.RestoreReasonNodeNotReady},
+		{name: "node posture unsafe (C10 R4)", err: fmt.Errorf("%w on node node-a: containerd 2.2.5 has a known unsafe restore path", errNodePostureUnsafe), want: contract.RestoreReasonNodePostureUnsafe},
 		{name: "other failure", err: errors.New("runc restore exited 1"), want: contract.RestoreReasonFailed},
 	}
 	for _, tc := range cases {

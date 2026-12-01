@@ -129,12 +129,14 @@ func (v containerdVersion) hasRestoreViaCreateOption() bool {
 var containerdVersionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)(.*)$`)
 
 // preReleaseWords start the suffix of a pre-release or development build:
-// "2.2.7-rc.0", "2.3.0-beta.2-12-gabcdef0".
-var preReleaseWords = []string{"alpha", "beta", "rc", "pre", "dev"}
+// "2.2.7-rc.0", "2.3.0-beta.2-12-gabcdef0", "2.4.0-snapshot".
+var preReleaseWords = []string{"alpha", "beta", "rc", "pre", "dev", "snapshot", "test", "nightly"}
 
 // parseContainerdVersion parses the version containerd reports through its
 // version API ("v2.2.7"), or the kubelet's form of it ("containerd://2.2.7").
-// Build metadata after "+" is dropped. So is any other suffix, such as a
+// Build metadata after "+" is dropped, except "+unknown", which containerd
+// reports when it was built without release version information and which
+// marks a development build. Any other suffix is dropped too, such as a
 // vendor's ("2.2.7-gke.1", "2.2.7-0ubuntu1"): a vendor build is judged by the
 // release it says it's built from. A suffix that starts with one of
 // preReleaseWords marks a pre-release.
@@ -142,7 +144,9 @@ func parseContainerdVersion(s string) (containerdVersion, error) {
 	v := strings.TrimSpace(s)
 	v = strings.TrimPrefix(v, "containerd://")
 	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
+	devBuild := false
 	if i := strings.IndexByte(v, '+'); i >= 0 {
+		devBuild = strings.EqualFold(v[i+1:], "unknown")
 		v = v[:i]
 	}
 	m := containerdVersionPattern.FindStringSubmatch(v)
@@ -158,7 +162,7 @@ func parseContainerdVersion(s string) (containerdVersion, error) {
 		n[i] = x
 	}
 	suffix := strings.ToLower(strings.TrimLeft(m[4], "-.~_"))
-	pre := false
+	pre := devBuild
 	for _, w := range preReleaseWords {
 		if strings.HasPrefix(suffix, w) {
 			pre = true

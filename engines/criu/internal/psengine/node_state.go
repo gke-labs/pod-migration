@@ -50,9 +50,10 @@ const nodeStateWait = 2 * time.Second
 // and evicted cold.
 const nodeStateWaitLimit = 30 * time.Second
 
-// errNodeNotReady marks a restore refused because the node's containerd has
-// a known unsafe restore path (C10 R4), or the agent couldn't tell in time.
-var errNodeNotReady = errors.New("this node doesn't run CRIU restores")
+// errNodePostureUnsafe marks a restore refused because the node's containerd
+// has a known unsafe restore path, or the agent didn't confirm in time that
+// there's none and CRIU is installed (C10 R4).
+var errNodePostureUnsafe = errors.New("no CRIU restore")
 
 // holderRunningFor is how long the replacement's app container, which the
 // holder wraps, has been running at now; the pod's start time stands in when

@@ -84,8 +84,10 @@ type Node struct {
 	statSocketFn    func(string) (uint64, error)
 	installBundleFn func() (string, error)
 	// removeWrapperFn takes the agent's criu wrapper off containerd's PATH
-	// (C10 R4); useLayout sets it, and nil does nothing.
+	// (C10 R4); useLayout sets it, and nil does nothing. hostRoot is where
+	// it finds the host's root; empty means hostRootDir.
 	removeWrapperFn func() (bool, error)
+	hostRoot        string
 	execHostFn      func(context.Context, []string, string, ...string) (string, error)
 }
 
@@ -138,7 +140,13 @@ func (n *Node) useLayout(l criuLayout) {
 		}
 	}
 	n.installBundleFn = func() (string, error) { return installCRIUBundle(context.Background(), l, exec) }
-	n.removeWrapperFn = func() (bool, error) { return removeCRIUWrapper(hostRootDir, l) }
+	n.removeWrapperFn = func() (bool, error) {
+		root := n.hostRoot
+		if root == "" {
+			root = hostRootDir
+		}
+		return removeCRIUWrappers(root, l)
+	}
 }
 
 // criuLayout is where this node's CRIU is installed.

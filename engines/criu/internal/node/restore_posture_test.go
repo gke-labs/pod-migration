@@ -51,6 +51,10 @@ func TestParseContainerdVersion(t *testing.T) {
 		{"2.2.7~rc1", v(2, 2, 7, true)},
 		{"2.4.0-alpha.1", v(2, 4, 0, true)},
 		{"2.3.0-dev", v(2, 3, 0, true)},
+		{"2.4.0-snapshot", v(2, 4, 0, true)},
+		{"2.4.1-test.1", v(2, 4, 1, true)},
+		{"2.5.0-nightly.20261201", v(2, 5, 0, true)},
+		{"2.3.4+unknown", v(2, 3, 4, true)},
 	} {
 		got, err := parseContainerdVersion(tc.in)
 		if err != nil || got != tc.want {
@@ -93,6 +97,8 @@ func TestVersionPosture(t *testing.T) {
 		{"2.3.4", true, ""},
 		{"2.3.7", true, ""},
 		{"2.4.0-rc.0", false, "is a pre-release of 2.4.0"},
+		{"2.4.0-snapshot", false, "is a pre-release of 2.4.0"},
+		{"2.3.4+unknown", false, "is a pre-release of 2.3.4"},
 		{"2.4.0", true, ""},
 		{"3.0.0", true, ""},
 		{"1.7.27", false, "containerd 1.7.27 is older than 2.0"},
@@ -413,4 +419,71 @@ func TestRemoveCRIUWrapper(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A COS node whose layout was detected as the default (its /etc/os-release
+// couldn't be read) still loses the COS wrapper an earlier start installed:
+// the agent tries every layout, and a wrapper for any of their bundles is
+// its own.
+func TestRemoveCRIUWrappers_EveryLayout(t *testing.T) {
+	t.Run("COS install, default layout detected", func(t *testing.T) {
+		root := t.TempDir()
+		cos := renderCRIUWrapper(cosLayout.bundleDir)
+		// The COS wrapper, and the same script as seen at /usr/local/sbin
+		// through COS's bind mount over /usr/local.
+		writeRootFile(t, root, "/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu", cos)
+		writeRootFile(t, root, "/usr/local/sbin/criu", cos)
+		if removed, err := removeCRIUWrappers(root, defaultLayout); err != nil || !removed {
+			t.Fatalf("removed, err = %v, %v", removed, err)
+		}
+		for _, p := range []string{"usr/local/sbin/criu", "home/kubernetes/bin/pod-migrate/usr-local/sbin/criu"} {
+			if _, err := os.Lstat(filepath.Join(root, p)); !os.IsNotExist(err) {
+				t.Fatalf("%s still there: %v", p, err)
+			}
+		}
+	})
+
+	t.Run("a file where a directory should be means no wrapper there", func(t *testing.T) {
+		root := t.TempDir()
+		writeRootFile(t, root, "/home/kubernetes/bin/pod-migrate", "not a directory")
+		writeRootFile(t, root, "/usr/local/sbin/criu", "\x7fELF a real criu")
+		removed, err := removeCRIUWrappers(root, defaultLayout)
+		var foreign *foreignCRIUError
+		if removed || !errors.As(err, &foreign) || foreign.path != "/usr/local/sbin/criu" {
+			t.Fatalf("removed, err = %v, %v; want only the foreignCRIUError for /usr/local/sbin/criu", removed, err)
+		}
+	})
+
+	t.Run("a failed removal of the agent's wrapper wins over a criu it didn't write", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can remove from a read-only directory")
+		}
+		root := t.TempDir()
+		dir := filepath.Join(root, "home/kubernetes/bin/pod-migrate/usr-local/sbin")
+		writeRootFile(t, root, "/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu", renderCRIUWrapper(cosLayout.bundleDir))
+		writeRootFile(t, root, "/usr/local/sbin/criu", "\x7fELF a real criu")
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		removed, err := removeCRIUWrappers(root, defaultLayout)
+		var foreign *foreignCRIUError
+		if removed || err == nil || errors.As(err, &foreign) {
+			t.Fatalf("removed, err = %v, %v; want the removal's error, so the caller tries again", removed, err)
+		}
+	})
+
+	t.Run("a criu the agent didn't write is reported only at the detected layout's path", func(t *testing.T) {
+		root := t.TempDir()
+		writeRootFile(t, root, "/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu", "\x7fELF a real criu")
+		if removed, err := removeCRIUWrappers(root, defaultLayout); removed || err != nil {
+			t.Fatalf("removed, err = %v, %v; want nothing reported for another layout's path", removed, err)
+		}
+		writeRootFile(t, root, "/usr/local/sbin/criu", "\x7fELF a real criu")
+		removed, err := removeCRIUWrappers(root, defaultLayout)
+		var foreign *foreignCRIUError
+		if removed || !errors.As(err, &foreign) || foreign.path != "/usr/local/sbin/criu" {
+			t.Fatalf("removed, err = %v, %v; want a foreignCRIUError for /usr/local/sbin/criu", removed, err)
+		}
+	})
 }

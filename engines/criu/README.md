@@ -70,10 +70,13 @@
 >   checks again whenever containerd restarts, and otherwise takes the wrapper
 >   off and marks the node not ready (see the containerd requirement under
 >   [Node & Cluster Requirements](#node--cluster-requirements)). Residual
->   risks: normally up to about 10 seconds after containerd restarts unsafe;
->   a node the agent left keeps the wrapper (see
+>   risks: while the agent isn't running, nothing checks containerd; normally
+>   up to about 10 seconds after containerd restarts unsafe; a node the agent
+>   left keeps the wrapper (see
 >   [Removing a node from CRIU](#removing-a-node-from-criu)); a node's own
->   CRIU elsewhere on containerd's `PATH` stays; an agent that starts during
+>   CRIU elsewhere on containerd's `PATH` stays; restore placement doesn't
+>   consider a node's `criu-ready` yet, so a replacement can land on a refused
+>   node and start cold; an agent that starts during
 >   an API server outage checks containerd only once it reaches the API
 >   server; a vendor build is judged by the version and configuration it
 >   reports.
@@ -505,10 +508,16 @@ they start cold instead of being restored; also delete the
   The agent then marks the node not ready and stops CRIU work there: a work
   order on the node is `Refused` before its source is frozen, and a
   replacement restored there starts cold, with
-  `pod-migrate.io/psengine-restore-reason: NodeNotReady`. Until the agent has
-  an answer from containerd (right after it starts, or while a check after a
-  containerd restart can't reach it), work orders and restores on the node
-  wait; a restore waits at most 30 s from when its replacement's holder
+  `pod-migrate.io/psengine-restore-reason: NodePostureUnsafe`. These gates
+  follow this check only, not the node's other readiness checks: the
+  orchestrator checkpoints only on nodes marked CRIU-ready, and a restore has
+  the agent run the node's `runc` itself, with its bundled CRIU first on
+  `runc`'s `PATH`, so it doesn't depend on containerd finding CRIU. A node
+  that fails the kernel check (`criu check --all`) still gets restores, which
+  then fail and start cold. Until the agent has found containerd safe and
+  installed CRIU (right after it starts, while a check after a containerd
+  restart can't reach containerd, or while the install fails), work orders
+  and restores on the node wait; a restore waits at most 30 s from when its replacement's holder
   started, then starts cold the same way, and a work order at most 30 s from
   when its PodSnapshot was created, then is `Refused`. Between a containerd
   restart and the agent's next probe (normally within about 10 s), it still goes by its
@@ -955,7 +964,7 @@ agent's log does. The reasons:
 | `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                    |
 | `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
 | `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte or entry limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
-| `NodeNotReady`                 | The restoring node's containerd has a known unsafe restore path, or its agent couldn't check it within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.              |
+| `NodePostureUnsafe`            | The node's containerd has a known unsafe restore path, or wasn't confirmed safe with CRIU installed within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.          |
 | `RestoreFailed`                | Any other failure.                                                                                                                                                              |
 
 **Upgrading.** An agent from before archive signing can't read a signed

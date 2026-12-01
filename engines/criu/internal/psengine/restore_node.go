@@ -278,10 +278,10 @@ func (r *NodeRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				logger.V(1).Info("waiting for the node agent to check this node's containerd before restoring")
 				return ctrl.Result{RequeueAfter: nodeStateWait}, nil
 			}
-			err = fmt.Errorf("%w: the node agent couldn't check node %s's containerd for a known unsafe restore path in time",
-				errNodeNotReady, r.NodeName)
+			err = fmt.Errorf("%w on node %s: the node agent didn't confirm in time that its containerd has no known unsafe restore path and CRIU is installed (see the node's pod-migrate.io/criu-reason)",
+				errNodePostureUnsafe, r.NodeName)
 		case !st.Safe:
-			err = fmt.Errorf("%w: node %s isn't CRIU-ready: %s", errNodeNotReady, r.NodeName, st.Reason)
+			err = fmt.Errorf("%w on node %s: %s", errNodePostureUnsafe, r.NodeName, st.Reason)
 		}
 	}
 	if err == nil {
@@ -523,8 +523,8 @@ func restoreFailureReason(err error) string {
 		return contract.RestoreReasonDigestMismatch
 	case errors.Is(err, contract.ErrArchiveRejected):
 		return contract.RestoreReasonArchiveRejected
-	case errors.Is(err, errNodeNotReady):
-		return contract.RestoreReasonNodeNotReady
+	case errors.Is(err, errNodePostureUnsafe):
+		return contract.RestoreReasonNodePostureUnsafe
 	default:
 		return contract.RestoreReasonFailed
 	}

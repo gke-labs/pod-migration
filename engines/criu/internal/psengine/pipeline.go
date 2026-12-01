@@ -490,13 +490,13 @@ func (r *NodeSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				logger.V(1).Info("waiting for the node agent to check this node's containerd before checkpointing")
 				return ctrl.Result{RequeueAfter: nodeStateWait}, nil
 			}
-			logger.Info("not checkpointing: the node agent couldn't check this node's containerd in time")
+			logger.Info("not checkpointing: the node agent didn't confirm in time that this node's containerd is safe and CRIU is installed")
 			return ctrl.Result{}, r.finish(ctx, req, contract.ReasonRefused,
-				fmt.Sprintf("node %s isn't CRIU-ready: the node agent couldn't check its containerd for a known unsafe restore path in time; the source container was not touched", r.NodeName))
+				fmt.Sprintf("no CRIU checkpoint on node %s: the node agent didn't confirm in time that its containerd has no known unsafe restore path and CRIU is installed (see the node's pod-migrate.io/criu-reason); the source container was not touched", r.NodeName))
 		case !st.Safe:
 			logger.Info("not checkpointing: this node's containerd has a known unsafe restore path", "reason", st.Reason)
 			return ctrl.Result{}, r.finish(ctx, req, contract.ReasonRefused,
-				truncateMsg(fmt.Sprintf("node %s isn't CRIU-ready: %s", r.NodeName, st.Reason), 1200)+"; the source container was not touched")
+				truncateMsg(fmt.Sprintf("no CRIU checkpoint on node %s: %s", r.NodeName, st.Reason), 1200)+"; the source container was not touched")
 		}
 	}
 

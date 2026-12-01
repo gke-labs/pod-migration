@@ -418,6 +418,21 @@ func TestUseLayout_WiresRestorer(t *testing.T) {
 	}
 }
 
+// The wrapper removal useLayout sets up covers every layout: on a COS node
+// whose layout was detected as the default, the COS wrapper still goes.
+func TestUseLayout_RemovesTheWrapperInEveryLayout(t *testing.T) {
+	root := t.TempDir()
+	writeRootFile(t, root, "/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu", renderCRIUWrapper(cosLayout.bundleDir))
+	n := &Node{hostRoot: root}
+	n.useLayout(defaultLayout)
+	if note, retry := n.keepCRIUOff(context.Background()); note != "" || retry {
+		t.Fatalf("keepCRIUOff = %q, %v", note, retry)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "home/kubernetes/bin/pod-migrate/usr-local/sbin/criu")); !os.IsNotExist(err) {
+		t.Fatalf("COS wrapper still there: %v", err)
+	}
+}
+
 // Bootstrap runs the kernel check with the node's layout's bundle.
 func TestBootstrap_KernelCheckUsesLayoutBundle(t *testing.T) {
 	nodeObj := &corev1.Node{

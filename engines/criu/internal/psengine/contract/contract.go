@@ -167,10 +167,12 @@ const (
 	RestoreReasonArchiveRejected = "ArchiveRejected"
 	// RestoreReasonFailed: any other failure.
 	RestoreReasonFailed = "RestoreFailed"
-	// RestoreReasonNodeNotReady: the node agent doesn't restore on its node,
-	// whose containerd has a known unsafe restore path (C10 R4); the node
-	// carries pod-migrate.io/criu-ready=false with why.
-	RestoreReasonNodeNotReady = "NodeNotReady"
+	// RestoreReasonNodePostureUnsafe: the node agent doesn't restore on its
+	// node, whose containerd has a known unsafe restore path, or where it
+	// didn't confirm in time that there's none and CRIU is installed (C10
+	// R4). It follows that check only, not the node's other readiness checks;
+	// the node's pod-migrate.io/criu-reason says why.
+	RestoreReasonNodePostureUnsafe = "NodePostureUnsafe"
 
 	// MaxCheckpointTarBytes is the maximum size of checkpoint.tar (8 GiB),
 	// enforced on checkpoint upload, restore download, and archive unpack
