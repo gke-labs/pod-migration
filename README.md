@@ -5,7 +5,7 @@ This controller provides **Pod Migration**—the ability to "move" a running Pod
 This controller implements Pod Migration by intercepting eviction requests (e.g. during node drains), triggering manual snapshots with container termination (`postCheckpoint: stop`), and managing the scheduling of replacement pods. This reduces downtime and prevents progress loss from evictions caused by:
 
 - **Node upgrades:** When a node is cordoned and drained, the controller captures the state of the pod, preserving in-progress state for Jobs or reducing warm-restore time for stateful database engines.
-- **VPA evictions:** When Vertical Pod Autoscaler evicts pods for resizing, the controller preserves the pod's state prior to eviction so the newly resized pod can resume normal operation faster.
+- **VPA evictions:** When Vertical Pod Autoscaler evicts pods for resizing, the controller skips live migration so the pod restarts cold with its newly recommended container sizes (#332). This avoids restoring in-flight state into incompatible or downscaled memory limits, or bypassing container restart policies.
 - **Other causes:** Responds to manual evictions and third-party controllers triggering Pod evictions.
 
 While this controller mitigates the effects of eviction, the migration is not completely transparent and the application will experience:
@@ -21,7 +21,7 @@ The controller is implemented as a custom Operator consisting of the following c
 
 ### 1. Webhooks
 
-- **Eviction Interception Webhook (`/validate-v1-pod-eviction`)**: Handled by `EvictionGate`. Intercepts Pod eviction API calls in namespaces labeled `pod-migration.gke.io/managed: "true"`. If the Pod is opted-in (`pod-migration.gke.io/enabled: "true"`), it denies the eviction request with `429 (Too Many Requests)` to block immediate destruction, and spawns a `PodMigrationJob` (PMJ) CR to orchestrate the migration flow. When eviction is requested by a Vertical Pod Autoscaler updater (callers configured via `--vpa-updater-callers`, default `system:serviceaccount:kube-system:vpa-updater,system:serviceaccount:vpa:vpa-updater`), the webhook skips live migration and allows the eviction cold immediately (`metrics.RecordMigrationSkipped("vpa_resize_eviction", ...)`), emitting a `MigrationSkippedVPAResize` warning event on the Pod so the workload can restart cold with its newly recommended container sizes (#332). Additional updater identities can be specified via `--vpa-updater-callers`. A replacement Pod that its own migration is still restoring isn't migrated again until that migration concludes: if its new node is also being drained (or for a non-drain eviction), the webhook answers `429` so the evictor retries once restore concludes (#162); if it is a same-name replacement (`StatefulSet`) already off the cordoned origin node and onto an uncordoned node, the webhook answers `404 (Not Found)` so `kubectl drain` on the origin node sees the original Pod is gone and exits cleanly without re-migrating the replacement.
+- **Eviction Interception Webhook (`/validate-v1-pod-eviction`)**: Handled by `EvictionGate`. Intercepts Pod eviction API calls in namespaces labeled `pod-migration.gke.io/managed: "true"`. If the Pod is opted-in (`pod-migration.gke.io/enabled: "true"`), it denies the eviction request with `429 (Too Many Requests)` to block immediate destruction, and spawns a `PodMigrationJob` (PMJ) CR to orchestrate the migration flow. When eviction is requested by a Vertical Pod Autoscaler updater (callers configured via `--vpa-updater-callers`, default `system:serviceaccount:kube-system:vpa-updater,system:serviceaccount:vpa:vpa-updater,system:vpa-updater`), the webhook skips live migration and allows the eviction cold immediately (`metrics.RecordMigrationSkipped("vpa_resize_eviction", ...)`), emitting a `MigrationSkippedVPAResize` warning event on the Pod so the workload can restart cold with its newly recommended container sizes (#332). GKE managed VPA authenticates as user `system:vpa-updater`. Additional updater identities can be specified via `--vpa-updater-callers`. A replacement Pod that its own migration is still restoring isn't migrated again until that migration concludes: if its new node is also being drained (or for a non-drain eviction), the webhook answers `429` so the evictor retries once restore concludes (#162); if it is a same-name replacement (`StatefulSet`) already off the cordoned origin node and onto an uncordoned node, the webhook answers `404 (Not Found)` so `kubectl drain` on the origin node sees the original Pod is gone and exits cleanly without re-migrating the replacement.
 - **Replacement Webhook (`/mutate-v1-pod-scheduling-gate`)**: Handled by `PodGateInjector`. Intercepts Pod creation requests. For replacement pods matched to an active `PodMigrationJob`, it injects the `gke.io/pod-migration-gate` scheduling gate (and scrubs untrusted `<group>/ps-name` restore annotations across registered engines) to hold the pod in a pending state until checkpoint readiness and volume detachment complete, preventing replica collisions; by default (`--shorten-restored-readiness-delay=true`), it also sets `readinessProbe.initialDelaySeconds` to `0` on the replacement's containers and restartable sidecar init containers unless the pod sets `pod-migration.gke.io/preserve-readiness-delay: "true"`, leaving liveness and startup probes untouched (#141). On warm replacement pods matched to a job in `Evicting` or `Restoring` with origin container resources recorded at fence time, it preserves those container resource allocations across warm moves against VPA admission recommendations (#332). On scale-up pods, it stamps per-engine cold-start bypasses (each gVisor scale-up may evaluate the webhook up to four times across reinvocations). The webhook is split across two entries matching namespaces labeled `pod-migration.gke.io/managed: "true"` with `reinvocationPolicy: IfNeeded` (#303):
   - `mpodgate.podmigration.gke.io` (gVisor `runtimeClassName: gvisor`, `failurePolicy: Fail`): guarantees that gVisor scale-ups receive the cold-start bypass annotation (`podsnapshot.gke.io/ps-name: ""`) at creation (#151). The cost of `failurePolicy: Fail` is that during a controller outage, ALL gVisor pod creations in managed namespaces are blocked.
   - `mpodgate-runc.podmigration.gke.io` (all pods in managed namespaces, `failurePolicy: Ignore`): non-gVisor pods fail open during controller outages, meaning pods start cold without migration and cluster workloads do not wedge during an outage.
@@ -112,7 +112,7 @@ Before deploying the Pod Migration Controller, ensure your cluster meets the fol
 
 A GKE Standard cluster with the GKE Pod Snapshots addon enabled.
 
-- **Minimum GKE Version**: `1.36.0-gke.2253000` or later (required to support GKE Pod Snapshots with VPA and manual triggers).
+- **Minimum GKE Version**: `1.36.0-gke.2253000` or later (required to support GKE Pod Snapshots and manual triggers).
 - **Release Channel**: Depending on availability in your region, you may need to use the `Rapid` release channel to obtain a compatible version.
 
 Example cluster creation command (using Rapid channel):
@@ -525,6 +525,37 @@ Because Pod probe specs are immutable after creation, any gated Pod that starts 
 
 - **Opt-out:** If a workload's readiness endpoint answers healthy before initialization completes and relies on `initialDelaySeconds` to hold traffic back during a cold start, set the Pod annotation `pod-migration.gke.io/preserve-readiness-delay: "true"` (exact `"true"`) or pass `--shorten-restored-readiness-delay=false` on the controller.
 - **Manifest recommendation:** Where you control the Pod manifest, prefer a short-period `startupProbe` with `readinessProbe.initialDelaySeconds: 0` instead of a long `initialDelaySeconds`, which speeds up both warm restores and cold starts without waiting on a long `periodSeconds` interval.
+
+#### Vertical Pod Autoscaler (VPA) & Rightsizing Guidance (#332)
+
+When running workloads under the Kubernetes **Vertical Pod Autoscaler (VPA)** alongside Live Pod Migration:
+
+1. **VPA Evictions Restart Cold with New Sizes**:
+   When VPA's updater evicts a pod to apply new resource recommendations, the eviction webhook matches the caller identity (`--vpa-updater-callers`) and skips live migration (`metrics.RecordMigrationSkipped("vpa_resize_eviction", ...)`), emitting a `MigrationSkippedVPAResize` warning event. The pod restarts cold under its owner controller, picking up VPA's updated resource recommendations and allowing container runtimes/frameworks (e.g. JVM heap sizing) to initialize cleanly.
+
+2. **Warm Moves Preserve Allocations**:
+   During infrastructure-driven warm moves (e.g. node drain or upgrade), the controller records origin container CPU and memory allocations at fence time and restores them onto the replacement pod at creation. This prevents VPA's mutating admission webhook from altering in-flight container resource sizes across a warm move. In-place resizes (`pods/resize`) attempted while a pod is fenced are rejected by the `pod-migration-reject-fenced-resize` admission policy until the migration concludes.
+
+3. **Checkpoint Memory Headroom (#332 item 4)**:
+   Taking a memory snapshot spikes container memory usage beyond quiescent working sets (flushing dirty pages, dumping execution buffers). If VPA rightsizing decays container memory limits down to resting working sets, subsequent live migration checkpoints risk hitting container memory limits and triggering an OOM kill. For workloads opted into live migration:
+   - **Recommended**: Set a memory floor via VPA container policies that accounts for checkpointing spikes:
+     ```yaml
+     apiVersion: autoscaling.k8s.io/v1
+     kind: VerticalPodAutoscaler
+     metadata:
+       name: my-app-vpa
+     spec:
+       targetRef:
+         apiVersion: apps/v1
+         kind: Deployment
+         name: my-app
+       resourcePolicy:
+         containerPolicies:
+           - containerName: app
+             minAllowed:
+               memory: 512Mi # Reserve headroom for checkpoint memory dumps
+     ```
+   - **Alternative**: Configure VPA `controlledValues: RequestsOnly` in `updatePolicy`, allowing VPA to adjust container requests for cluster scheduling and bin-packing while leaving memory and CPU limits fixed to the provisioned container spec.
 
 ### Step 2: Trigger Migration via Eviction
 

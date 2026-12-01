@@ -1934,7 +1934,7 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 		Client:            fakeClient,
 		APIReader:         fakeClient,
 		Recorder:          recorder,
-		VPAUpdaterCallers: []string{"system:serviceaccount:kube-system:vpa-updater", "custom-vpa-sa"},
+		VPAUpdaterCallers: []string{"system:serviceaccount:kube-system:vpa-updater", "custom-vpa-sa", "system:vpa-updater"},
 		decoder:           admission.NewDecoder(scheme),
 	}
 
@@ -2073,5 +2073,8 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 	}
 	if !handler.isVPAUpdaterCaller("custom-vpa-sa") {
 		t.Errorf("isVPAUpdaterCaller returned false for custom-vpa-sa, want true")
+	}
+	if !handler.isVPAUpdaterCaller("system:vpa-updater") {
+		t.Errorf("isVPAUpdaterCaller returned false for system:vpa-updater, want true")
 	}
 }
