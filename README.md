@@ -99,7 +99,7 @@ Notes:
 
 - [Snapshot engine contract](docs/design/engine-contract.md): what the controller requires from a snapshot engine (GKE Pod Snapshots today; CRIU and upstream pod checkpoint/restore next).
 - [Safety invariants](docs/invariants.md): the invariants the controller can check after each reconcile (off by default; see `--invariant-mode`).
-- [Threat model & security guidance (CRIU engine)](docs/threat-model-criu.md): threat model, node agent privileges, restore path authorization, containerd posture, and GCS storage guidance.
+- [Threat model & security guidance (CRIU engine)](docs/threat-model-criu.md): threat model, node agent privileges, restore path authorization, containerd posture, GCS storage guidance, and [known limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha).
 - [Security policy](SECURITY.md): vulnerability reporting and disclosure guidelines.
 
 ---

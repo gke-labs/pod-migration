@@ -678,6 +678,9 @@ type fakeContainerdEnv struct {
 	configData     []byte
 	files          map[string]fs.FileMode
 	criuVersionOut string
+	// containerdVersion is what containerd's version API reports; empty
+	// means a release without a known unsafe restore path (v2.2.7).
+	containerdVersion string
 }
 
 func (f *fakeContainerdEnv) toInspector() *ContainerdReadinessInspector {
@@ -713,6 +716,13 @@ func (f *fakeContainerdEnv) toInspector() *ContainerdReadinessInspector {
 			}
 			return f.criuVersionOut, nil
 		},
+		GetVersion: func(context.Context) (string, error) {
+			if f.containerdVersion == "" {
+				return "v2.2.7", nil
+			}
+			return f.containerdVersion, nil
+		},
+		GetCRIConfig: func(context.Context) (string, error) { return criConfig("false"), nil },
 	}
 }
 
@@ -1272,6 +1282,8 @@ func fakeReadyInspector() *ContainerdReadinessInspector {
 		GetCRIUVersion: func(ctx context.Context, criuPath string) (string, error) {
 			return "Version: 4.2.1\n", nil
 		},
+		GetVersion:   func(context.Context) (string, error) { return "v2.2.7", nil },
+		GetCRIConfig: func(context.Context) (string, error) { return criConfig("false"), nil },
 	}
 }
 

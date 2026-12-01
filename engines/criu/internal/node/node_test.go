@@ -1231,27 +1231,26 @@ func TestNode_UnsupportedContainerdVersionDoesNotReprobeWithoutRestart(t *testin
 	ctx := context.Background()
 	scheme := newTestScheme(t)
 
-	// containerd 1.6 is unsupported
 	nodeObj := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-node",
 		},
-		Status: corev1.NodeStatus{
-			NodeInfo: corev1.NodeSystemInfo{
-				ContainerRuntimeVersion: "containerd://1.6.28",
-			},
-		},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(nodeObj).Build()
 
+	// containerd 1.6 is unsupported: its version API says so.
+	insp := fakeReadyInspector()
+	insp.GetVersion = func(context.Context) (string, error) { return "v1.6.28", nil }
+	installs := 0
 	nd := &Node{
 		Client:     c,
 		NodeName:   "test-node",
 		SocketPath: "/run/containerd/containerd.sock",
-		Inspector:  fakeReadyInspector(),
+		Inspector:  insp,
 		statSocketFn: func(string) (uint64, error) {
 			return 5555, nil
 		},
+		installBundleFn: func() (string, error) { installs++; return "v4.2.1", nil },
 	}
 
 	// Initial bootstrap fails with unsupported containerd version
@@ -1260,6 +1259,9 @@ func TestNode_UnsupportedContainerdVersionDoesNotReprobeWithoutRestart(t *testin
 	}
 	if nd.IsReady() {
 		t.Fatal("expected nd.IsReady() == false")
+	}
+	if installs != 0 {
+		t.Fatalf("CRIU installed %d times on unsupported containerd", installs)
 	}
 
 	// Inode was recorded before the early return!
@@ -1721,9 +1723,9 @@ func TestNode_PersistentPatchFailureRetriesOnlyAnnotation(t *testing.T) {
 		if execCalls != 1 {
 			t.Fatalf("expected 1 criu check exec across 7 failed PATCH ticks, got %d", execCalls)
 		}
-		// 1 containerd-version Get + 7 annotateNode Gets = 8 Gets (not 14).
-		if got := fc.getCalls.Load(); got != 8 {
-			t.Fatalf("expected 8 Gets (1 version + 7 annotateNode), got %d", got)
+		// 7 annotateNode Gets (not 14): Bootstrap reads no Node of its own.
+		if got := fc.getCalls.Load(); got != 7 {
+			t.Fatalf("expected 7 Gets (7 annotateNode), got %d", got)
 		}
 		if got := fc.patchCalls.Load(); got != 7 {
 			t.Fatalf("expected 7 Patches, got %d", got)
@@ -1759,18 +1761,17 @@ func TestNode_PersistentPatchFailureRetriesOnlyAnnotation(t *testing.T) {
 				Name:        "test-node",
 				Annotations: map[string]string{NodeAnnotationCRIUReady: "true"},
 			},
-			Status: corev1.NodeStatus{
-				NodeInfo: corev1.NodeSystemInfo{ContainerRuntimeVersion: "containerd://1.6.28"},
-			},
 		}
 		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(nodeObj).Build()
 		fc := &flakyNodeClient{Client: base, failPatch: 7}
 
+		insp := fakeReadyInspector()
+		insp.GetVersion = func(context.Context) (string, error) { return "1.6.28", nil }
 		nd := &Node{
 			Client:       fc,
 			NodeName:     "test-node",
 			SocketPath:   "/run/containerd/containerd.sock",
-			Inspector:    fakeReadyInspector(),
+			Inspector:    insp,
 			statSocketFn: func(string) (uint64, error) { return 4500, nil },
 		}
 
@@ -1783,9 +1784,9 @@ func TestNode_PersistentPatchFailureRetriesOnlyAnnotation(t *testing.T) {
 				t.Fatalf("tick %d: expected PATCH failure and ready=false, got ready=%v err=%v", i, ready, err)
 			}
 		}
-		// 1 initial version Get + 7 annotateNode Gets = 8 Gets (not 14).
-		if got := fc.getCalls.Load(); got != 8 {
-			t.Fatalf("expected 8 Gets across 7 failed PATCH ticks, got %d", got)
+		// 7 annotateNode Gets (not 14).
+		if got := fc.getCalls.Load(); got != 7 {
+			t.Fatalf("expected 7 Gets across 7 failed PATCH ticks, got %d", got)
 		}
 		if got := fc.patchCalls.Load(); got != 7 {
 			t.Fatalf("expected 7 Patches, got %d", got)
@@ -2061,8 +2062,8 @@ func TestNode_APICallsCarryBoundedTimeout(t *testing.T) {
 	if err := nd.DemoteNode(ctx, ReasonContainerdCachedCRIU, RemediationRestartContainerd); err != nil {
 		t.Fatalf("DemoteNode: %v", err)
 	}
-	if dc.getCalls.Load() != 3 || dc.patchCalls.Load() != 2 {
-		t.Fatalf("expected 3 Gets and 2 Patches checked for deadlines, got gets=%d patches=%d",
+	if dc.getCalls.Load() != 2 || dc.patchCalls.Load() != 2 {
+		t.Fatalf("expected 2 Gets and 2 Patches checked for deadlines, got gets=%d patches=%d",
 			dc.getCalls.Load(), dc.patchCalls.Load())
 	}
 }
