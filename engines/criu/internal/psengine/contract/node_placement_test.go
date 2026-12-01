@@ -93,6 +93,9 @@ func TestNodePlacementLabelsAreValid(t *testing.T) {
 			t.Errorf("label %q isn't recognized as a placement label, so it would never be removed", key)
 		}
 	}
+	if IsPlacementLabel(LabelCRIUNode) {
+		t.Errorf("opt-in label %q must not be under placement label prefixes, or the agent would delete it", LabelCRIUNode)
+	}
 }
 
 func TestNodePlacementLabelsMissingFlags(t *testing.T) {

@@ -34,10 +34,10 @@ import (
 )
 
 // criuRequirementKeys returns the keys of the CRIU constraints for
-// criuSourceFacts, in the engine's order.
+// criuSourceFacts, in the engine's order (the opt-in label first).
 func criuRequirementKeys() []string {
 	var keys []string
-	for _, req := range criuplacement.Requirements(criuSourceFacts) {
+	for _, req := range criuPlacementReqs(criuSourceFacts) {
 		keys = append(keys, req.Key)
 	}
 	return keys
@@ -144,7 +144,7 @@ func TestFailedPlacementKeys(t *testing.T) {
 		name:  "CRIU, the template's own arch requirement isn't named among all the added ones",
 		pod:   templateArchPod(),
 		nodes: []client.Object{criuNode("old-kernel", olderKernel()), criuNode("no-avx2", withoutAVX2())},
-		want:  allCRIU[1:],
+		want:  append([]string{allCRIU[0]}, allCRIU[2:]...),
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -183,7 +183,7 @@ func templateArchPod() *corev1.Pod {
 	pod.Spec.Affinity = requiredAffinity(termOf(corev1.NodeSelectorRequirement{
 		Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"amd64"},
 	}))
-	addRequiredNodeAffinity(pod, criuplacement.Requirements(criuSourceFacts))
+	addRequiredNodeAffinity(pod, criuPlacementReqs(criuSourceFacts))
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}
 	return pod
 }
@@ -312,7 +312,7 @@ func TestDocumentedSignalPatterns(t *testing.T) {
 // without a panic: with the engine's constraints, all of those are named;
 // without them, none.
 func TestAddedPlacementRequirements_MalformedRecord(t *testing.T) {
-	reqs := criuplacement.Requirements(criuSourceFacts)
+	reqs := criuPlacementReqs(criuSourceFacts)
 	for _, value := range []string{"x", "-1", "99", "1,1", "", " 1"} {
 		pod := criuStuckPod()
 		pod.Annotations[RestorePlacementAddedAnnotation] = value

@@ -451,6 +451,9 @@ func (r *PSMTReconciler) refusalReason(ctx context.Context, pod *corev1.Pod) str
 	if err := r.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, node); err != nil {
 		return fmt.Sprintf("cannot resolve node %s: %v", pod.Spec.NodeName, err)
 	}
+	if node.Labels[contract.LabelCRIUNode] != "true" {
+		return fmt.Sprintf("node %s is not opted into CRIU (missing label %s=true)", pod.Spec.NodeName, contract.LabelCRIUNode)
+	}
 	if node.Annotations[NodeReadyLabel] != "true" {
 		return fmt.Sprintf("node %s is not criu-ready (%s != true)", pod.Spec.NodeName, NodeReadyLabel)
 	}

@@ -20,14 +20,17 @@ package controller
 // Pod Snapshots' (#14), with the CRIU compatibility rule's constraints.
 
 import (
+	"context"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -133,14 +136,40 @@ func criuNodeLabels(f criuplacement.Facts) map[string]string {
 	return labels
 }
 
-// criuNode returns a Ready node named name whose CRIU agent published the
-// labels for facts f, changed by mutate.
+// criuNode returns a Ready node named name, opted into CRIU, whose CRIU
+// agent published the labels for facts f, changed by mutate.
 func criuNode(name string, f criuplacement.Facts, mutate ...func(*corev1.Node)) *corev1.Node {
 	return placementNode(name, "n2-standard-4", append([]func(*corev1.Node){func(n *corev1.Node) {
 		for k, v := range criuNodeLabels(f) {
 			n.Labels[k] = v
 		}
+		n.Labels[engine.CRIUNodeLabel] = "true"
 	}}, mutate...)...)
+}
+
+// outOfCRIU returns criuNode(name, f) after it was taken out of CRIU: the
+// labels its agent published are still there, but the opt-in label is gone,
+// or set to optIn if that isn't empty.
+func outOfCRIU(name string, f criuplacement.Facts, optIn string) *corev1.Node {
+	n := criuNode(name, f)
+	delete(n.Labels, engine.CRIUNodeLabel)
+	if optIn != "" {
+		n.Labels[engine.CRIUNodeLabel] = optIn
+	}
+	return n
+}
+
+// criuNodeOptIn is the constraint on the CRIU opt-in label that the CRIU
+// engine states first: the node must run the agent.
+func criuNodeOptIn() corev1.NodeSelectorRequirement {
+	return corev1.NodeSelectorRequirement{Key: engine.CRIUNodeLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}}
+}
+
+// criuPlacementReqs are the constraints that the CRIU engine states for a
+// checkpoint taken on a node with the facts f: the opt-in label, then the
+// rule's requirements.
+func criuPlacementReqs(f criuplacement.Facts) []corev1.NodeSelectorRequirement {
+	return append([]corev1.NodeSelectorRequirement{criuNodeOptIn()}, criuplacement.Requirements(f)...)
 }
 
 func olderKernel() criuplacement.Facts {
@@ -163,9 +192,9 @@ func newerEverything() criuplacement.Facts {
 }
 
 func TestPodGateReconciler_CRIURestorePlacement(t *testing.T) {
-	wantReqs := criuplacement.Requirements(criuSourceFacts)
-	if len(wantReqs) < 8 {
-		t.Fatalf("Requirements = %v, want vendor, model, xstate, four versions and the flags", wantReqs)
+	wantReqs := criuPlacementReqs(criuSourceFacts)
+	if len(wantReqs) < 9 {
+		t.Fatalf("constraints = %v, want the opt-in label, vendor, model, xstate, four versions and the flags", wantReqs)
 	}
 	restoreAnnotation := engine.RestoreAnnotation(engine.CRIUAPIGroup)
 
@@ -194,7 +223,28 @@ func TestPodGateReconciler_CRIURestorePlacement(t *testing.T) {
 		if cond == nil || cond.Reason != ReasonNodeConstraintsAdded || strings.Contains(cond.Message, "no node met it") {
 			t.Errorf("RestorePlacement = %+v, want constraints added with a node that met them", cond)
 		}
+		if !strings.Contains(cond.Message, engine.CRIUNodeLabel+" In [true]") {
+			t.Errorf("RestorePlacement message = %q, want it to name the opt-in label", cond.Message)
+		}
 	})
+
+	for _, tc := range []struct{ name, optIn string }{
+		{"without the opt-in label", ""},
+		{"with the opt-in label false", "false"},
+	} {
+		t.Run("a node "+tc.name+" doesn't count, though its agent's labels are left", func(t *testing.T) {
+			run := reconcilePlacement(t, true, criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts)), ownedPlacementPod(), placementJob(),
+				outOfCRIU("out-of-criu", newerEverything(), tc.optIn))
+			released(t, run)
+			if got := requiredTerms(run.pod); len(got) != 1 || !reflect.DeepEqual(got[0].MatchExpressions, wantReqs) {
+				t.Errorf("terms = %+v, want the CRIU constraints", got)
+			}
+			cond := meta.FindStatusCondition(run.job.Status.Conditions, ConditionRestorePlacement)
+			if cond == nil || cond.Reason != ReasonNodeConstraintsAdded || !strings.Contains(cond.Message, "no node met it") {
+				t.Errorf("RestorePlacement = %+v, want constraints added with no node meeting them", cond)
+			}
+		})
+	}
 
 	t.Run("no compatible node: released with the constraints to wait for the deadline", func(t *testing.T) {
 		run := reconcilePlacement(t, true, criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts)), ownedPlacementPod(), placementJob(),
@@ -211,6 +261,7 @@ func TestPodGateReconciler_CRIURestorePlacement(t *testing.T) {
 
 	t.Run("a node with unknown facts counts as compatible", func(t *testing.T) {
 		unknown := placementNode("unknown", "n2-standard-4", func(n *corev1.Node) {
+			n.Labels[engine.CRIUNodeLabel] = "true"
 			n.Labels[corev1.LabelArchStable] = "amd64"
 			for _, key := range []string{criuplacement.LabelCPUVendor, criuplacement.LabelCPUModel, criuplacement.LabelXState} {
 				n.Labels[key] = criuplacement.LabelValueUnknown
@@ -266,10 +317,15 @@ func TestPodGateReconciler_CRIURestorePlacement(t *testing.T) {
 // criuStuckPod is the owned replacement released with the CRIU constraints,
 // which the scheduler couldn't place.
 func criuStuckPod() *corev1.Pod {
+	return criuStuckPodWith(criuPlacementReqs(criuSourceFacts))
+}
+
+// criuStuckPodWith is criuStuckPod released with reqs instead.
+func criuStuckPodWith(reqs []corev1.NodeSelectorRequirement) *corev1.Pod {
 	pod := ownedPlacementPod()
 	pod.Spec.SchedulingGates = nil
 	pod.Annotations[engine.RestoreAnnotation(engine.CRIUAPIGroup)] = placementSnapshot
-	addRequiredNodeAffinity(pod, criuplacement.Requirements(criuSourceFacts))
+	addRequiredNodeAffinity(pod, reqs)
 	pod.Status.Phase = corev1.PodPending
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}
 	return pod
@@ -313,6 +369,25 @@ func TestPodMigrationJobReconciler_CRIUPlacementTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("a compatible node taken out of CRIU could take it: concludes and deletes it to start cold", func(t *testing.T) {
+		run := reconcileTimeout(t, releasedJob(past), criuStuckPod(), timeoutSetup{
+			engines: criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts)),
+			nodes:   []client.Object{outOfCRIU("out-of-criu", newerEverything(), "")},
+		})
+		if run.err != nil {
+			t.Fatalf("Reconcile() error = %v", run.err)
+		}
+		if run.job.Status.Phase != pmv1alpha1.PodMigrationJobPhaseSucceededWithoutRestore {
+			t.Fatalf("phase = %s, want SucceededWithoutRestore", run.job.Status.Phase)
+		}
+		if cond := meta.FindStatusCondition(run.job.Status.Conditions, "Restored"); cond == nil || cond.Reason != ReasonPlacementTimeout {
+			t.Errorf("Restored = %+v, want %s", cond, ReasonPlacementTimeout)
+		}
+		if run.podExists {
+			t.Error("replacement still exists, want it deleted for its owner to recreate cold")
+		}
+	})
+
 	t.Run("before the deadline: waits", func(t *testing.T) {
 		run := reconcileTimeout(t, releasedJob(time.Minute), criuStuckPod(), timeoutSetup{
 			engines: criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts)),
@@ -320,6 +395,105 @@ func TestPodMigrationJobReconciler_CRIUPlacementTimeout(t *testing.T) {
 		})
 		if run.err != nil || run.job.Status.Phase != pmv1alpha1.PodMigrationJobPhaseRestoring || !run.podExists {
 			t.Errorf("err %v, phase %s, pod exists %t; want it left to wait", run.err, run.job.Status.Phase, run.podExists)
+		}
+	})
+}
+
+// TestCRIUPlacement_OptInMatchesTheAgentDaemonSet checks the CRIU engine's
+// opt-in constraint against the node agent's DaemonSet, as the engine's
+// manifest ships it: every term of the DaemonSet's required node affinity
+// has the same requirement, so a restore is only placed on a node that the
+// agent can run on.
+func TestCRIUPlacement_OptInMatchesTheAgentDaemonSet(t *testing.T) {
+	eng, err := criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts)).ForJob(placementJob())
+	if err != nil {
+		t.Fatal(err)
+	}
+	advisor, ok := eng.(engine.PlacementAdvisor)
+	if !ok {
+		t.Fatalf("engine %s states no placement constraints", eng.Name())
+	}
+	reqs, err := advisor.Placement(context.Background(), placementJob())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var optIn []corev1.NodeSelectorRequirement
+	for _, req := range reqs {
+		if req.Key == engine.CRIUNodeLabel {
+			optIn = append(optIn, req)
+		}
+	}
+	if len(optIn) != 1 {
+		t.Fatalf("constraints on %s = %v, want one", engine.CRIUNodeLabel, optIn)
+	}
+
+	ds := &appsv1.DaemonSet{}
+	manifestObject(t, criuManifestPath(), "DaemonSet", "pod-migrate-agent", ds)
+	affinity := ds.Spec.Template.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil || affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil ||
+		len(affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) == 0 {
+		t.Fatal("the agent DaemonSet has no required node affinity")
+	}
+	for i, term := range affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+		if !hasNodeSelectorRequirement(term.MatchExpressions, optIn[0]) {
+			t.Errorf("agent DaemonSet term %d = %+v, want it to require %+v", i, term.MatchExpressions, optIn[0])
+		}
+	}
+}
+
+// TestPodMigrationJobReconciler_CRIURestoreTimeoutRecheck pins that a job
+// that concluded RestoreTimeout deletes its unschedulable CRIU replacement
+// also when an earlier version released it with only the rule's
+// requirements, before the engine required its opt-in label: the pod still
+// carries constraints that its release appended.
+func TestPodMigrationJobReconciler_CRIURestoreTimeoutRecheck(t *testing.T) {
+	timedOut := func() *pmv1alpha1.PodMigrationJob {
+		job := releasedJob(DefaultRestorePlacementDeadline + 3*time.Minute)
+		completed := metav1.NewTime(time.Now().Add(-time.Minute))
+		job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseSucceededWithoutRestore
+		job.Status.CompletionTime = &completed
+		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: "Restored", Status: metav1.ConditionFalse, Reason: reasonRestoreTimeout, Message: "timed out"})
+		return job
+	}
+
+	for name, pod := range map[string]*corev1.Pod{
+		"released with the opt-in label":             criuStuckPod(),
+		"released by an earlier version, without it": criuStuckPodWith(criuplacement.Requirements(criuSourceFacts)),
+	} {
+		t.Run(name+": deleted, and the job keeps its conclusion", func(t *testing.T) {
+			run := reconcileTimeout(t, timedOut(), pod, timeoutSetup{engines: criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts))})
+			if run.err != nil {
+				t.Fatalf("Reconcile() error = %v", run.err)
+			}
+			if run.podExists || len(run.deletes) != 1 {
+				t.Errorf("pod exists %t, deletes %d; want it deleted for its owner to recreate cold", run.podExists, len(run.deletes))
+			}
+			if cond := meta.FindStatusCondition(run.job.Status.Conditions, "Restored"); cond == nil || cond.Reason != reasonRestoreTimeout {
+				t.Errorf("Restored = %+v, want reason %s kept", cond, reasonRestoreTimeout)
+			}
+		})
+	}
+
+	t.Run("released with constraints the engine doesn't state: left alone", func(t *testing.T) {
+		pod := criuStuckPodWith([]corev1.NodeSelectorRequirement{instanceTypeIn("n2-standard-4")})
+		run := reconcileTimeout(t, timedOut(), pod, timeoutSetup{engines: criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts))})
+		if run.err != nil {
+			t.Fatalf("Reconcile() error = %v", run.err)
+		}
+		if !run.podExists || len(run.deletes) != 0 {
+			t.Errorf("pod exists %t, deletes %d; want it kept", run.podExists, len(run.deletes))
+		}
+	})
+
+	t.Run("a record that counts no added constraint: left alone", func(t *testing.T) {
+		pod := criuStuckPodWith([]corev1.NodeSelectorRequirement{instanceTypeIn("n2-standard-4")})
+		pod.Annotations[RestorePlacementAddedAnnotation] = "0"
+		run := reconcileTimeout(t, timedOut(), pod, timeoutSetup{engines: criuPlacementRegistry(t, sourceNodeOf(criuSourceFacts))})
+		if run.err != nil {
+			t.Fatalf("Reconcile() error = %v", run.err)
+		}
+		if !run.podExists || len(run.deletes) != 0 {
+			t.Errorf("pod exists %t, deletes %d; want it kept", run.podExists, len(run.deletes))
 		}
 	})
 }

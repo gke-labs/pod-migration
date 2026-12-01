@@ -205,9 +205,13 @@ func (r *PodMigrationJobReconciler) recreateUnplacedAfterRestoreTimeout(ctx cont
 	return 0, nil
 }
 
-// carriesRestorePlacement reports whether every term of pod's required node
-// affinity has the node constraints that job's engine states, as the pod
-// gate adds them.
+// carriesRestorePlacement reports whether pod carries the node constraints
+// that job's engine states, as the pod gate adds them: every term of its
+// required node affinity has all of them, or the pod records that its
+// release appended some of them (releasedWithSomeOf). The second covers a
+// pod that an earlier version released while the engine stated fewer
+// constraints, for example the CRIU engine before it required its opt-in
+// label: deleting it still drops the constraints its release added.
 func (r *PodMigrationJobReconciler) carriesRestorePlacement(ctx context.Context, job *pmv1alpha1.PodMigrationJob, pod *corev1.Pod) (bool, error) {
 	advisor, ok := r.jobEngine(job).(engine.PlacementAdvisor)
 	if !ok {
@@ -219,7 +223,7 @@ func (r *PodMigrationJobReconciler) carriesRestorePlacement(ctx context.Context,
 	}
 	for _, req := range reqs {
 		if !everyTermHas(pod, req) {
-			return false, nil
+			return releasedWithSomeOf(pod, reqs), nil
 		}
 	}
 	return true, nil
@@ -371,6 +375,27 @@ func (r *PodMigrationJobReconciler) keptPodPlacementSignal(job *pmv1alpha1.PodMi
 		}
 	}
 	return placementSignal(r.jobEngine(job).Name(), nil)
+}
+
+// releasedWithSomeOf reports whether pod records
+// (RestorePlacementAddedAnnotation) that its release appended at least one
+// requirement to its required node affinity, each of them one of reqs.
+func releasedWithSomeOf(pod *corev1.Pod, reqs []corev1.NodeSelectorRequirement) bool {
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil ||
+		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return false
+	}
+	terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	added, ok := addedRequirements(pod, terms, reqs)
+	if !ok {
+		return false
+	}
+	for _, n := range added {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // unschedulable reports whether the scheduler tried pod and found no node

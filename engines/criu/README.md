@@ -6,9 +6,10 @@
 > host containerd/kubelet mounts). It serves its own dedicated
 > `criu.podmigration.gke.io` CRD group so it can coexist alongside the managed
 > GKE Pod Snapshots addon (`podsnapshot.gke.io`) in test clusters, and its
-> DaemonSet targets Linux nodes (`kubernetes.io/os=linux`) while excluding
-> `gVisor` sandbox nodes (`sandbox.gke.io/runtime=gvisor`). It runs on both
-> Ubuntu and COS node images (see [Node images](#node-images)).
+> DaemonSet targets Linux (`kubernetes.io/os=linux`), non-`gVisor`
+> (`sandbox.gke.io/runtime` not `gvisor`) nodes explicitly opted in with
+> `pod-migrate.io/criu-node=true`. It runs on both Ubuntu and COS node images
+> (see [Node images](#node-images)).
 > Never apply `deploy/crds.yaml` or `deploy/deploy.yaml` to a production
 > cluster.
 >
@@ -300,8 +301,8 @@ that group while keeping `gVisor` workloads on `podsnapshot.gke.io`.
 `runtimeClassName` (plus single-container / non-sidecar / non-`hostNetwork`
 pod shape) in memory before performing a single `get` on the assigned
 `PodMigrationJob` to confirm `pod-migration.gke.io/engine: criu`, and
-`deploy/deploy.yaml` restricts `pod-migrate-agent` to Linux nodes while
-excluding `gVisor` sandbox nodes.
+`deploy/deploy.yaml` restricts `pod-migrate-agent` to Linux, non-`gVisor`
+nodes opted in with `pod-migrate.io/criu-node=true`.
 
 #### Upgrading an existing CRIU install from `podsnapshot.gke.io`
 
@@ -325,17 +326,26 @@ Upgrade in this order:
 
 1. Let in-flight migrations finish (no `PodMigrationJob` in `Snapshotting`,
    `Evicting` or `Restoring`).
-2. Apply the new `deploy/crds.yaml` (`criu.podmigration.gke.io`).
-3. Pause node drains and evictions of CRIU workloads until step 4 finishes.
-   From step 3 on, the controller sends new CRIU work to the new group while
+2. Label every node that should run the CRIU agent with
+   `pod-migrate.io/criu-node=true`. Cordon every node that you leave
+   unlabeled, then drain them now, while their agents still run (see
+   **Upgrading an existing install** under
+   [Installing on a Test Cluster](#installing-on-a-test-cluster)): the new
+   `deploy/deploy.yaml` runs the agent only on labeled nodes, and this
+   release's controller starts CRIU migrations only from labeled nodes. Keep
+   those nodes cordoned until step 5 is done, and let the migrations that the
+   drains start finish, as in step 1, before step 3.
+3. Apply the new `deploy/crds.yaml` (`criu.podmigration.gke.io`).
+4. Pause node drains and evictions of CRIU workloads until step 5 finishes.
+   From step 4 on, the controller sends new CRIU work to the new group while
    the old engine still serves the old one, so a migration that starts in
    between cold-starts.
-4. Add a CRIU route to `pod-migration-controller`, for example
+5. Add a CRIU route to `pod-migration-controller`, for example
    `--runtime-class-engines=@default=criu` (or `<class>=criu` for each class
    CRIU should handle), and keep `--criu-api-group` at its default. Then roll
    `cmd/engine`, `cmd/agent` and the `holder` image together from the same
    release, using the new `deploy/deploy.yaml`. Resume evictions afterwards.
-5. Once no migrations are in flight, delete the old CRIU CRDs in
+6. Once no migrations are in flight, delete the old CRIU CRDs in
    `podsnapshot.gke.io` (this also removes their objects), then restart
    `pod-migration-controller`. Deleting only the objects isn't enough: the
    controller recreates policy and storage objects in every registered engine's
@@ -352,7 +362,7 @@ To stay on `podsnapshot.gke.io` instead (add-on-off clusters only), keep that
 group in `deploy/crds.yaml` and `deploy/deploy.yaml`, pass
 `--api-group=podsnapshot.gke.io` to `cmd/engine` and `cmd/agent` and
 `--criu-api-group=podsnapshot.gke.io` to the controller, and still add the
-controller's `criu` route and roll the holder as in step 4.
+controller's `criu` route and roll the holder as in step 5.
 
 To run on another custom API group, change the group in
 `deploy/crds.yaml` (each CRD's name and `spec.group`) and in the
@@ -382,6 +392,11 @@ they start cold instead of being restored; also delete the
   node agent and the engine controller use the bucket as their own
   Kubernetes service accounts, never as the nodes' VM service account (see
   [Storage credentials](#storage-credentials)).
+- **Node opt-in label:** label every node that should run the CRIU agent with
+  `pod-migrate.io/criu-node=true` (see
+  [Installing on a Test Cluster](#installing-on-a-test-cluster)). Unlabeled
+  nodes do not run `pod-migrate-agent`, do not mount the archive signing keys,
+  and are refused by both the orchestrator and the engine.
 - **Node images:** see [Node images](#node-images): Ubuntu and COS
   (`COS_CONTAINERD`) are supported.
 - **Linux kernel & runtime:** Nodes running `containerd` 2.x + `runc` with
@@ -489,10 +504,10 @@ On COS:
   rewritten by the agent at startup.
 
 **Upgrading.** Earlier `deploy/deploy.yaml` kept the agent off COS nodes.
-After you apply this one, the agent also starts on every COS node, makes the
-bind mount there, and marks the node `criu-ready` once it passes its checks:
-drains of eligible pods on those nodes then migrate with CRIU instead of
-evicting cold.
+With the current `deploy/deploy.yaml`, the agent runs on COS nodes that carry
+`pod-migrate.io/criu-node=true`, makes the bind mount there, and marks each
+labeled node `criu-ready` once it passes its checks: drains of eligible pods
+on those nodes then migrate with CRIU instead of evicting cold.
 
 ## What Installing the Engine Changes on a Node
 
@@ -669,7 +684,12 @@ Identity pool, and logs a `WARNING` at startup. Whoever runs that endpoint
 controls the archives, so never set it on a real cluster.
 
 **Upgrading.** On a cluster where the agent used the node's VM service
-account, move the CRIU engine to a new bucket:
+account, move the CRIU engine to a new bucket. The current
+`deploy/deploy.yaml` runs the agent only on nodes labeled
+`pod-migrate.io/criu-node=true`, so first label the nodes that keep the agent,
+and drain the ones you leave unlabeled, as in **Upgrading an existing
+install** under [Installing on a Test Cluster](#installing-on-a-test-cluster)
+(`rollout status` reports success even when no node runs the agent).
 
 1. Let in-flight CRIU migrations finish.
 2. Set up a bucket for the CRIU engine alone with
@@ -868,7 +888,12 @@ needed no policy change, and is as protected as the others.
 **Upgrading.** An agent from before archive signing can't read a signed
 manifest, and an agent with it refuses an unsigned one, so a migration whose
 checkpoint and restore run on agents of different versions starts cold, and
-so does every restore from an archive written before the upgrade. On an
+so does every restore from an archive written before the upgrade. The
+current `deploy/deploy.yaml` runs the agent only on nodes labeled
+`pod-migrate.io/criu-node=true`, so first label the nodes that keep the agent,
+and drain the ones you leave unlabeled, as in **Upgrading an existing
+install** under [Installing on a Test Cluster](#installing-on-a-test-cluster)
+(`rollout status` reports success even when no node runs the agent). On an
 existing install:
 
 1. Let in-flight migrations finish, and don't drain CRIU nodes or start CRIU
@@ -1001,9 +1026,10 @@ A fact that is unknown on either node, or a version that doesn't parse, never
 excludes a node: the source then adds no constraint for it, and a node
 publishes it as `unknown` (versions as `1000000000`, newer than any real one).
 The controller logs the source facts it couldn't use, at verbosity 1. A checkpoint taken by an
-agent from before this change carries no `placementLabels` in its facts, and
-gets no constraints, so a controller upgraded before the agents doesn't send
-restores waiting for labels that no node has yet.
+agent from before #257 carries no `placementLabels` in its facts, and
+gets no constraints, not even the opt-in label below, so a controller upgraded
+before the agents doesn't send restores waiting for labels that no node has
+yet.
 
 **Which CPU flags count.** The instruction flags are CRIU's own `ins` CPU
 capability set (`x86_ins_capability_mask` in `criu/arch/x86/cpu.c`: the
@@ -1043,7 +1069,8 @@ its own node, `cpuFeatures` is the intersection across processors. Labels
 | `criu.pod-migrate.io/kernel-version-code`, `criu-version-code`, `runc-version-code`, `containerd-version-code` | `major*1000000 + minor*1000 + patch`, or `1000000000` if unknown                                                             |
 | `missing-cpu.criu.pod-migrate.io/<flag>`                                                                       | `true`, for each compared x86 instruction flag the node lacks; none when its features are unknown                            |
 
-The controller requires `kubernetes.io/arch In [<source arch>]`,
+The controller requires `pod-migrate.io/criu-node In [true]`,
+`kubernetes.io/arch In [<source arch>]`,
 `In [<source value>, unknown]` on the vendor, model
 and XSAVE labels, `Gt <source code - 1>` on the version labels (none for a code of 0), and
 `DoesNotExist` on the missing-flag label of each compared flag the source
@@ -1052,11 +1079,20 @@ the CPU features) and `pod-migrate.io/criu-node-cpu-features` (the features,
 space-separated) show the same facts to people. The agent removes
 `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` labels that
 it no longer publishes, so don't put your own labels under those prefixes.
-A node without the agent carries no version labels, so a restore with known
-source versions isn't placed there; it can't restore a CRIU checkpoint
-anyway. The engine's readiness on the target (`pod-migrate.io/criu-ready`) isn't
-a constraint yet: a node whose agent reports `criu-ready=false` still meets
-them, and its restore falls back to a cold start as before.
+The first requirement is the opt-in label that the agent's DaemonSet selects
+nodes by, so a restore is only placed on a node opted into CRIU. It's what
+keeps restores off a node taken out of CRIU: the labels its agent published
+stay on the `Node` (see
+[Removing a node from CRIU](#removing-a-node-from-criu)), but no agent is
+left there to restore the checkpoint. The opt-in label is set by you, not
+read by the agent, so it has no `unknown` value. A node whose agent hasn't
+published its labels yet, such as one you labeled for the first time,
+carries no version labels, so a restore with known source versions isn't
+placed there either.
+The engine's readiness on the target (`pod-migrate.io/criu-ready`) isn't a
+constraint yet: a node whose agent reports `criu-ready=false`, or a labeled
+node whose agent stopped and left its labels, still meets them, and its
+restore falls back to a cold start as before.
 
 **When no compatible node takes the replacement.** The job concludes
 `PlacementTimeout`, as described in the main README, and its condition and
@@ -1210,6 +1246,51 @@ read, delete or corrupt the checkpoint archives.
 
 ## Installing on a Test Cluster
 
+Label the nodes that should run CRIU migrations with
+`pod-migrate.io/criu-node=true`. The `pod-migrate-agent` DaemonSet schedules
+only onto Linux, non-`gVisor` nodes carrying that label (so the privileged
+agent and the `pod-migrate-archive-signing-keys` Secret it mounts are absent
+from unlabeled nodes), and both the orchestrator and the CRIU engine refuse to
+start migrations from unlabeled nodes.
+
+On GKE, set the label on the node pool with
+`--node-labels=pod-migrate.io/criu-node=true` so it survives node re-creation
+(for example during upgrades, auto-repair, or autoscaling):
+
+```bash
+gcloud container node-pools create <CRIU_NODE_POOL> \
+  --cluster=<CLUSTER> --region=<REGION> \
+  --node-labels=pod-migrate.io/criu-node=true
+# Or update an existing node pool (note: --node-labels replaces existing
+# user-managed labels on the pool, so include any labels you want to keep):
+gcloud container node-pools update <CRIU_NODE_POOL> \
+  --cluster=<CLUSTER> --region=<REGION> \
+  --node-labels=pod-migrate.io/criu-node=true
+```
+
+For individual nodes (such as kind or ad-hoc test nodes):
+
+```bash
+kubectl label node <node> pod-migrate.io/criu-node=true
+```
+
+**Upgrading an existing install.** Label every node that should keep running
+the CRIU agent with `pod-migrate.io/criu-node=true` *before* upgrading the
+controller or applying the new `deploy/deploy.yaml`. The upgraded controller
+starts a CRIU migration only from a labeled node, so until the nodes are
+labeled, CRIU migrations fall back to cold evictions, even while the old
+agent still runs; restore placement also keeps a ReplicaSet or StatefulSet
+replacement off unlabeled nodes (see [Restore placement](#restore-placement)).
+The new `deploy/deploy.yaml` removes `pod-migrate-agent` from every unlabeled
+node as soon as you apply it. So cordon every node that you leave unlabeled,
+even for a while, then drain them before you upgrade the controller: until
+then their pods can still migrate, and their agents can still clean up after
+the pods that CRIU restored there (see
+[Removing a node from CRIU](#removing-a-node-from-criu)). Cordoning them all
+first keeps a pod migrated off one from landing on another. Keep them
+cordoned until the new `deploy/deploy.yaml` has removed their agents, then
+uncordon them.
+
 Apply the `criu.podmigration.gke.io` CRDs, create the archive signing key
 (see [Archive signing](#archive-signing)), then deploy the engine, agent, and
 webhook. On a fresh install, the order of the last two doesn't matter, since
@@ -1249,6 +1330,106 @@ kubectl label namespace <namespace> pod-migration.gke.io/managed="true"
 When creating `PodSnapshotStorageConfig` and `PodSnapshotPolicy` resources for
 this engine, label them with `pod-migrate.io/engine: criu` so `cmd/engine`
 reconciles them.
+
+### Removing a node from CRIU
+
+The node agent is the only component that cleans up after a pod that CRIU
+restored on its node. When such a pod is deleted, the agent stops the
+restored container, within the pod's grace period, and removes it with its
+mounts and snapshot; a sweep every 5 minutes removes whatever a deletion
+missed. Removing the opt-in label deletes the agent on that node right away,
+so remove it last:
+
+1. Drain the node while the agent still runs:
+
+   ```bash
+   kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+   ```
+
+   This cordons the node, so no replacement is placed on it, migrates the
+   pods that CRIU can migrate, and deletes the pods that CRIU restored there
+   while the agent can still clean up after them. It also waits for a restore
+   in progress on the node: the eviction of a replacement is refused until
+   its job concludes.
+2. Wait until no migration from the node is in progress, that is, no
+   `PodMigrationJob` whose source pod was on the node (`ORIGIN`) is still
+   `Pending`, `Snapshotting`, `Evicting` or `Restoring`, and give the agent
+   5 minutes, one sweep, to remove anything that a deletion missed:
+
+   ```bash
+   kubectl get podmigrationjobs -A \
+     -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,ORIGIN:.status.originNodeName
+   ```
+
+3. Remove the opt-in label, and uncordon the node if it should keep running
+   other workloads:
+
+   ```bash
+   kubectl label node <node> pod-migrate.io/criu-node-
+   kubectl uncordon <node>
+   ```
+
+To take several nodes out of CRIU, cordon them all first, so that a pod
+migrated off one isn't restored on another, then follow the steps for each,
+and uncordon them only once all are done.
+If the label comes from the node pool's `--node-labels`, a re-created node
+gets it back: to take a whole pool out of CRIU, cordon and drain its nodes as
+above, then update the pool's `--node-labels` without the label, and uncordon
+the nodes.
+
+If you remove the label first, a pod that CRIU restored on the node and that
+is deleted later doesn't get that graceful stop, and its restored container
+can stay on the host, with its mounts and snapshot, until the agent runs there
+again or the node is replaced. A checkpoint or restore in progress on the node
+loses its agent partway through. The same goes for a node that you leave
+unlabeled, even for a while, when you upgrade an existing install: cordon
+all such nodes, drain them before you upgrade the controller, and keep them
+cordoned until the new `deploy/deploy.yaml` has removed their agents (see
+**Upgrading an existing install** under
+[Installing on a Test Cluster](#installing-on-a-test-cluster)).
+
+Once the label is gone, the DaemonSet terminates `pod-migrate-agent` on the
+node so it no longer holds the archive signing keys. Even while stale
+`pod-migrate.io/criu-ready=true` annotations remain on the `Node`, both the
+orchestrator and the CRIU engine check `pod-migrate.io/criu-node=true` before
+starting a migration: pods evicted or preempted on that node are evicted
+without a CRIU migration and get a Warning `MigrationSkippedIneligible` event
+explaining that `pod-migrate.io/criu-node=true` is missing. Restore placement
+requires the label too, so a replacement released with the restore's node
+constraints (see [Restore placement](#restore-placement)) isn't placed on that
+node.
+
+The agent's `Node` annotations (`pod-migrate.io/criu-ready`,
+`pod-migrate.io/criu-version`, `pod-migrate.io/criu-reason`,
+`pod-migrate.io/criu-remediation`, `pod-migrate.io/criu-node-facts`,
+`pod-migrate.io/criu-node-cpu-features`) and placement labels
+(`criu.pod-migrate.io/*`, `missing-cpu.criu.pod-migrate.io/*`) stay on the
+`Node` until removed by hand or until the node is replaced. Restore placement
+doesn't count them on a node without the opt-in label, so clearing them is
+only tidying up, unless you may opt the node back in later: then clear them,
+so that their old values don't count before its new agent publishes its own:
+
+```bash
+kubectl annotate node <node> \
+  pod-migrate.io/criu-ready- \
+  pod-migrate.io/criu-version- \
+  pod-migrate.io/criu-reason- \
+  pod-migrate.io/criu-remediation- \
+  pod-migrate.io/criu-node-facts- \
+  pod-migrate.io/criu-node-cpu-features-
+kubectl label node <node> \
+  criu.pod-migrate.io/cpu-vendor- \
+  criu.pod-migrate.io/cpu-model- \
+  criu.pod-migrate.io/xstate- \
+  criu.pod-migrate.io/kernel-version-code- \
+  criu.pod-migrate.io/criu-version-code- \
+  criu.pod-migrate.io/runc-version-code- \
+  criu.pod-migrate.io/containerd-version-code-
+# Remove any missing-cpu.criu.pod-migrate.io/* labels present on the node:
+kubectl get node <node> -o go-template='{{range $k, $_ := .metadata.labels}}{{printf "%s\n" $k}}{{end}}' \
+  | awk '/^missing-cpu\.criu\.pod-migrate\.io\// {print $0 "-"}' \
+  | xargs -r kubectl label node <node>
+```
 
 ## Licensing and Source Code Availability
 
