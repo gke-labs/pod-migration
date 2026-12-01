@@ -22,8 +22,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -74,19 +76,35 @@ func newCRIUWith(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *
 	return e
 }
 
+// criuNodeOptIn is the constraint on the CRIU opt-in label, as the agent's
+// DaemonSet requires it of a node: true, and no unknown value.
+func criuNodeOptIn() corev1.NodeSelectorRequirement {
+	return corev1.NodeSelectorRequirement{Key: "pod-migrate.io/criu-node", Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}}
+}
+
 func TestCRIU_Placement(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("states the rule's requirements for the snapshot's source node", func(t *testing.T) {
+	t.Run("states the opt-in label and the rule's requirements for the snapshot's source node", func(t *testing.T) {
 		e := newCRIUWith(t, interceptor.Funcs{}, criuSnapshot("ns", "snap", intelSourceNode))
 		got, err := e.Placement(ctx, criuJob("snap"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		facts, _ := criuplacement.SourceFacts(criuSnapshot("ns", "snap", intelSourceNode))
-		want := criuplacement.Requirements(facts)
-		if len(want) == 0 || !reflect.DeepEqual(got, want) {
+		rule := criuplacement.Requirements(facts)
+		want := append([]corev1.NodeSelectorRequirement{criuNodeOptIn()}, rule...)
+		if len(rule) == 0 || !reflect.DeepEqual(got, want) {
 			t.Fatalf("Placement = %v, want %v", got, want)
+		}
+		optIn := 0
+		for _, req := range got {
+			if req.Key == CRIUNodeLabel {
+				optIn++
+			}
+		}
+		if optIn != 1 {
+			t.Errorf("%d requirements on %s, want 1", optIn, CRIUNodeLabel)
 		}
 		// avx, avx2, fpu and sse2 are compared; hypervisor isn't.
 		missing := 0
@@ -108,6 +126,24 @@ func TestCRIU_Placement(t *testing.T) {
 		}
 	})
 
+	t.Run("changing what it returned doesn't change its next answer", func(t *testing.T) {
+		e := newCRIUWith(t, interceptor.Funcs{}, criuSnapshot("ns", "snap", intelSourceNode))
+		first, err := e.Placement(ctx, criuJob("snap"))
+		if err != nil || len(first) == 0 {
+			t.Fatalf("Placement = %v, %v; want constraints", first, err)
+		}
+		want := make([]corev1.NodeSelectorRequirement, len(first))
+		for i := range first {
+			want[i] = *first[i].DeepCopy()
+			for j := range first[i].Values {
+				first[i].Values[j] = "changed"
+			}
+		}
+		if got, _ := e.Placement(ctx, criuJob("snap")); !reflect.DeepEqual(got, want) {
+			t.Errorf("Placement after changing its last answer = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("snapshot in another engine group isn't read", func(t *testing.T) {
 		other := criuSnapshot("ns", "snap", intelSourceNode)
 		other.SetGroupVersionKind(snapshot.PodSnapshotGVK(snapshot.DefaultAPIGroup))
@@ -117,6 +153,8 @@ func TestCRIU_Placement(t *testing.T) {
 		}
 	})
 
+	// No constraints at all, not even the opt-in label: placement works as
+	// before, on any node.
 	for _, tc := range []struct {
 		name string
 		job  *pmv1alpha1.PodMigrationJob
@@ -128,6 +166,9 @@ func TestCRIU_Placement(t *testing.T) {
 		{"agent from before the label format", criuJob("snap"), []client.Object{criuSnapshot("ns", "snap", map[string]interface{}{
 			"cpuModel": "Intel(R) Xeon(R) CPU @ 2.20GHz", "kernelVersion": "6.6.72+",
 		})}},
+		{"a label format this controller doesn't read", criuJob("snap"), []client.Object{criuSnapshot("ns", "snap", map[string]interface{}{
+			"cpuModel": "Intel(R) Xeon(R) CPU @ 2.20GHz", "kernelVersion": "6.6.72+", "placementLabels": "v2",
+		})}},
 		{"every fact unknown", criuJob("snap"), []client.Object{criuSnapshot("ns", "snap", map[string]interface{}{"placementLabels": "v1"})}},
 	} {
 		t.Run(tc.name+": no constraints", func(t *testing.T) {
@@ -138,6 +179,15 @@ func TestCRIU_Placement(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("PodSnapshot CRD missing: no constraints", func(t *testing.T) {
+		e := newCRIUWith(t, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: CRIUAPIGroup, Kind: snapshot.KindPodSnapshot}}
+		}})
+		if got, err := e.Placement(ctx, criuJob("snap")); err != nil || len(got) != 0 {
+			t.Errorf("Placement = %v, %v; want none", got, err)
+		}
+	})
 
 	t.Run("a read error is returned for a retry", func(t *testing.T) {
 		e := newCRIUWith(t, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {

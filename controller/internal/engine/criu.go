@@ -44,7 +44,8 @@ const (
 	CRIUPolicyLabel = util.LabelSnapshotEngine
 
 	// CRIUNodeLabel is the operator opt-in label required on a Node to run the
-	// CRIU node agent DaemonSet and serve CRIU migrations.
+	// CRIU node agent DaemonSet and serve CRIU migrations: Eligible requires
+	// it on the source node, and Placement on the node a restore goes to.
 	CRIUNodeLabel = "pod-migrate.io/criu-node"
 
 	// CRIUNodeReadyAnnotation is published on a Node by the CRIU node agent once
