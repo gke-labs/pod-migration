@@ -555,7 +555,7 @@ When running workloads under the Kubernetes **Vertical Pod Autoscaler (VPA)** al
              minAllowed:
                memory: 512Mi # Reserve headroom for checkpoint memory dumps
      ```
-   - **Alternative**: Configure VPA `controlledValues: RequestsOnly` in `updatePolicy`, allowing VPA to adjust container requests for cluster scheduling and bin-packing while leaving memory and CPU limits fixed to the provisioned container spec.
+   - **Alternative**: Configure VPA `controlledValues: RequestsOnly` under `resourcePolicy.containerPolicies[]`, allowing VPA to adjust container requests for cluster scheduling and bin-packing while leaving memory and CPU limits fixed to the provisioned container spec.
 
 ### Step 2: Trigger Migration via Eviction
 
