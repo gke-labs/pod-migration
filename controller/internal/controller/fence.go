@@ -867,10 +867,13 @@ func isPodResizePendingOrInProgress(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
-	if pod.Status.Resize == corev1.PodResizeStatusInProgress {
+	if pod.Status.Resize == corev1.PodResizeStatusInProgress || pod.Status.Resize == corev1.PodResizeStatusDeferred {
 		return true
 	}
 	var hasInfeasibleResize bool
+	if pod.Status.Resize == corev1.PodResizeStatusInfeasible {
+		hasInfeasibleResize = true
+	}
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodResizeInProgress && cond.Status == corev1.ConditionTrue {
 			return true

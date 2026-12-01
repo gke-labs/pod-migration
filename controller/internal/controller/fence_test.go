@@ -593,6 +593,89 @@ func TestFenceSource_InfeasibleResizeProceedsWithoutWait(t *testing.T) {
 	}
 }
 
+// TestFenceSource_DeferredResizeWaits verifies that a source pod with a Deferred
+// resize (via PodResizePending condition or status.resize) waits for the resize to
+// settle before triggering checkpoint (#332).
+func TestFenceSource_DeferredResizeWaits(t *testing.T) {
+	for name, mutate := range map[string]func(*corev1.Pod){
+		"PodResizePending condition Deferred": func(p *corev1.Pod) {
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{
+				Type:   corev1.PodResizePending,
+				Status: corev1.ConditionTrue,
+				Reason: "Deferred",
+			})
+		},
+		"status.resize Deferred": func(p *corev1.Pod) {
+			p.Status.Resize = corev1.PodResizeStatusDeferred
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := fenceTestSource(fenceTestCID, 0)
+			source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("16Gi"),
+				},
+			}
+			source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("2"),
+					corev1.ResourceMemory: resource.MustParse("4Gi"),
+				},
+			}
+			mutate(source)
+
+			f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+			_, err := f.reconcile(t)
+			if err == nil || !strings.Contains(err.Error(), "waiting for pending or in-progress resize") {
+				t.Fatalf("Reconcile error = %v, want waiting for pending or in-progress resize to be enacted", err)
+			}
+			if f.provider.ensureCalls != 0 {
+				t.Fatalf("EnsureTrigger calls = %d, want 0 while resize is Deferred", f.provider.ensureCalls)
+			}
+		})
+	}
+}
+
+// TestFenceSource_LegacyResizeInfeasibleExemption verifies that on 1.30-1.32 clusters
+// reporting status.resize: Infeasible, the controller captures running status resources
+// and triggers checkpoint immediately without waiting out the fence cap (#332).
+func TestFenceSource_LegacyResizeInfeasibleExemption(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("64"),
+			corev1.ResourceMemory: resource.MustParse("128Gi"),
+		},
+	}
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+	}
+	source.Status.Resize = corev1.PodResizeStatusInfeasible
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile failed on status.resize Infeasible: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1 for legacy infeasible resize", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	cpu := rec.Requests[corev1.ResourceCPU]
+	if cpu.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("record.Requests[cpu] = %v, want 500m (running status resource)", cpu)
+	}
+}
+
 // TestFenceSource_AllocatedExtendedResourcesNotTreatedAsPending verifies that non-resizable
 // extended resources (such as nvidia.com/gpu) present in AllocatedResources but omitted from
 // status resources do not cause a pod to appear continuously pending (#332 item 3).
