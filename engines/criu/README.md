@@ -15,7 +15,10 @@
 >
 > **Security status:** archive provenance (R2), archive handling (R5) and
 > hardened unpacking (R6) are in place, with the residual risks in the first
-> item below. The other items are open.
+> item below. The other items are open. See
+> [Known Limitations (v0.1.0-alpha)](../../docs/threat-model-criu.md#7-known-limitations-v010-alpha)
+> in the CRIU threat model for the security limitations that remain in
+> v0.1.0-alpha, current mitigations, and planned work.
 >
 > - **Archive provenance (`R2`) & dedicated GCS credentials (`R5`) ([#244](https://github.com/gke-labs/pod-migration/issues/244)):**
 >   Checkpoint archives in GCS (`manifest.json`, `spec.json`, `checkpoint.tar`)

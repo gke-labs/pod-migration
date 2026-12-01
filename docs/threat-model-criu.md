@@ -274,3 +274,30 @@ The CRIU snapshot engine follows secure container build practices:
   ```
   This removes file system paths, debug symbols, and external C-library dependencies.
 - **License Hygiene**: The codebase is licensed under Apache-2.0. The bundled CRIU binary is GPL-2.0 and invoked strictly as an external, exec-only subprocess.
+
+---
+
+## 7. Known Limitations (v0.1.0-alpha)
+
+The following security limitations remain in the CRIU engine for `v0.1.0-alpha`:
+
+### 1. Bucket credentials are not scoped per namespace
+
+- **Limitation:** The node agent exchanges its projected service account token at Google's Security Token Service (STS) for an access token scoped to `devstorage.read_write` (see [section 4](#4-archive-storage-iam-and-data-protection)). That token reaches every archive in the bucket rather than only the namespace prefix of the active migration; namespace separation inside a shared bucket relies on the controller and the `pod-migration-storage-location` admission policy, not on the storage credential.
+- **Operator impact:** Anyone who obtains the agent's token or compromises a CRIU node can read, delete, or corrupt archives across all namespaces stored in the bucket.
+- **What to do today:** Dedicate one bucket per cluster to the CRIU engine and keep the agent's service account identity isolated from workloads, as described in [section 4](#4-archive-storage-iam-and-data-protection).
+- **Planned:** Credentials scoped to the specific prefix being checkpointed or restored (planned after v0.1.0-alpha).
+
+### 2. `cert-manager` can read the archive signing key
+
+- **Limitation:** Installing the controller and CRIU engine requires `cert-manager` (see `README.md`, section "3. cert-manager", which installs the `v1.15.0` manifest). The `cert-manager` controller's ClusterRole RBAC grants read access to `Secrets` in all namespaces, which includes `pod-migrate-archive-signing-keys` in `pod-migration-criu-system` (see [R2](#r2-archive-integrity--provenance-in-place-for-criu-244)).
+- **Operator impact:** Anyone who controls the `cert-manager` controller, or can modify its deployment, can read the archive signing key and sign archives that restoring nodes accept.
+- **What to do today:** Treat `cert-manager` as part of the trusted computing base on the same footing as the CRIU engine itself, and restrict who can modify its deployment or RBAC.
+- **Planned:** Keeping the archive signing key outside Kubernetes Secrets (planned after v0.1.0-alpha).
+
+### 3. R3 (no privilege gain) is still open
+
+- **Limitation:** CRIU restores process credentials, capabilities, and seccomp state directly from the checkpoint image files, and nothing yet compares them against the destination container's security constraints (see [R3](#r3-oci-spec-adaptation--privilege-boundaries-partial-r3-is-still-open-see-c10-in-docsdesignengine-contractmd) and C10 in [`docs/design/engine-contract.md`](design/engine-contract.md#c10-security)).
+- **Operator impact:** Signed manifests limit who can produce an archive that restores, but anyone who can sign an archive can gain privileges on a restoring node. This is the main reason the CRIU engine is for non-production test clusters only.
+- **What to do today:** Deploy the CRIU engine only on non-production test clusters, and restrict access to the archive signing key and labeled CRIU nodes (see [section 2](#2-privileged-node-agent-analysis--blast-radius) and [R2](#r2-archive-integrity--provenance-in-place-for-criu-244)).
+- **Planned:** Implementing the full R3 check (planned after v0.1.0-alpha).
