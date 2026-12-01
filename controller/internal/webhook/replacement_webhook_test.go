@@ -2013,9 +2013,9 @@ func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
 		t.Errorf("Handle failed to restore container resources on warm replacement; patches = %+v", resp.Patches)
 	}
 
-	// Edge case: replacement matching an active PMJ that has not yet completed a snapshot
-	// (e.g. Snapshotting with an empty SnapshotRef) must be gated and assigned to the PMJ,
-	// but must NOT restore origin resources (#332 item 1).
+	// Edge case 1: replacement matching an active PMJ in Snapshotting (even with SnapshotRef set)
+	// must be gated and assigned to the PMJ, but must NOT restore origin resources (#332 item 1).
+	// This pins the phase requirement (Evicting/Restoring) independently of SnapshotRef != "".
 	snapshottingNamespace := "snap-ns"
 	pmjSnapshotting := &pmv1alpha1.PodMigrationJob{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2032,7 +2032,7 @@ func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
 		},
 		Status: pmv1alpha1.PodMigrationJobStatus{
 			Phase:       pmv1alpha1.PodMigrationJobPhaseSnapshotting,
-			SnapshotRef: "", // Empty: snapshot not yet completed
+			SnapshotRef: "snapshot-active-123", // Set: snapshot ref present but phase is still Snapshotting
 			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
 				{
 					Name: "app",
@@ -2089,10 +2089,93 @@ func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
 			hasGate = true
 		}
 		if strings.Contains(p.Path, "/spec/containers/0/resources") {
-			t.Errorf("Early replacement without SnapshotRef unexpectedly received resource restoration patch: %+v", p)
+			t.Errorf("Early replacement in Snapshotting unexpectedly received resource restoration patch: %+v", p)
 		}
 	}
 	if !assignedToPMJ || !hasGate {
 		t.Errorf("Expected replacement to be assigned to PMJ and gated, got patches: %+v", respSnap.Patches)
+	}
+
+	// Edge case 2: replacement matching an active PMJ in Evicting with an empty SnapshotRef
+	// must be gated and assigned to the PMJ, but must NOT restore origin resources (#332 item 1).
+	// This pins the SnapshotRef != "" requirement independently of the phase check.
+	evictingNamespace := "evict-ns"
+	pmjEvictingNoSnap := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pmj-evicting-nosnap",
+			Namespace: evictingNamespace,
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs-evict",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-evict",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod-evict"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseEvicting,
+			SnapshotRef: "", // Empty: snapshot reference missing
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+	rsEvict := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-evict",
+			Namespace: evictingNamespace,
+			UID:       "rs-uid-evict",
+		},
+	}
+	_ = fakeClient.Create(context.Background(), pmjEvictingNoSnap)
+	_ = fakeClient.Create(context.Background(), rsEvict)
+
+	evictPod := replacementPod.DeepCopy()
+	evictPod.Namespace = evictingNamespace
+	evictPod.Name = "web-rs-evict-repl"
+	evictPod.OwnerReferences[0].Name = "web-rs-evict"
+	evictPod.OwnerReferences[0].UID = "rs-uid-evict"
+	evictBytes, _ := json.Marshal(evictPod)
+
+	reqEvict := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-evict-uid"),
+			Namespace: evictingNamespace,
+			Name:      "web-rs-evict-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: evictBytes,
+			},
+		},
+	}
+	respEvict := injector.Handle(context.Background(), reqEvict)
+	if !respEvict.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respEvict.Result)
+	}
+
+	var assignedToEvictPMJ, hasEvictGate bool
+	for _, p := range respEvict.Patches {
+		if strings.Contains(p.Path, "/metadata/annotations") && strings.Contains(fmt.Sprintf("%v", p.Value), "pmj-evicting-nosnap") {
+			assignedToEvictPMJ = true
+		}
+		if strings.Contains(p.Path, "/spec/schedulingGates") {
+			hasEvictGate = true
+		}
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			t.Errorf("Evicting replacement without SnapshotRef unexpectedly received resource restoration patch: %+v", p)
+		}
+	}
+	if !assignedToEvictPMJ || !hasEvictGate {
+		t.Errorf("Expected replacement to be assigned to PMJ and gated, got patches: %+v", respEvict.Patches)
 	}
 }

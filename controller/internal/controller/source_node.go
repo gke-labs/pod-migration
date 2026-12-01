@@ -105,7 +105,11 @@ func (r *PodMigrationJobReconciler) recordSourcePodResources(job *pmv1alpha1.Pod
 			}
 			if len(cs.AllocatedResources) > 0 {
 				for k, v := range cs.AllocatedResources {
-					if _, hasStatus := cs.Resources.Requests[k]; !hasStatus {
+					hasStatus := false
+					if cs.Resources != nil && cs.Resources.Requests != nil {
+						_, hasStatus = cs.Resources.Requests[k]
+					}
+					if !hasStatus {
 						req[k] = v.DeepCopy()
 					}
 				}

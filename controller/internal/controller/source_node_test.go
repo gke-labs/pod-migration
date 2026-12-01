@@ -560,3 +560,52 @@ func TestPodMigrationJobReconciler_RecordSourcePodResources_PreservesExtendedAnd
 		t.Errorf("Limits[ephemeral-storage] = %v, want 20Gi (preserved from spec)", rec.Limits[corev1.ResourceEphemeralStorage])
 	}
 }
+
+// TestPodMigrationJobReconciler_RecordSourcePodResources_NilContainerStatusResourcesWithAllocatedResources
+// verifies that recordSourcePodResources does not panic when cs.Resources is nil but AllocatedResources is populated (#332 item 3).
+func TestPodMigrationJobReconciler_RecordSourcePodResources_NilContainerStatusResourcesWithAllocatedResources(t *testing.T) {
+	r := &PodMigrationJobReconciler{}
+	job := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-job", Namespace: "default"},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("500m"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:      "worker",
+					Resources: nil, // cs.Resources is nil
+					AllocatedResources: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1000m"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+
+	// Must not panic on nil cs.Resources
+	r.recordSourcePodResources(job, pod)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	if rec.Requests[corev1.ResourceCPU] != resource.MustParse("1000m") {
+		t.Errorf("Requests[cpu] = %v, want 1000m (from AllocatedResources)", rec.Requests[corev1.ResourceCPU])
+	}
+	if rec.Requests[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("Requests[memory] = %v, want 2Gi (from AllocatedResources)", rec.Requests[corev1.ResourceMemory])
+	}
+}

@@ -870,12 +870,15 @@ func isPodResizePendingOrInProgress(pod *corev1.Pod) bool {
 	if pod.Status.Resize == corev1.PodResizeStatusInProgress {
 		return true
 	}
+	var hasInfeasibleResize bool
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodResizeInProgress && cond.Status == corev1.ConditionTrue {
 			return true
 		}
 		if cond.Type == corev1.PodResizePending && cond.Status == corev1.ConditionTrue {
-			if cond.Reason != "Infeasible" && cond.Reason != "Deferred" {
+			if cond.Reason == "Infeasible" {
+				hasInfeasibleResize = true
+			} else {
 				return true
 			}
 		}
@@ -891,23 +894,35 @@ func isPodResizePendingOrInProgress(pod *corev1.Pod) bool {
 		if !ok || cs.Resources == nil {
 			continue
 		}
-		// If allocated resources differ from acknowledged cgroup resources
+		// If allocated resources differ from acknowledged cgroup resources.
+		// Compare only keys present in cs.Resources.Requests (#332): status resources
+		// carry only cgroup-managed resources (cpu/memory/ephemeral-storage). Non-resizable
+		// extended resources (such as nvidia.com/gpu) appear in AllocatedResources but are
+		// omitted from status resources.
 		if len(cs.AllocatedResources) > 0 {
 			for k, v := range cs.AllocatedResources {
-				if cur, exists := cs.Resources.Requests[k]; !exists || v.Cmp(cur) != 0 {
+				cur, exists := cs.Resources.Requests[k]
+				if !exists {
+					continue
+				}
+				if v.Cmp(cur) != 0 {
 					return true
 				}
 			}
 		}
-		// If spec resources are ahead of container status resources (spec ahead of status)
-		for k, specReq := range c.Resources.Requests {
-			if statusReq, exists := cs.Resources.Requests[k]; exists && specReq.Cmp(statusReq) > 0 {
-				return true
+		// If spec resources are ahead of container status resources (spec ahead of status).
+		// For an Infeasible resize, status is the real running size and the requested upsize
+		// cannot fit on this node, so skip the spec/status comparison to avoid timing out at fence cap (#332).
+		if !hasInfeasibleResize {
+			for k, specReq := range c.Resources.Requests {
+				if statusReq, exists := cs.Resources.Requests[k]; exists && specReq.Cmp(statusReq) > 0 {
+					return true
+				}
 			}
-		}
-		for k, specLim := range c.Resources.Limits {
-			if statusLim, exists := cs.Resources.Limits[k]; exists && specLim.Cmp(statusLim) > 0 {
-				return true
+			for k, specLim := range c.Resources.Limits {
+				if statusLim, exists := cs.Resources.Limits[k]; exists && specLim.Cmp(statusLim) > 0 {
+					return true
+				}
 			}
 		}
 	}
