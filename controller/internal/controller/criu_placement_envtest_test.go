@@ -33,9 +33,9 @@ import (
 )
 
 // TestCRIURestorePlacement_Envtest checks against a real API server that the
-// CRIU engine's constraints for a realistic x86 source (In, Gt and one
-// DoesNotExist per instruction flag) are valid in the update that releases
-// the gate (#257).
+// CRIU engine's constraints for a realistic x86 source (the opt-in label, In,
+// Gt and one DoesNotExist per instruction flag) are valid in the update that
+// releases the gate (#257).
 func TestCRIURestorePlacement_Envtest(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set; skipping envtest CRIU placement test")
@@ -72,7 +72,7 @@ func TestCRIURestorePlacement_Envtest(t *testing.T) {
 		KernelVersion: "6.6.72+", CRIUVersion: "4.1", RuncVersion: "1.2.5", ContainerdVersion: "2.0.4",
 		PlacementLabels: criuplacement.PlacementLabelsVersion,
 	}
-	reqs := criuplacement.Requirements(source)
+	reqs := criuPlacementReqs(source)
 	if len(reqs) < 50 {
 		t.Fatalf("got %d requirements, want one per compared flag plus the fixed ones", len(reqs))
 	}

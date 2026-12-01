@@ -94,6 +94,7 @@ If `verdict="no_compatible_node"` or `placement_timeout` is elevated:
    ```bash
    kubectl get ds -n pod-migration-criu-system -l app=pod-migrate-agent
    ```
+   The CRIU agent runs only on nodes labeled `pod-migrate.io/criu-node=true`, and CRIU restore placement requires that label too, so check that enough destination nodes carry it (`kubectl get nodes -l pod-migrate.io/criu-node=true`).
 2. For GKE Pod Snapshots, verify that all target nodes are running the identical GKE node image and containerd version.
 3. Check node labels matching engine placement rules (`kubectl get nodes --show-labels`).
 

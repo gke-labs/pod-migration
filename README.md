@@ -98,7 +98,7 @@ Notes:
 
 - [Snapshot engine contract](docs/design/engine-contract.md): what the controller requires from a snapshot engine (GKE Pod Snapshots today; CRIU and upstream pod checkpoint/restore next).
 - [Safety invariants](docs/invariants.md): the invariants the controller can check after each reconcile (off by default; see `--invariant-mode`).
-- [Threat model & security guidance (CRIU engine)](docs/threat-model-criu.md): threat model, node agent privileges, restore path authorization, containerd posture, and GCS storage guidance.
+- [Threat model & security guidance (CRIU engine)](docs/threat-model-criu.md): threat model, node agent privileges, restore path authorization, containerd posture, GCS storage guidance, and [known limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha).
 - [Security policy](SECURITY.md): vulnerability reporting and disclosure guidelines.
 
 ---
@@ -183,13 +183,22 @@ Follow these ordered steps when upgrading an existing cluster:
    ```bash
    kubectl label namespace <target-namespace> pod-migration.gke.io/managed="true"
    ```
-2. **Apply Controller Manifests**:
+2. **Label CRIU Nodes (CRIU)**:
+   If running the CRIU engine, label every node that should run CRIU migrations with `pod-migrate.io/criu-node=true` before applying the controller manifests. The upgraded controller starts a CRIU migration only from a node with this label: if the controller is upgraded first, every CRIU migration is ineligible until the nodes are labeled, and the Pod is evicted cold with a Warning `MigrationSkippedIneligible` event, even while the old CRIU agent still runs on its node. Restore placement also keeps a ReplicaSet or StatefulSet replacement off unlabeled nodes (see [Restore placement](engines/criu/README.md#restore-placement)). On GKE, label the node pool, so that the label survives node re-creation (upgrades, auto-repair, autoscaling):
+   ```bash
+   gcloud container node-pools update <YOUR_CRIU_NODE_POOL> --cluster=<YOUR_CLUSTER> --location=<YOUR_LOCATION> \
+     --node-labels=pod-migrate.io/criu-node=true
+   # Or, for an individual node:
+   kubectl label node <node> pod-migrate.io/criu-node=true
+   ```
+   _Note_: `--node-labels` replaces the node pool's existing user-managed labels, so include any you want to keep. The CRIU manifests in step 4 run the agent only on labeled nodes. So cordon every node that you leave unlabeled, then drain them now, before step 3, while their pods can still migrate and their agents can still clean up after the pods that CRIU restored there; cordoning them all first keeps a pod migrated off one from landing on another. Keep them cordoned until step 4 has removed their agents, then uncordon them (see [Removing a node from CRIU](engines/criu/README.md#removing-a-node-from-criu)).
+3. **Apply Controller Manifests**:
    Apply the updated controller deployment and webhook manifests:
    ```bash
    sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:latest|' controller/deploy.yaml | kubectl apply -f -
    ```
    _Note_: Webhook configuration names (`mutating-webhook-configuration` and `validating-webhook-configuration`) are preserved in place, so nothing needs deleting and `kubectl apply` cleanly updates them without orphaned configurations. (During a rolling upgrade, a `reinvocationPolicy: IfNeeded` config can briefly reach an older controller replica before rollout completes; this is transient).
-3. **Apply Engine Manifests (CRIU)**:
+4. **Apply Engine Manifests (CRIU)**:
    If running the CRIU engine, apply its updated manifests while substituting your image registry and Workload Identity parameters (see [Deploy the CRIU Engine](engines/criu/README.md#storage-credentials)). `ENGINE_IMG`, `AGENT_IMG`, and `HOLDER_IMG` can be set to the images already running (e.g. read from the existing Deployment `pod-migrate-psengine` and DaemonSet `pod-migrate-agent` in `pod-migration-criu-system`):
    ```bash
    sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|${ENGINE_IMG}|g" \
@@ -200,7 +209,7 @@ Follow these ordered steps when upgrading an existing cluster:
        engines/criu/deploy/deploy.yaml | kubectl apply -f -
    ```
    _Important_: Applying raw `engines/criu/deploy/deploy.yaml` without substituting placeholders will roll running engine and agent daemonset pods back to `<YOUR_CRIU_...>` placeholder images. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
-4. **Verify Upgrade**:
+5. **Verify Upgrade**:
    Verify that the live webhook configurations require `pod-migration.gke.io/managed: "true"`:
    ```bash
    kubectl get mutatingwebhookconfiguration mutating-webhook-configuration pod-migrate-psengine-restore-inject \

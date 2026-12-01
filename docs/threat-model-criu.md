@@ -135,7 +135,7 @@ A central risk in process checkpoint and restore is **unauthorized privilege gai
 - **No Key, No Checkpoint**: An agent without a signing key or the cluster UID fails a work order before it freezes the source, and an agent without keys refuses every archive.
 - **No Job, No Commit**: An archive that no restore would accept is never committed with its source kept frozen for eviction. Right before signing, the agent reads the work order and its trigger past the cache and takes the job from the trigger's controller reference. It reads again for a few seconds while a trigger that was created again takes the work order over (#262), cancels the checkpoint if the trigger or the work order is gone, and fails it before `manifest.json` is uploaded if no job can be bound. At the commit point it reads the trigger again by name and fails if another PodMigrationJob controls it by then. Each time, the source thaws.
 - **Residual Risks**:
-  - Anyone who can read Secrets in `pod-migration-criu-system`, or who compromises a node agent, can sign an archive. The agent—and therefore the archive signing key it mounts—is present only on nodes labeled `pod-migrate.io/criu-node=true`; because signing uses a shared MAC, every labeled CRIU node's agent holds the key, so one compromised CRIU node can forge archives that any other CRIU node restores.
+  - Anyone who can read Secrets in `pod-migration-criu-system`, or who compromises a node agent, can sign an archive. The agent—and therefore the archive signing key it mounts—is present only on nodes labeled `pod-migrate.io/criu-node=true`; because signing uses a shared MAC, every labeled CRIU node's agent holds the key, so one compromised CRIU node can forge archives that any other CRIU node restores. If the signing key may have been exposed, replace it immediately using [the CRIU archive signing key replacement runbook](runbooks/criu-archive-signing-key-replacement.md).
   - Signing doesn't stop anyone from reading an archive. Only a bucket that only the CRIU engine uses, granting object access to its two service accounts alone, keeps others out (R5, section 4). Even then, whoever can get a token for either of them, has storage access through the project, or compromises a node, can read archives, and delete or corrupt them (forcing cold starts).
   - Archives written before signing are refused, and their replacements start cold.
   - The commit point reads the trigger once more, after `manifest.json` is uploaded. A trigger that passes to another PodMigrationJob after that read isn't seen: the snapshot goes Ready, and that job's restore refuses the archive (cold start).
@@ -287,3 +287,30 @@ The CRIU snapshot engine follows secure container build practices:
   ```
   This removes file system paths, debug symbols, and external C-library dependencies.
 - **License Hygiene**: The codebase is licensed under Apache-2.0. The bundled CRIU binary is GPL-2.0 and invoked strictly as an external, exec-only subprocess.
+
+---
+
+## 7. Known Limitations (v0.1.0-alpha)
+
+The following security limitations remain in the CRIU engine for `v0.1.0-alpha`:
+
+### 1. Bucket credentials are not scoped per namespace
+
+- **Limitation:** The node agent exchanges its projected service account token at Google's Security Token Service (STS) for an access token scoped to `devstorage.read_write` (see [section 4](#4-archive-storage-iam-and-data-protection)). That token reaches every archive in the bucket rather than only the namespace prefix of the active migration; namespace separation inside a shared bucket relies on the controller and the `pod-migration-storage-location` admission policy, not on the storage credential.
+- **Operator impact:** Anyone who obtains the agent's token or compromises a CRIU node can read, delete, or corrupt archives across all namespaces stored in the bucket.
+- **What to do today:** Dedicate one bucket per cluster to the CRIU engine and keep the agent's service account identity isolated from workloads, as described in [section 4](#4-archive-storage-iam-and-data-protection).
+- **Planned:** Credentials scoped to the specific prefix being checkpointed or restored (planned after v0.1.0-alpha).
+
+### 2. `cert-manager` can read the archive signing key
+
+- **Limitation:** Installing the controller and CRIU engine requires `cert-manager` (see `README.md`, section "3. cert-manager", which installs the `v1.15.0` manifest). The `cert-manager` controller's ClusterRole RBAC grants read access to `Secrets` in all namespaces, which includes `pod-migrate-archive-signing-keys` in `pod-migration-criu-system` (see [R2](#r2-archive-integrity--provenance-in-place-for-criu-244)).
+- **Operator impact:** Anyone who controls the `cert-manager` controller, or can modify its deployment, can read the archive signing key and sign archives that restoring nodes accept.
+- **What to do today:** Treat `cert-manager` as part of the trusted computing base on the same footing as the CRIU engine itself, and restrict who can modify its deployment or RBAC.
+- **Planned:** Keeping the archive signing key outside Kubernetes Secrets (planned after v0.1.0-alpha).
+
+### 3. R3 (no privilege gain) is still open
+
+- **Limitation:** CRIU restores process credentials, capabilities, and seccomp state directly from the checkpoint image files, and nothing yet compares them against the destination container's security constraints (see [R3](#r3-oci-spec-adaptation--privilege-boundaries-partial-r3-is-still-open-see-c10-in-docsdesignengine-contractmd) and C10 in [`docs/design/engine-contract.md`](design/engine-contract.md#c10-security)).
+- **Operator impact:** Signed manifests limit who can produce an archive that restores, but anyone who can sign an archive can gain privileges on a restoring node. This is the main reason the CRIU engine is for non-production test clusters only.
+- **What to do today:** Deploy the CRIU engine only on non-production test clusters, and restrict access to the archive signing key and labeled CRIU nodes (see [section 2](#2-privileged-node-agent-analysis--blast-radius) and [R2](#r2-archive-integrity--provenance-in-place-for-criu-244)).
+- **Planned:** Implementing the full R3 check (planned after v0.1.0-alpha).

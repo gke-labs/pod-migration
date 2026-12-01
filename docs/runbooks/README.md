@@ -22,6 +22,14 @@ This directory houses operational runbooks for `pod-migration-controller`. Each 
 
 ---
 
+### Runbooks Without an Alert
+
+| Procedure | Trigger / When to Use | Runbook Link |
+| --- | --- | --- |
+| **CRIU Archive Signing Key Replacement** | Suspected exposure of `pod-migrate-archive-signing-keys` or compromise of a node running `pod-migrate-agent` | [criu-archive-signing-key-replacement.md](criu-archive-signing-key-replacement.md) |
+
+---
+
 ## 2. Deploying Reference Prometheus Rules
 
 The alerting rules are packaged as a Prometheus Operator `PrometheusRule` custom resource.
