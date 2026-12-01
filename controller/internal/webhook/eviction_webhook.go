@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -93,7 +94,24 @@ type EvictionGate struct {
 	// its policy for the pod. Optional: nil selects GKE Pod Snapshots, built
 	// from Client, for every pod Eligibility allows.
 	Engines *engine.Registry
-	decoder admission.Decoder
+	// VPAUpdaterCallers specifies usernames / service accounts of Vertical Pod
+	// Autoscaler updater callers whose eviction requests are allowed directly
+	// without creating a PodMigrationJob (#332).
+	VPAUpdaterCallers []string
+	decoder           admission.Decoder
+}
+
+// isVPAUpdaterCaller checks whether the eviction requester is a recognized VPA updater caller.
+func (a *EvictionGate) isVPAUpdaterCaller(username string) bool {
+	if username == "" || len(a.VPAUpdaterCallers) == 0 {
+		return false
+	}
+	for _, caller := range a.VPAUpdaterCallers {
+		if strings.TrimSpace(caller) == username {
+			return true
+		}
+	}
+	return false
 }
 
 // engineFor returns the snapshot engine for pod, given pm, the active
@@ -169,6 +187,16 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 			}
 		}
 		return "none"
+	}
+
+	// Allow evictions from VPA updater callers to proceed cold without creating a
+	// PodMigrationJob (#332). A warm move would preserve the old container sizes,
+	// causing VPA to repeatedly re-evict the pod.
+	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
+		logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
+			"caller", req.UserInfo.Username, "pod", req.Name)
+		metrics.RecordMigrationSkipped("vpa_resize_eviction", engineNameForPod())
+		return admission.Allowed("skipping migration: eviction requested by VPA updater")
 	}
 
 	// Check if this pod already had a migration that timed out waiting for PDB
@@ -568,7 +596,11 @@ func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 // runtimeClasses selects which pods are migrated; nil means gVisor only.
 // engines provides the snapshot engine for each pod; nil means GKE Pod
 // Snapshots for every pod runtimeClasses allows.
-func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, defaultTimeout time.Duration, runtimeClasses *eligibility.RuntimeClassPolicy, engines *engine.Registry) error {
+func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, defaultTimeout time.Duration, runtimeClasses *eligibility.RuntimeClassPolicy, engines *engine.Registry, vpaUpdaterCallers ...[]string) error {
+	var callers []string
+	if len(vpaUpdaterCallers) > 0 {
+		callers = vpaUpdaterCallers[0]
+	}
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
 		"/validate-v1-pod-eviction",
@@ -579,6 +611,7 @@ func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, 
 			DefaultMigrationTimeout: defaultTimeout,
 			Eligibility:             runtimeClasses,
 			Engines:                 engines,
+			VPAUpdaterCallers:       callers,
 			decoder:                 dec,
 		}),
 	)

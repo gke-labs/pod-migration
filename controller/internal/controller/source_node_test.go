@@ -378,3 +378,77 @@ func TestPodMigrationJobReconciler_Pending_SourceNodeSurvivesBudgetWait(t *testi
 	}
 	recorded(t, got)
 }
+
+func TestPodMigrationJobReconciler_RecordSourcePodResources(t *testing.T) {
+	r := &PodMigrationJobReconciler{}
+	job := &pmv1alpha1.PodMigrationJob{}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("250m"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+				{
+					Name: "sidecar",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	r.recordSourcePodResources(job, pod)
+	if len(job.Status.OriginContainerResources) != 2 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 2", len(job.Status.OriginContainerResources))
+	}
+	appRec := job.Status.OriginContainerResources[0]
+	if appRec.Name != "app" {
+		t.Errorf("record[0].Name = %q, want 'app'", appRec.Name)
+	}
+	if appRec.Requests[corev1.ResourceCPU] != resource.MustParse("250m") {
+		t.Errorf("record[0].Requests[cpu] = %v, want 250m", appRec.Requests[corev1.ResourceCPU])
+	}
+	if appRec.Requests[corev1.ResourceMemory] != resource.MustParse("512Mi") {
+		t.Errorf("record[0].Requests[memory] = %v, want 512Mi", appRec.Requests[corev1.ResourceMemory])
+	}
+	if appRec.Limits[corev1.ResourceMemory] != resource.MustParse("1Gi") {
+		t.Errorf("record[0].Limits[memory] = %v, want 1Gi", appRec.Limits[corev1.ResourceMemory])
+	}
+
+	// Calling again does not overwrite
+	pod2 := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("1000m"),
+						},
+					},
+				},
+			},
+		},
+	}
+	r.recordSourcePodResources(job, pod2)
+	if job.Status.OriginContainerResources[0].Requests[corev1.ResourceCPU] != resource.MustParse("250m") {
+		t.Errorf("re-recording overwrote OriginContainerResources")
+	}
+}

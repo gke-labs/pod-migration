@@ -1532,6 +1532,9 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// Best effort; like OriginNodeName, they go out with the status
 			// write that ends this pass.
 			r.recordSourceNode(ctx, job, originPod.Spec.NodeName)
+			// Record origin container resource requests and limits to preserve
+			// rightsized pod sizes across warm moves against VPA recommendations (#332).
+			r.recordSourcePodResources(job, originPod)
 
 			if job.Annotations == nil {
 				job.Annotations = make(map[string]string)

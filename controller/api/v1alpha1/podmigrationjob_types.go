@@ -41,6 +41,13 @@ const (
 	PodMigrationJobPhaseFailed                  PodMigrationJobPhase = "Failed"
 )
 
+// ContainerResourceRecord records the resource requests and limits of a single container.
+type ContainerResourceRecord struct {
+	Name     string               `json:"name"`
+	Requests corev1.ResourceList `json:"requests,omitempty"`
+	Limits   corev1.ResourceList `json:"limits,omitempty"`
+}
+
 // PodMigrationJobStatus defines the observed state.
 type PodMigrationJobStatus struct {
 	Phase PodMigrationJobPhase `json:"phase,omitempty"`
@@ -69,6 +76,12 @@ type PodMigrationJobStatus struct {
 	// be read.
 	// +optional
 	OriginNodeKubeletVersion string `json:"originNodeKubeletVersion,omitempty"`
+
+	// OriginContainerResources records the container resource requests and limits
+	// of the source pod at migration time. Used to preserve rightsized container sizes
+	// across warm moves against VPA admission recommendations (#332).
+	// +optional
+	OriginContainerResources []ContainerResourceRecord `json:"originContainerResources,omitempty"`
 
 	// CompletionTime is the timestamp when this job transitioned to a terminal phase (Succeeded/Failed).
 	// +optional

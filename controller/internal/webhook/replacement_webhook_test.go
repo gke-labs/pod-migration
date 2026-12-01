@@ -27,6 +27,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1753,5 +1754,83 @@ func TestPodGateInjector_OperatorOwned_APIReaderFallback_OwnerForbidden_ScrubsAn
 	}
 	if !scrubbedAssignedPMJ {
 		t.Errorf("Expected assigned-pmj annotation to be scrubbed, got patches: %+v", resp.Patches)
+	}
+}
+
+func TestRestoreOriginContainerResources(t *testing.T) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+				{
+					Name: "sidecar",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Origin resources recorded from source pod (e.g. rightsized to 500m / 1Gi)
+	originRecs := []pmv1alpha1.ContainerResourceRecord{
+		{
+			Name: "worker",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+			},
+		},
+		{
+			Name: "sidecar",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("50m"),
+			},
+		},
+	}
+
+	restored := restoreOriginContainerResources(pod, originRecs)
+	if restored != 1 {
+		t.Fatalf("restoreOriginContainerResources returned %d, want 1 container mutated", restored)
+	}
+
+	worker := pod.Spec.Containers[0]
+	if worker.Resources.Requests[corev1.ResourceCPU] != resource.MustParse("500m") {
+		t.Errorf("worker request CPU = %v, want 500m", worker.Resources.Requests[corev1.ResourceCPU])
+	}
+	if worker.Resources.Requests[corev1.ResourceMemory] != resource.MustParse("1Gi") {
+		t.Errorf("worker request Memory = %v, want 1Gi", worker.Resources.Requests[corev1.ResourceMemory])
+	}
+	if worker.Resources.Limits[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("worker limit Memory = %v, want 2Gi", worker.Resources.Limits[corev1.ResourceMemory])
+	}
+
+	// Idempotent: second call restores 0 because values already match
+	if second := restoreOriginContainerResources(pod, originRecs); second != 0 {
+		t.Errorf("second restore call returned %d, want 0", second)
+	}
+
+	// Nil / empty checks
+	if restoreOriginContainerResources(nil, originRecs) != 0 {
+		t.Errorf("nil pod should return 0")
+	}
+	if restoreOriginContainerResources(pod, nil) != 0 {
+		t.Errorf("nil originRecs should return 0")
 	}
 }

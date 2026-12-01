@@ -62,3 +62,30 @@ func (r *PodMigrationJobReconciler) recordSourceNode(ctx context.Context, job *p
 		job.Status.OriginNodeKubeletVersion = node.Status.NodeInfo.KubeletVersion
 	}
 }
+
+// recordSourcePodResources records in job's status the container resource requests
+// and limits of originPod (#332). When Vertical Pod Autoscaler (VPA) is active on
+// the workload, its mutating admission webhook sizes new replacement pods from its
+// current recommendation on CREATE. Recording the origin container resources allows
+// the replacement webhook to preserve the exact sizes the source pod ran with,
+// ensuring warm restores do not fail under lower memory limits or diverge from checkpoint state.
+func (r *PodMigrationJobReconciler) recordSourcePodResources(job *pmv1alpha1.PodMigrationJob, originPod *corev1.Pod) {
+	if originPod == nil || len(job.Status.OriginContainerResources) > 0 {
+		return
+	}
+	var records []pmv1alpha1.ContainerResourceRecord
+	for _, c := range originPod.Spec.Containers {
+		req := c.Resources.Requests.DeepCopy()
+		lim := c.Resources.Limits.DeepCopy()
+		if len(req) > 0 || len(lim) > 0 {
+			records = append(records, pmv1alpha1.ContainerResourceRecord{
+				Name:     c.Name,
+				Requests: req,
+				Limits:   lim,
+			})
+		}
+	}
+	if len(records) > 0 {
+		job.Status.OriginContainerResources = records
+	}
+}

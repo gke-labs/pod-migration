@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -26,11 +27,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
 	"github.com/gke-labs/pod-migration/controller/internal/util"
 )
@@ -314,9 +317,28 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 
-	// If the pod was already gated and assigned to this PMJ, and neither scrubbing
-	// nor readiness-delay clearing required mutation, reinvocation is a clean no-op.
-	if alreadyGatedAndAssigned && !scrubbed && cleared == 0 {
+	var pmj *pmv1alpha1.PodMigrationJob
+	jobObj := &pmv1alpha1.PodMigrationJob{}
+	if err := a.Client.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: assignedPMJ}, jobObj); err == nil {
+		pmj = jobObj
+	} else if apierrors.IsNotFound(err) && a.APIReader != nil {
+		if errReader := a.APIReader.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: assignedPMJ}, jobObj); errReader == nil {
+			pmj = jobObj
+		}
+	}
+	restoredResources := 0
+	if pmj != nil && len(pmj.Status.OriginContainerResources) > 0 {
+		restoredResources = restoreOriginContainerResources(pod, pmj.Status.OriginContainerResources)
+		if restoredResources > 0 {
+			logger.Info("Preserved origin container resources from PodMigrationJob onto warm replacement pod",
+				"pmj", assignedPMJ, "containers", restoredResources)
+		}
+	}
+
+	// If the pod was already gated and assigned to this PMJ, and neither scrubbing,
+	// readiness-delay clearing, nor origin container resource restoration required mutation,
+	// reinvocation is a clean no-op.
+	if alreadyGatedAndAssigned && !scrubbed && cleared == 0 && restoredResources == 0 {
 		logger.Info("Pod already has the scheduling gate and PMJ assignment, bypassing")
 		return admission.Allowed("scheduling gate already present")
 	}
@@ -340,6 +362,52 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 	}
 
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
+}
+
+// restoreOriginContainerResources restores the recorded source pod container requests
+// and limits onto the replacement pod's matching containers (#332). This guarantees that
+// even if downstream mutating webhooks (such as Vertical Pod Autoscaler) size new pods from
+// their current recommendations, warm replacement pods preserve the exact resource allocations
+// under which their checkpoints were taken.
+func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) int {
+	if pod == nil || len(originResources) == 0 {
+		return 0
+	}
+	byName := make(map[string]pmv1alpha1.ContainerResourceRecord, len(originResources))
+	for _, rec := range originResources {
+		byName[rec.Name] = rec
+	}
+	restored := 0
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		rec, ok := byName[c.Name]
+		if !ok {
+			continue
+		}
+		mutated := false
+		if len(rec.Requests) > 0 && !reflect.DeepEqual(c.Resources.Requests, rec.Requests) {
+			if c.Resources.Requests == nil {
+				c.Resources.Requests = make(corev1.ResourceList)
+			}
+			for k, v := range rec.Requests {
+				c.Resources.Requests[k] = v.DeepCopy()
+			}
+			mutated = true
+		}
+		if len(rec.Limits) > 0 && !reflect.DeepEqual(c.Resources.Limits, rec.Limits) {
+			if c.Resources.Limits == nil {
+				c.Resources.Limits = make(corev1.ResourceList)
+			}
+			for k, v := range rec.Limits {
+				c.Resources.Limits[k] = v.DeepCopy()
+			}
+			mutated = true
+		}
+		if mutated {
+			restored++
+		}
+	}
+	return restored
 }
 
 // clearReadinessInitialDelay sets readinessProbe.initialDelaySeconds to 0 on

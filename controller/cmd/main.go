@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -123,6 +124,7 @@ func main() {
 		storageIsolationMode    string
 		allowBucketRootStorage  bool
 		bucketRootBindingsRaw   string
+		vpaUpdaterCallersRaw    string
 		showVersion             bool
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "")
@@ -150,6 +152,7 @@ func main() {
 	flag.StringVar(&storageIsolationMode, "storage-isolation-mode", controller.DefaultStorageIsolationMode, "Deprecated: multi-tenant storage isolation mode for cross-namespace storage location conflicts: warn (default) or enforce. PodMigrations that pass namespace scoping and the --allow-bucket-root-storage-namespaces bucket reservation can't produce such a conflict, so this flag has no effect and will be removed in a future release.")
 	flag.StringVar(&bucketRootBindingsRaw, "allow-bucket-root-storage-namespaces", "", "Comma-separated <namespace>=<bucket> entries, e.g. team-a=team-a-snapshots. Each entry lets that namespace's PodMigrations use the root of that bucket (gs://bucket or gs://bucket/) as their storage location, without namespace path scoping, and reserves the bucket for the namespace: PodMigrations in every other namespace are refused any location on it (BucketReservedForRootStorage). Only appropriate when exactly one namespace can create PodMigrations on that bucket; a bucket bound to two namespaces is refused at startup. Every other bucket keeps the gs://<bucket>/<namespace>/... requirement. The pod-migration-storage-location admission policy rejects the bucket root regardless. Empty (the default) binds nothing.")
 	flag.BoolVar(&allowBucketRootStorage, "allow-bucket-root-storage", false, "Deprecated: use --allow-bucket-root-storage-namespaces. No longer allows any namespace by itself; when true, --allow-bucket-root-storage-namespaces must bind at least one namespace to its bucket or the controller refuses to start. Only appropriate when exactly one namespace can create PodMigrations on that bucket.")
+	flag.StringVar(&vpaUpdaterCallersRaw, "vpa-updater-callers", "system:serviceaccount:kube-system:vpa-updater,system:serviceaccount:vpa:vpa-updater", "Comma-separated usernames / service accounts of VPA updater callers whose evictions bypass live migration to allow cold restart with new sizes (#332)")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit.")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -456,7 +459,14 @@ func main() {
 	}
 
 	// --- Webhooks ------------------------------------------------------------
-	if err := pmwebhook.SetupEvictionWebhookWithManager(mgr, mgr.GetAPIReader(), migrationTimeout, runtimeClassPolicy, engines); err != nil {
+	var vpaUpdaterCallers []string
+	for _, caller := range strings.Split(vpaUpdaterCallersRaw, ",") {
+		caller = strings.TrimSpace(caller)
+		if caller != "" {
+			vpaUpdaterCallers = append(vpaUpdaterCallers, caller)
+		}
+	}
+	if err := pmwebhook.SetupEvictionWebhookWithManager(mgr, mgr.GetAPIReader(), migrationTimeout, runtimeClassPolicy, engines, vpaUpdaterCallers); err != nil {
 		setupLog.Error(err, "unable to register eviction webhook")
 		os.Exit(1)
 	}

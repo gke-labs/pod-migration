@@ -48,6 +48,9 @@ const (
 
 	// managedNamespaceLabel scopes admission webhooks to managed namespaces (#303).
 	managedNamespaceLabel = "pod-migration.gke.io/managed"
+
+	// rejectFencedResizePolicyName rejects in-place resizes on fenced pods (#332).
+	rejectFencedResizePolicyName = "pod-migration-reject-fenced-resize"
 )
 
 func controllerManifestPath() string {
@@ -212,6 +215,40 @@ func TestRestoreOrderPolicy_MatchesTheControllerManifest(t *testing.T) {
 		if !strings.Contains(mc.Expression, "endsWith('"+suffix+"')") {
 			t.Errorf("matchCondition %s doesn't match annotations by the %q suffix:\n%s", mc.Name, suffix, mc.Expression)
 		}
+	}
+}
+
+// TestRejectFencedResizePolicy_MatchesTheControllerManifest tests that the
+// pod-migration-reject-fenced-resize ValidatingAdmissionPolicy in deploy.yaml
+// rejects in-place resizes on fenced pods (#332).
+func TestRejectFencedResizePolicy_MatchesTheControllerManifest(t *testing.T) {
+	path := controllerManifestPath()
+	policy, binding := admissionPolicy(t, path, rejectFencedResizePolicyName)
+	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionregistrationv1.Fail {
+		t.Errorf("failurePolicy = %v, want Fail", policy.Spec.FailurePolicy)
+	}
+	if len(policy.Spec.Validations) == 0 {
+		t.Fatalf("policy has no validations")
+	}
+	if policy.Spec.Validations[0].Expression != "false" {
+		t.Errorf("validation expression = %q, want false", policy.Spec.Validations[0].Expression)
+	}
+
+	// Verify matchConditions match fenced label and resize
+	var foundMatch bool
+	for _, mc := range policy.Spec.MatchConditions {
+		if strings.Contains(mc.Expression, "pod-migration.gke.io/fenced") && strings.Contains(mc.Expression, "subResource == 'resize'") {
+			foundMatch = true
+			break
+		}
+	}
+	if !foundMatch {
+		t.Errorf("policy missing expected matchCondition checking fenced label and resize subresource")
+	}
+
+	// Verify binding binds Deny
+	if len(binding.Spec.ValidationActions) != 1 || binding.Spec.ValidationActions[0] != admissionregistrationv1.Deny {
+		t.Errorf("binding validationActions = %v, want [Deny]", binding.Spec.ValidationActions)
 	}
 }
 

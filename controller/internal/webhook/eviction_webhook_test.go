@@ -23,6 +23,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1898,5 +1899,78 @@ func TestEvictionGate_OperatorOwned_InFlightReplicaKey_Refused(t *testing.T) {
 		}
 	default:
 		t.Errorf("Expected MigrationSkippedAmbiguousReplicaKey event, but none was recorded")
+	}
+}
+
+func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	podName := "vpa-evicted-pod"
+	gvisorRuntime := "gvisor"
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app":                            "worker",
+				"pod-migration.gke.io/enabled": "true",
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorRuntime,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	recorder := record.NewFakeRecorder(10)
+	handler := &EvictionGate{
+		Client:            fakeClient,
+		APIReader:         fakeClient,
+		Recorder:          recorder,
+		VPAUpdaterCallers: []string{"system:serviceaccount:kube-system:vpa-updater", "custom-vpa-sa"},
+		decoder:           admission.NewDecoder(scheme),
+	}
+
+	// 1. Caller matches VPAUpdaterCallers: allowed cold without creating a PMJ (#332).
+	resp := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        podName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+
+	if !resp.Allowed {
+		t.Fatalf("Expected VPA eviction to be allowed directly, got refused: %v", resp.Result)
+	}
+	if !strings.Contains(resp.Result.Message, "VPA updater") {
+		t.Errorf("Expected response message to mention VPA updater, got: %q", resp.Result.Message)
+	}
+
+	// Verify no PMJ was created
+	pmjList := &pmv1alpha1.PodMigrationJobList{}
+	if err := fakeClient.List(context.Background(), pmjList); err != nil {
+		t.Fatalf("Failed to list PMJs: %v", err)
+	}
+	if len(pmjList.Items) != 0 {
+		t.Errorf("Expected 0 PMJs created for VPA updater eviction, got %d", len(pmjList.Items))
+	}
+
+	// 2. Different user does NOT match VPAUpdaterCallers.
+	if handler.isVPAUpdaterCaller("system:serviceaccount:kube-system:generic-drainer") {
+		t.Errorf("isVPAUpdaterCaller returned true for generic-drainer, want false")
+	}
+	if !handler.isVPAUpdaterCaller("custom-vpa-sa") {
+		t.Errorf("isVPAUpdaterCaller returned false for custom-vpa-sa, want true")
 	}
 }
