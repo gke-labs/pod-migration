@@ -21,7 +21,6 @@ package node
 
 import (
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	"context"
 	"errors"
@@ -73,13 +72,37 @@ type Node struct {
 	transientIno       uint64
 	transientDemoteSeq uint64
 
+	// posture is what the agent last found about containerd's restore paths
+	// (C10 R4), which decides whether checkpoints and restores run here
+	// (RestoreGate); postureReason says why it's unsafe.
+	posture       restorePostureState
+	postureReason string
+
 	// layout is where this node's CRIU is installed (#109); the zero value
 	// means defaultLayout.
 	layout          criuLayout
 	statSocketFn    func(string) (uint64, error)
 	installBundleFn func() (string, error)
+	// removeWrapperFn takes the agent's criu wrapper off containerd's PATH
+	// (C10 R4); useLayout sets it, and nil does nothing. hostRoot is where
+	// it finds the host's root; empty means hostRootDir.
+	removeWrapperFn func() (bool, error)
+	hostRoot        string
 	execHostFn      func(context.Context, []string, string, ...string) (string, error)
 }
+
+// restorePostureState is what the agent knows about containerd's restore
+// paths on its node (C10 R4).
+type restorePostureState int
+
+const (
+	// postureUnknown: not checked yet, or the last check couldn't tell.
+	postureUnknown restorePostureState = iota
+	// postureSafe: containerd has no known unsafe restore path.
+	postureSafe
+	// postureUnsafe: containerd has one, or the agent can't rule one out.
+	postureUnsafe
+)
 
 // NewNode wires the node worker against containerd and the local kubelet
 // checkpoint endpoint.
@@ -90,6 +113,7 @@ func NewNode(c client.Client, nodeName string) (*Node, error) {
 		return nil, fmt.Errorf("containerd client: %w", err)
 	}
 	r := newRestorer(cc)
+	insp := askContainerd(NewDefaultContainerdInspector(r.execHost), cc)
 	n := &Node{
 		Client:       c,
 		NodeName:     nodeName,
@@ -98,7 +122,7 @@ func NewNode(c client.Client, nodeName string) (*Node, error) {
 		SocketPath:   "/run/containerd/containerd.sock",
 		statSocketFn: getSocketInode,
 		execHostFn:   r.execHost,
-		Inspector:    NewDefaultContainerdInspector(r.execHost),
+		Inspector:    insp,
 	}
 	n.useLayout(detectCRIULayout(hostRootDir))
 	return n, nil
@@ -116,6 +140,13 @@ func (n *Node) useLayout(l criuLayout) {
 		}
 	}
 	n.installBundleFn = func() (string, error) { return installCRIUBundle(context.Background(), l, exec) }
+	n.removeWrapperFn = func() (bool, error) {
+		root := n.hostRoot
+		if root == "" {
+			root = hostRootDir
+		}
+		return removeCRIUWrappers(root, l)
+	}
 }
 
 // criuLayout is where this node's CRIU is installed.
@@ -301,23 +332,44 @@ func (n *Node) publish(ctx context.Context, v nodeVerdict) error {
 func (n *Node) bootstrapInternal(ctx context.Context, startIno, startDemoteSeq uint64) error {
 	log := logf.FromContext(ctx)
 
-	getCtx, cancel := context.WithTimeout(ctx, nodeAPITimeout)
-	var nodeObj corev1.Node
-	err := n.Client.Get(getCtx, types.NamespacedName{Name: n.NodeName}, &nodeObj)
-	cancel()
-	if err != nil {
-		return err
+	// C10 R4: check containerd for a known unsafe restore path before
+	// putting CRIU on its PATH, and keep CRIU off it until a check finds none.
+	// A check that can't tell (containerd restarting, say) doesn't commit the
+	// socket inode, so the next probe runs Bootstrap again.
+	safe, pReason, pRemediation, pErr := CheckRestorePosture(ctx, n.inspector(n.hostExec()))
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if err := CheckContainerdVersion(nodeObj.Status.NodeInfo.ContainerRuntimeVersion); err != nil {
-		pubErr := n.publish(ctx, nodeVerdict{
-			ready:          false,
-			reason:         "unsupported containerd version: " + err.Error(),
-			remediation:    "upgrade containerd",
-			ino:            startIno,
-			startDemoteSeq: startDemoteSeq,
-		})
-		return errors.Join(err, pubErr)
+	if pErr != nil || !safe {
+		v := nodeVerdict{ready: false, ino: startIno, startDemoteSeq: startDemoteSeq}
+		var err error
+		if pErr != nil {
+			n.setPosture(postureUnknown, "")
+			v.reason = "can't check containerd for a known unsafe restore path: " + truncate(pErr.Error(), 200)
+			v.remediation = RemediationPostureProbe
+			v.ino = 0
+			err = fmt.Errorf("check containerd for a known unsafe restore path: %w", pErr)
+		} else {
+			n.setPosture(postureUnsafe, pReason)
+			v.reason, v.remediation = pReason, pRemediation
+			err = fmt.Errorf("%w: %s", ErrUnsafeRestorePath, pReason)
+		}
+		note, retry := n.keepCRIUOff(ctx)
+		v.reason += note
+		if retry {
+			// The agent's own wrapper is still on containerd's PATH: don't
+			// commit the socket inode, so the next probe tries again.
+			v.ino = 0
+		}
+		log.Error(err, "not installing CRIU on this node; the node stays unready")
+		if (pErr != nil || retry) && n.publishedUnready(v) {
+			// Nothing new to say, and the Node already says it: don't patch
+			// it again on every probe while this lasts.
+			return err
+		}
+		return errors.Join(err, n.publish(ctx, v))
 	}
+
 	layout := n.criuLayout()
 	log.Info("criu install layout", "layout", layout.name, "bundleDir", layout.bundleDir)
 	installFn := n.installBundleFn
@@ -335,6 +387,10 @@ func (n *Node) bootstrapInternal(ctx context.Context, startIno, startDemoteSeq u
 		})
 		return errors.Join(err, pubErr)
 	}
+	// Only now that the wrapper is back in place: a work order let through
+	// before would have containerd look for a CRIU that isn't there yet, and
+	// cache the miss (#130).
+	n.setPosture(postureSafe, "")
 	if n.isPoisonedInode(startIno) {
 		pubErr := n.publish(ctx, nodeVerdict{
 			ready:          false,
@@ -346,10 +402,7 @@ func (n *Node) bootstrapInternal(ctx context.Context, startIno, startDemoteSeq u
 		})
 		return errors.Join(ErrContainerdCachedCRIU, pubErr)
 	}
-	execFn := n.execHostFn
-	if execFn == nil && n.Restorer != nil {
-		execFn = n.Restorer.execHost
-	}
+	execFn := n.hostExec()
 	if execFn == nil {
 		return fmt.Errorf("host command runner is not configured")
 	}
@@ -371,10 +424,7 @@ func (n *Node) bootstrapInternal(ctx context.Context, startIno, startDemoteSeq u
 		reason = criuReason
 		// Kernel check passed; verify containerd readiness so an unready containerd
 		// is never sent a checkpoint that would poison its lookup cache (#130).
-		insp := n.Inspector
-		if insp == nil {
-			insp = NewDefaultContainerdInspector(execFn)
-		}
+		insp := n.inspector(execFn)
 		cOk, cReason, cRemediation, cErr := CheckContainerdReadiness(ctx, insp, n.SocketPath)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -491,6 +541,8 @@ func (n *Node) IsReady() bool {
 // If the node is currently unready, it checks whether containerd was restarted
 // (new socket inode) or whether an earlier Bootstrap failed transiently before
 // committing its socket inode, and retries any unwritten demotion annotation.
+// If the node is ready, it checks the node again once containerd restarts
+// (C10 R4).
 func (n *Node) ProbeReadiness(ctx context.Context) (bool, error) {
 	n.mu.Lock()
 	isReady := n.ready
@@ -507,7 +559,7 @@ func (n *Node) ProbeReadiness(ctx context.Context) (bool, error) {
 	n.mu.Unlock()
 
 	if isReady {
-		return true, nil
+		return n.recheckReadyNode(ctx, lastIno, pv)
 	}
 
 	currIno, ok := n.statCurrentSocket()
@@ -576,14 +628,39 @@ func (n *Node) retryContainerdReadiness(ctx context.Context, ino uint64) (bool, 
 	startDemoteSeq := n.transientDemoteSeq
 	n.mu.Unlock()
 
-	insp := n.Inspector
-	if insp == nil {
-		execFn := n.execHostFn
-		if execFn == nil && n.Restorer != nil {
-			execFn = n.Restorer.execHost
-		}
-		insp = NewDefaultContainerdInspector(execFn)
+	insp := n.inspector(n.hostExec())
+
+	// C10 R4, before anything that can mark the node ready. A check that
+	// can't tell keeps the cheap retry going.
+	safe, pReason, pRemediation, pErr := CheckRestorePosture(ctx, insp)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
+	if pErr != nil {
+		return false, fmt.Errorf("check containerd for a known unsafe restore path: %w", pErr)
+	}
+	if !safe {
+		n.setPosture(postureUnsafe, pReason)
+		note, retry := n.keepCRIUOff(ctx)
+		if retry {
+			ino = 0 // try the removal again on the next probe
+		}
+		n.mu.Lock()
+		n.transientReadiness = false
+		n.transientIno = 0
+		n.mu.Unlock()
+		err := fmt.Errorf("%w: %s", ErrUnsafeRestorePath, pReason)
+		logf.FromContext(ctx).Error(err, "took CRIU off containerd's PATH; the node stays unready")
+		return false, errors.Join(err, n.publish(ctx, nodeVerdict{
+			ready:          false,
+			version:        version,
+			reason:         pReason + note,
+			remediation:    pRemediation,
+			ino:            ino,
+			startDemoteSeq: startDemoteSeq,
+		}))
+	}
+	n.setPosture(postureSafe, "")
 
 	cOk, cReason, cRemediation, cErr := CheckContainerdReadiness(ctx, insp, n.SocketPath)
 	if ctx.Err() != nil {

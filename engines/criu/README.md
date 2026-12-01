@@ -1,7 +1,7 @@
 # CRIU Snapshot Engine (`engines/criu`)
 
 > [!WARNING]
-> **EXPERIMENTAL — FOR NON-PRODUCTION TEST CLUSTERS ONLY: the security requirements R1, R3 and R4 are still open (C10 in [`docs/design/engine-contract.md`](../../docs/design/engine-contract.md)).**
+> **EXPERIMENTAL — FOR NON-PRODUCTION TEST CLUSTERS ONLY: the security requirements R1 and R3 are still open (C10 in [`docs/design/engine-contract.md`](../../docs/design/engine-contract.md)).**
 > `engines/criu` runs a privileged node DaemonSet (`hostPID`, `hostNetwork`,
 > host containerd/kubelet mounts). It serves its own dedicated
 > `criu.podmigration.gke.io` CRD group so it can coexist alongside the managed
@@ -13,9 +13,9 @@
 > Never apply `deploy/crds.yaml` or `deploy/deploy.yaml` to a production
 > cluster.
 >
-> **Security status:** archive provenance (R2), archive handling (R5) and
-> hardened unpacking (R6) are in place, with the residual risks in the first
-> item below. The other items are open. See
+> **Security status:** archive provenance (R2), node posture (R4), archive
+> handling (R5) and hardened unpacking (R6) are in place, with the residual
+> risks in the items below. The other items are open. See
 > [Known Limitations (v0.1.0-alpha)](../../docs/threat-model-criu.md#7-known-limitations-v010-alpha)
 > in the CRIU threat model for the security limitations that remain in
 > v0.1.0-alpha, current mitigations, and planned work.
@@ -63,6 +63,23 @@
 >   and an `archive.WithFilter` capping entries at 100,000 and rejecting block
 >   and character device entries and sparse entries. Any violation fails the
 >   restore closed with `ArchiveRejected` so the replacement cold-starts.
+> - **Node posture (`R4`):** the node agent puts its `criu` wrapper on
+>   containerd's `PATH` only once the running containerd has no known unsafe
+>   restore path (restore through `CreateContainer`,
+>   [GHSA-p7v4-vr35-mj6f](https://github.com/containerd/containerd/security/advisories/GHSA-p7v4-vr35-mj6f)),
+>   checks again whenever containerd restarts, and otherwise takes the wrapper
+>   off and marks the node not ready (see the containerd requirement under
+>   [Node & Cluster Requirements](#node--cluster-requirements)). Residual
+>   risks: while the agent isn't running, nothing checks containerd; normally
+>   up to about 10 seconds after containerd restarts unsafe; a node the agent
+>   left keeps the wrapper (see
+>   [Removing a node from CRIU](#removing-a-node-from-criu)); a node's own
+>   CRIU elsewhere on containerd's `PATH` stays; restore placement doesn't
+>   consider a node's `criu-ready` yet, so a replacement can land on a refused
+>   node and start cold; an agent that starts during
+>   an API server outage checks containerd only once it reaches the API
+>   server; a vendor build is judged by the version and configuration it
+>   reports.
 > - **Agent RBAC Breadth (`pod-migrate-psengine-agent`):** The node DaemonSet holds
 >   cluster-wide `pods` (`get`, `list`, `watch`, `update`, `patch`), `nodes` (`get`,
 >   `patch`), and `nodes/checkpoint` (`create`) permissions to annotate restored pods
@@ -133,7 +150,11 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      with zero API reads, then reading the assigned `PodMigrationJob` to verify
      `pod-migration.gke.io/engine: criu` so other engines' pods are never touched).
 2. **`cmd/agent` (privileged node DaemonSet):**
-   - At startup (`node.Bootstrap`), installs a self-contained CRIU >= 4.2.1
+   - At startup (`node.Bootstrap`), first checks containerd for a known unsafe
+     restore path (contract clause C10 R4; see the containerd requirement under
+     [Node & Cluster Requirements](#node--cluster-requirements)): until a check
+     finds none, it installs nothing and marks the node
+     `pod-migrate.io/criu-ready: false`. Then it installs a self-contained CRIU >= 4.2.1
      bundle (older CRIU fails dumps on Linux >= 6.16; the image builds it from
      Debian forky pinned to a snapshot.debian.org timestamp)
      into `/var/lib/pod-migrate/criu-bundle` and `/usr/local/sbin/criu`
@@ -158,13 +179,17 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      This prevents orchestrators from dispatching checkpoints to nodes where containerd
      would poison its CRIU lookup cache (#130), or dump with a CRIU too old for
      the kernel.
-     Containerd inspection reads containerd's primary configuration file (from
-     `--config` / `-c` or default `/etc/containerd/config.toml`) and does not follow
-     multi-file `imports` / `conf.d` drop-ins.
-     The agent mounts `/run/containerd` and probes containerd's socket every 10s
-     while the node is unready; once containerd restarts, the agent detects the
-     new socket inode, re-runs readiness verification and kernel checks, and restores
-     `pod-migrate.io/criu-ready: true`.
+     The readiness check reads containerd's main configuration file (from
+     `--config` / `-c` or default `/etc/containerd/config.toml`) for
+     `enable_criu` and the shim `PATH`, without its `imports` / `conf.d`
+     drop-ins; the restore path check asks the running containerd for the CRI
+     configuration it runs with instead (CRI `Status`, what `crictl info`
+     shows).
+     The agent mounts `/run/containerd` and probes containerd's socket every
+     10s. Once containerd restarts, the agent detects the new socket inode and
+     checks the node again, ready or not: containerd's restore paths first, then
+     readiness and the kernel checks, and sets `pod-migrate.io/criu-ready` from
+     the result.
    - Reconciles `PodSnapshot` work orders scheduled on its node
      (`psengine.NodeSnapshotReconciler`): implements the `Frozen` fencing mode
      (contract clause C4, #148). Pauses (freezes) the source container task via
@@ -402,7 +427,7 @@ they start cold instead of being restored; also delete the
   (startup preflight still refuses if `--api-group=podsnapshot.gke.io` is used
   on an addon-enabled cluster, or if CRDs are missing/foreign-owned). Never
   deploy to production clusters until the remaining security requirements
-  R1, R3 and R4 (C10 in `docs/design/engine-contract.md`) are met.
+  R1 and R3 (C10 in `docs/design/engine-contract.md`) are met.
 - **Workload Identity and a CRIU-only bucket (bucket access):** Workload
   Identity enabled on the cluster, the GKE metadata server
   (`--workload-metadata=GKE_METADATA`) on the node pool that runs the engine
@@ -458,12 +483,75 @@ they start cold instead of being restored; also delete the
   When querying specifically for unready nodes, check `pod-migrate.io/criu-ready: "false"` rather than
   relying solely on the presence of the reason annotation.
 
-- **Minimum containerd version (Security Requirement):** containerd `>= 2.2.7`,
-  `>= 2.3.4`, or `2.0.x` is strictly required. The agent verifies this at
-  bootstrap via `CheckContainerdVersion`. Nodes with containerd in the vulnerable
-  range (`>= 2.1.0, < 2.2.7` or `>= 2.3.0, < 2.3.4`) are demoted with
-  `pod-migrate.io/criu-ready: false` to protect against GHSA-p7v4-vr35-mj6f
-  (CVE-2026-95837, unauthenticated restore-on-create privilege escalation).
+- **containerd without a known unsafe restore path (Security Requirement, C10 R4):**
+  containerd 2.0.x, 2.2.7 or later 2.2, 2.3.4 or later 2.3, or 2.4 or later,
+  with `enable_experimental_restore_via_create` unset or `false`. containerd
+  `>= 2.1.0, < 2.2.7` and `>= 2.3.0, < 2.3.4` restore a checkpoint image
+  through `CreateContainer` with no way to turn it off, and 2.2.7 and 2.3.4
+  do when that option is `true`: CRIU then restores the checkpoint's own
+  credentials, capabilities and seccomp state instead of the pod's security
+  context
+  ([GHSA-p7v4-vr35-mj6f](https://github.com/containerd/containerd/security/advisories/GHSA-p7v4-vr35-mj6f),
+  CVE-2026-95837). On a node without a CRIU of its own, containerd runs CRIU
+  only because the agent puts its wrapper on containerd's `PATH`, so before it
+  installs anything, the agent asks the running containerd for its version
+  (its version API, not the kubelet's report on the `Node`) and for the CRI
+  configuration it runs with (CRI `Status`, what `crictl info` shows; a file
+  edited since containerd started doesn't count until containerd restarts).
+  It refuses a version in those ranges, a pre-release (such as `2.2.7-rc.0`),
+  a version it can't parse, 1.x, the option set to `true` on any version, a
+  release that has the option but doesn't report it, and a CRI configuration
+  it can't read. A refused node gets no CRIU from the agent and is marked
+  `pod-migrate.io/criu-ready: false`, for example:
+
+  ```text
+  pod-migrate.io/criu-reason: containerd 2.2.5 has a known unsafe restore path (GHSA-p7v4-vr35-mj6f: restore through CreateContainer, which this version can't turn off)
+  pod-migrate.io/criu-remediation: run containerd 2.0, 2.2.7 or later 2.2, 2.3.4 or later 2.3, or 2.4 or later, and restart it; the agent checks the node again when containerd restarts
+  ```
+
+  or, for the option, `containerd 2.3.4 runs with
+  enable_experimental_restore_via_create = true, ...` and a remediation to
+  remove it and restart containerd. The agent checks again whenever
+  containerd restarts, the only time its version or configuration changes.
+  When a node turns unsafe, or a check at startup or after a containerd
+  restart can't reach containerd, the agent deletes its own wrapper from
+  containerd's `PATH`, and tries again on each probe if that fails. A `criu`
+  it didn't install stays: the reason names one
+  at the wrapper's path (`/usr/local/sbin/criu`, or on COS the file behind the
+  `/usr/local` bind mount), but a node's own CRIU elsewhere on containerd's
+  `PATH` is neither removed nor named, so remove it yourself on such a node.
+  The agent then marks the node not ready and stops CRIU work there: a work
+  order on the node is `Refused` before its source is frozen, and a
+  replacement restored there starts cold, with
+  `pod-migrate.io/psengine-restore-reason: NodePostureUnsafe`. These gates
+  follow this check only, not the node's other readiness checks: the
+  orchestrator checkpoints only on nodes marked CRIU-ready, and a restore has
+  the agent run the node's `runc` itself, with its bundled CRIU first on
+  `runc`'s `PATH`, so it doesn't depend on containerd finding CRIU. A node
+  that fails the kernel check (`criu check --all`) still gets restores, which
+  then fail and start cold. Until the agent has found containerd safe and
+  installed CRIU (right after it starts, while a check after a containerd
+  restart can't reach containerd, or while the install fails), work orders
+  and restores on the node wait; a restore waits at most 30 s from when its replacement's holder
+  started, then starts cold the same way, and a work order at most 30 s from
+  when its PodSnapshot was created, then is `Refused`. Between a containerd
+  restart and the agent's next probe (normally within about 10 s), it still goes by its
+  last verdict. A vendor build is judged by the upstream version it reports.
+  To list refused nodes:
+
+  ```bash
+  kubectl get nodes -o custom-columns='NODE:.metadata.name,REASON:.metadata.annotations.pod-migrate\.io/criu-reason' \
+    | grep -e 'unsafe restore path' -e 'older than 2.0'
+  ```
+
+  **Upgrading.** Before this check, the agent compared only the kubelet's
+  version on the `Node` with the ranges, took a pre-release such as
+  `2.2.7-rc.0` for its release, and didn't look at
+  `enable_experimental_restore_via_create`. After the upgrade, a node can turn
+  `criu-ready: false` though containerd didn't change: its version API
+  reports a version in those ranges or a pre-release, or containerd runs with
+  that option on, or doesn't report it where it exists. Drains then evict
+  that node's pods cold. List such nodes with the command above.
 - **Workload scope (v1):**
   - Single-container `runc` pods (`len(pod.Spec.Containers) == 1`,
     `runtimeClassName` unset/`""` or literal `"runc"`, and no native sidecar
@@ -534,12 +622,12 @@ When `pod-migrate-agent` starts on a node, it applies the following modification
 | Modification                           | Host Location                                                                              | Description                                                                                                                                                                                                                                    |
 | -------------------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **CRIU Bundle**                        | `/var/lib/pod-migrate/criu-bundle/` (COS: `/home/kubernetes/bin/pod-migrate/criu-bundle/`) | Directory containing self-contained `criu.bin`, bundled shared libraries, dynamic linker, and `VERSION` file.                                                                                                                                  |
-| **CRIU System Wrapper**                | `/usr/local/sbin/criu`                                                                     | Executable wrapper script that launches CRIU via the bundled dynamic linker. On COS it is `/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu`, seen at `/usr/local/sbin/criu` through the bind mount below.                                 |
+| **CRIU System Wrapper**                | `/usr/local/sbin/criu`                                                                     | Executable wrapper script that launches CRIU via the bundled dynamic linker. On COS it is `/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu`, behind the bind mount below. Deleted where containerd is unsafe or can't be checked (R4).    |
 | **`/usr/local` bind mount (COS only)** | `/usr/local`                                                                               | `/home/kubernetes/bin/pod-migrate/usr-local` bind-mounted over COS's empty, read-only `/usr/local`, until the node reboots (see [Node images](#node-images)).                                                                                  |
 | **Runc Configuration**                 | `/etc/criu/runc.conf`                                                                      | CRIU global configuration specifying `tcp-close`, `skip-in-flight`, `file-validation buildid`, and `file-locks`.                                                                                                                               |
 | **Node Annotations**                   | Kubernetes `Node` metadata                                                                 | Annotated with `pod-migrate.io/criu-ready` (`true` or `false`) and `pod-migrate.io/criu-version`. Stale reason/remediation annotations are cleared on promotion.                                                                               |
 | **Node Placement Facts**               | Kubernetes `Node` metadata                                                                 | Labelled with `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` placement labels, and annotated with `pod-migrate.io/criu-node-facts` and `pod-migrate.io/criu-node-cpu-features` (see [Restore placement](#restore-placement)). |
-| **Socket Watching**                    | `/run/containerd/containerd.sock`                                                          | Monitored for inode changes to detect containerd daemon restarts and re-probe readiness.                                                                                                                                                       |
+| **Socket Watching**                    | `/run/containerd/containerd.sock`                                                          | Monitored for inode changes to detect containerd daemon restarts and check the node again, ready or not, containerd's restore paths first (C10 R4).                                                                                            |
 
 Uninstalling the engine doesn't remove the `Node` labels and annotations: they
 stay on each `Node` until you remove them, for example with
@@ -891,6 +979,7 @@ agent's log does. The reasons:
 | `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                    |
 | `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
 | `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte or entry limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
+| `NodePostureUnsafe`            | The node's containerd has a known unsafe restore path, or wasn't confirmed safe with CRIU installed within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.          |
 | `RestoreFailed`                | Any other failure.                                                                                                                                                              |
 
 **Upgrading.** An agent from before archive signing can't read a signed
@@ -1397,6 +1486,12 @@ explaining that `pod-migrate.io/criu-node=true` is missing. Restore placement
 requires the label too, so a replacement released with the restore's node
 constraints (see [Restore placement](#restore-placement)) isn't placed on that
 node.
+
+The agent's `criu` wrapper stays on containerd's `PATH`, and with no agent on
+the node, nothing checks containerd for a known unsafe restore path there any
+more (C10 R4). Delete it on the node before you downgrade containerd or set
+`enable_experimental_restore_via_create`: `rm /usr/local/sbin/criu`, or on COS,
+`umount /usr/local` (which also removes the bind mount).
 
 The agent's `Node` annotations (`pod-migrate.io/criu-ready`,
 `pod-migrate.io/criu-version`, `pod-migrate.io/criu-reason`,

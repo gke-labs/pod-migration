@@ -22,7 +22,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -316,34 +315,4 @@ func writeFileAtomic(dst string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, dst)
-}
-
-func CheckContainerdVersion(runtimeVersion string) error {
-	v := strings.TrimPrefix(runtimeVersion, "containerd://")
-	parts := strings.Split(v, ".")
-	if len(parts) < 3 {
-		return fmt.Errorf("unrecognized containerd version format: %s", runtimeVersion)
-	}
-	major, err1 := strconv.Atoi(parts[0])
-	minor, err2 := strconv.Atoi(parts[1])
-	patch, err3 := strconv.Atoi(strings.Split(parts[2], "-")[0])
-	if err1 != nil || err2 != nil || err3 != nil {
-		return fmt.Errorf("failed to parse containerd version: %s", runtimeVersion)
-	}
-
-	if major < 2 {
-		return fmt.Errorf("containerd major version < 2 is not supported")
-	}
-	if major == 2 {
-		if minor == 1 {
-			return fmt.Errorf("containerd version %s is vulnerable to GHSA-p7v4; containerd >= 2.2.7 or >= 2.3.4 or 2.0.x required", runtimeVersion)
-		}
-		if minor == 2 && patch < 7 {
-			return fmt.Errorf("containerd version %s is vulnerable to GHSA-p7v4; containerd >= 2.2.7 or >= 2.3.4 or 2.0.x required", runtimeVersion)
-		}
-		if minor == 3 && patch < 4 {
-			return fmt.Errorf("containerd version %s is vulnerable to GHSA-p7v4; containerd >= 2.2.7 or >= 2.3.4 or 2.0.x required", runtimeVersion)
-		}
-	}
-	return nil
 }
