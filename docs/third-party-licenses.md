@@ -74,7 +74,8 @@ The project publishes four container images across its controllers and the CRIU 
   - `github.com/moby/sys/mountinfo`: `Apache-2.0`
   - `github.com/opencontainers/runtime-spec`, `github.com/opencontainers/image-spec`: `Apache-2.0`
   - `github.com/pelletier/go-toml/v2`: `MIT`
-  - `k8s.io/api`, `k8s.io/apimachinery`, `k8s.io/client-go`: `Apache-2.0`
+  - `google.golang.org/grpc`: `Apache-2.0`
+  - `k8s.io/api`, `k8s.io/apimachinery`, `k8s.io/client-go`, `k8s.io/cri-api`: `Apache-2.0`
   - `sigs.k8s.io/yaml`: `MIT` and `BSD-3-Clause`
 - **Distribution Packages (Ubuntu 24.04 Archive)**:
   - `util-linux` (`nsenter`): `GPL-2.0-or-later`, `LGPL-2.1-or-later`, `BSD-3-Clause`, `Public Domain`

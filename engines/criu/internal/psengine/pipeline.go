@@ -196,6 +196,11 @@ type NodeSnapshotReconciler struct {
 	// ClusterUID is this cluster's UID (ReadClusterUID), which each manifest
 	// binds the archive to. Empty fails work orders like a nil Signer.
 	ClusterUID string
+	// NodeState reports the agent's verdict on this node's containerd (C10
+	// R4): a work order waits until there is one, and is refused, before its
+	// source is touched, on a node whose containerd has a known unsafe
+	// restore path. Nil skips the check (tests).
+	NodeState func() NodeState
 
 	ParallelUploadConfig ParallelUploadConfig
 
@@ -471,6 +476,28 @@ func (r *NodeSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		logger.Info("work order cancelled before the pipeline started; not checkpointing", "why", why)
 		msg := fmt.Sprintf("cancelled before the checkpoint started (%s); the source container was not touched", why)
 		return ctrl.Result{}, r.finish(ctx, req, contract.ReasonCancelled, msg)
+	}
+
+	// C10 R4: no checkpoint on a node whose containerd has a known unsafe
+	// restore path, nor before the agent has checked it. Refused leaves the
+	// source untouched, so the orchestrator evicts it cold. The source is
+	// fenced out of its Services while the work order waits, so it waits at
+	// most nodeStateWaitLimit from when its PodSnapshot was created.
+	if r.NodeState != nil {
+		switch st := r.NodeState(); {
+		case !st.Decided:
+			if created := livePS.GetCreationTimestamp().Time; created.IsZero() || time.Since(created) < nodeStateWaitLimit {
+				logger.V(1).Info("waiting for the node agent to check this node's containerd before checkpointing")
+				return ctrl.Result{RequeueAfter: nodeStateWait}, nil
+			}
+			logger.Info("not checkpointing: the node agent didn't confirm in time that this node's containerd is safe and CRIU is installed")
+			return ctrl.Result{}, r.finish(ctx, req, contract.ReasonRefused,
+				fmt.Sprintf("no CRIU checkpoint on node %s: the node agent didn't confirm in time that its containerd has no known unsafe restore path and CRIU is installed (see the node's pod-migrate.io/criu-reason); the source container was not touched", r.NodeName))
+		case !st.Safe:
+			logger.Info("not checkpointing: this node's containerd has a known unsafe restore path", "reason", st.Reason)
+			return ctrl.Result{}, r.finish(ctx, req, contract.ReasonRefused,
+				truncateMsg(fmt.Sprintf("no CRIU checkpoint on node %s: %s", r.NodeName, st.Reason), 1200)+"; the source container was not touched")
+		}
 	}
 
 	// A restore refuses an archive that isn't signed and bound to this

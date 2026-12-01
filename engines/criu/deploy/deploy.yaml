@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # WARNING: EXPERIMENTAL — FOR NON-PRODUCTION TEST CLUSTERS ONLY: the security
-# requirements R1, R3 and R4 are still open (C10 in
-# docs/design/engine-contract.md). Checkpoint archives carry provenance (R2,
-# #244): the node agent signs each manifest with a key from the
+# requirements R1 and R3 are still open (C10 in
+# docs/design/engine-contract.md). The node agent keeps its CRIU off containerd's
+# PATH, and marks the node not ready, where containerd has a known unsafe
+# restore path (R4, GHSA-p7v4-vr35-mj6f). Checkpoint archives carry
+# provenance (R2, #244): the node agent signs each manifest with a key from the
 # pod-migrate-archive-signing-keys Secret (create it before the agent starts,
 # see engines/criu/README.md) and refuses unsigned or misbound archives. The
 # engine uses the bucket as its own service accounts (R5, #244): the
@@ -602,4 +604,91 @@ metadata:
     pod-migrate.io/component: psengine
 spec:
   policyName: pod-migrate-psengine-restore-status
+  validationActions: ["Deny"]
+---
+# Pod immutability in pod-migration-criu-system. A running engine or node agent
+# pod keeps its mounted archive signing key, host mounts and service account
+# token when a container restarts with a new image, and an ephemeral container
+# shares the same pod context. This policy denies both in-place image changes
+# (containers and init containers) and new ephemeral containers on pods in this
+# namespace.
+#
+# There is no exemption for any user, service account or controller: normal
+# DaemonSet and Deployment rollouts replace pods (DELETE + CREATE) rather than
+# updating images in place. matchConditions skip every update that neither
+# changes an image nor adds an ephemeral container, so label, annotation and
+# status writes are unaffected.
+#
+# An install that renames the namespace must change the namespaceSelector below
+# to match, or pods in the renamed namespace will not be protected.
+#
+# To override in an emergency, set the binding's validationActions to ["Audit"],
+# and back to ["Deny"] afterwards (see engines/criu/README.md). While it is
+# Audit, pods in pod-migration-criu-system are not protected by this policy.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pod-migrate-psengine-pod-immutability
+  labels:
+    pod-migrate.io/component: psengine
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+        scope: Namespaced
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: pod-migration-criu-system
+  matchConditions:
+    # True when a container or init container image changes, or when a new
+    # ephemeral container is added. Every other update skips the policy.
+    - name: image-or-ephemeral-container-changed
+      expression: >-
+        object.spec.containers.exists(c,
+          !oldObject.spec.containers.exists(o, o.name == c.name && o.image == c.image))
+        ||
+        (has(object.spec.initContainers) &&
+          object.spec.initContainers.exists(c,
+            !(has(oldObject.spec.initContainers) &&
+              oldObject.spec.initContainers.exists(o, o.name == c.name && o.image == c.image))))
+        ||
+        (has(object.spec.ephemeralContainers) &&
+          object.spec.ephemeralContainers.exists(e,
+            !(has(oldObject.spec.ephemeralContainers) &&
+              oldObject.spec.ephemeralContainers.exists(o, o.name == e.name))))
+  validations:
+    - expression: >-
+        object.spec.containers.all(c,
+          oldObject.spec.containers.exists(o, o.name == c.name && o.image == c.image))
+        &&
+        (!has(object.spec.initContainers) ||
+          object.spec.initContainers.all(c,
+            has(oldObject.spec.initContainers) &&
+            oldObject.spec.initContainers.exists(o, o.name == c.name && o.image == c.image)))
+      message: >-
+        cannot change container or init container images on running pods in
+        pod-migration-criu-system; replace the pod via its Deployment or
+        DaemonSet instead
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.ephemeralContainers) ||
+        object.spec.ephemeralContainers.all(e,
+          has(oldObject.spec.ephemeralContainers) &&
+          oldObject.spec.ephemeralContainers.exists(o, o.name == e.name))
+      message: >-
+        cannot add ephemeral containers to pods in pod-migration-criu-system
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pod-migrate-psengine-pod-immutability
+  labels:
+    pod-migrate.io/component: psengine
+spec:
+  policyName: pod-migrate-psengine-pod-immutability
   validationActions: ["Deny"]
