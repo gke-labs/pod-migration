@@ -270,6 +270,21 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      (`system:serviceaccount:pod-migration-criu-system:pod-migrate-agent`):
      an install with another namespace or service account name must change
      it in the policy too, or the agent's own write is denied.
+   - **Pod immutability (`pod-migrate-psengine-pod-immutability`):** A second
+     `ValidatingAdmissionPolicy` in `deploy/deploy.yaml` denies in-place
+     container or init container image changes and new ephemeral containers
+     (`pods/ephemeralcontainers`) on running pods in
+     `pod-migration-criu-system`. There is no exemption for any user, service
+     account or controller: DaemonSet and Deployment rollouts replace pods
+     rather than updating their images in place, and label, annotation and
+     status updates are unaffected. An install that renames the namespace must
+     update the policy's `namespaceSelector` to match. To debug an engine or
+     agent pod without attaching an ephemeral container, use
+     `kubectl debug node/<node>` on the host or run a separate diagnostic pod
+     outside `pod-migration-criu-system`. For an emergency override, set the
+     `validationActions` of the `pod-migrate-psengine-pod-immutability`
+     `ValidatingAdmissionPolicyBinding` to `["Audit"]`, and back to `["Deny"]`
+     afterwards without re-applying `deploy/deploy.yaml`.
 3. **`cmd/holder` (static scratch binary):**
    - Seeded into replacement pods via an `initContainer` (`/holder seed`).
    - Wraps the replacement container's entrypoint (`/holder wrap`): reads
