@@ -41,15 +41,23 @@ var _ PlacementAdvisor = (*CRIU)(nil)
 // runc and containerd. The CRIU node agent records the source node's facts in
 // the job's PodSnapshot, status.sourceNode, and publishes every node's own
 // facts as labels, so the constraints are label requirements on those
-// (criuplacement.Requirements). They depend only on the snapshot, so they're
-// the same each time for a job.
+// (criuplacement.Requirements). The restore also needs the agent on the
+// node, so the first constraint is the opt-in label that the agent's
+// DaemonSet selects nodes by, CRIUNodeLabel In [true]: a node taken out of
+// CRIU keeps the labels its agent published, but has no agent left to
+// restore the checkpoint. The opt-in label is set by the operator, not read
+// by the agent, so it has no unknown value. The constraints depend only on
+// the snapshot, so they're the same each time for a job.
 //
-// No constraints when the snapshot is gone, has no source facts, or was
-// taken by an agent that doesn't publish the labels (an agent from before
-// #257): placement then works as before, on any node. A fact unknown on the
-// source adds no constraint, and one unknown on a node is published so that
-// it meets every constraint, so unknown facts never exclude a node. A read
-// error other than NotFound is returned, for the pod gate to retry.
+// No constraints, not even the opt-in label, when the snapshot is gone, has
+// no source facts or none that the rule uses, or was taken by an agent that
+// doesn't publish the labels (an agent from before #257): placement then
+// works as before, on any node. An agent that old doesn't need the opt-in
+// label to run on a node, so requiring it could only rule out nodes that can
+// restore. A fact unknown on the source adds no constraint, and one unknown
+// on a node is published so that it meets every constraint, so unknown facts
+// never exclude a node. A read error other than NotFound is returned, for
+// the pod gate to retry.
 func (e *CRIU) Placement(ctx context.Context, job *pmv1alpha1.PodMigrationJob) ([]corev1.NodeSelectorRequirement, error) {
 	if job == nil {
 		return nil, errors.New("placing a restore needs a job")
@@ -82,5 +90,18 @@ func (e *CRIU) Placement(ctx context.Context, job *pmv1alpha1.PodMigrationJob) (
 	if unknown := criuplacement.Unknown(facts); len(unknown) > 0 {
 		logger.V(1).Info("Some source node facts are unknown, so nodes aren't checked for them", "unknown", unknown)
 	}
-	return reqs, nil
+	return append([]corev1.NodeSelectorRequirement{criuNodeRequirement()}, reqs...), nil
+}
+
+// criuNodeRequirement keeps a restore on the nodes opted into CRIU, the only
+// ones the node agent runs on: the requirement that the agent's DaemonSet
+// selects nodes by (engines/criu/deploy/deploy.yaml). It's a new value each
+// time, so a caller that changes what Placement returned doesn't change what
+// it returns next.
+func criuNodeRequirement() corev1.NodeSelectorRequirement {
+	return corev1.NodeSelectorRequirement{
+		Key:      CRIUNodeLabel,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{"true"},
+	}
 }
