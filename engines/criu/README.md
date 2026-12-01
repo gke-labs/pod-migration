@@ -825,7 +825,10 @@ an agent that starts with several keys and no `--archive-signing-key-id`.
 **Rotating the key.** Since the agent reads the keys only at startup, do these
 steps in order, and wait for
 `kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent` to
-finish after each one:
+finish after each one. For an immediate replacement when a key may have been
+exposed (which removes the old key at once and lets in-flight migrations fall
+back to a cold start), see
+[docs/runbooks/criu-archive-signing-key-replacement.md](../../docs/runbooks/criu-archive-signing-key-replacement.md).
 
 1. Pin the current key: set `--archive-signing-key-id=k1` as above, which rolls
    the agents.
