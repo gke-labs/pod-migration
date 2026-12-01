@@ -111,6 +111,14 @@ func TestCRIU_Eligible(t *testing.T) {
 			Annotations: map[string]string{CRIUNodeReadyAnnotation: "true"},
 		},
 	}
+	// The label from before the rename doesn't opt a node in.
+	oldLabelReadyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-old-label-ready",
+			Labels:      map[string]string{"pod-migrate.io/criu-node": "true"},
+			Annotations: map[string]string{CRIUNodeReadyAnnotation: "true"},
+		},
+	}
 
 	singlePod := &corev1.Pod{
 		Spec: corev1.PodSpec{
@@ -158,6 +166,9 @@ func TestCRIU_Eligible(t *testing.T) {
 	}
 	if v := e.Eligible(singlePod, falseLabelReadyNode); v.OK || v.Code != "node_not_ready" || !strings.Contains(v.Reason, CRIUNodeLabel) {
 		t.Errorf("Eligible(singlePod, falseLabelReadyNode) = %+v, want refused with Code=node_not_ready mentioning %s", v, CRIUNodeLabel)
+	}
+	if v := e.Eligible(singlePod, oldLabelReadyNode); v.OK || v.Code != "node_not_ready" || !strings.Contains(v.Reason, CRIUNodeLabel) {
+		t.Errorf("Eligible(singlePod, oldLabelReadyNode) = %+v, want refused with Code=node_not_ready mentioning %s", v, CRIUNodeLabel)
 	}
 	if v := e.Eligible(multiPod, readyNode); v.OK || v.Code != "multi_container" {
 		t.Errorf("Eligible(multiPod, readyNode) = %+v, want refused with Code=multi_container", v)

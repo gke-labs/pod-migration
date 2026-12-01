@@ -54,6 +54,8 @@ WORKLOAD_IMAGE="${WORKLOAD_IMAGE:-busybox:1.36@sha256:73aaf090f3d85aa34ee199857f
 LOG_DIR="${LOG_DIR:-/tmp/${CLUSTER}}"
 GCS_CONTAINER="${CLUSTER}-gcs"
 IMAGES=(controller criu-engine criu-agent criu-holder)
+# The CRIU opt-in label, which main() puts on the two workers (see config.yaml).
+CRIU_NODE_LABEL=pod-migrate.io.node-restriction.kubernetes.io/criu-node
 
 log() { printf '\033[1;36m[%s]\033[0m %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
@@ -175,6 +177,14 @@ criu_ready() {
   [[ "$(kubectl get "$1" -o jsonpath='{.metadata.annotations.pod-migrate\.io/criu-ready}')" == true ]]
 }
 
+worker_nodes() {
+  kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name
+}
+
+has_two_workers() {
+  [[ "$(worker_nodes | wc -l)" -eq 2 ]]
+}
+
 main() {
   mkdir -p "${LOG_DIR}"
   WORK_DIR="$(mktemp -d)"
@@ -199,6 +209,11 @@ main() {
   kind delete cluster --name "${CLUSTER}" >/dev/null 2>&1 || true
   kind create cluster --name "${CLUSTER}" --image "${NODE_IMAGE}" \
     --config "${REPO_ROOT}/verification-suite/kind/config.yaml" --wait 120s
+
+  log "Labeling the workers ${CRIU_NODE_LABEL}=true"
+  wait_until 120 "the two workers to register" has_two_workers
+  # shellcheck disable=SC2046 # one argument per node
+  kubectl label $(worker_nodes) "${CRIU_NODE_LABEL}=true" >/dev/null
 
   log "Starting fake-gcs-server with bucket ${BUCKET}"
   docker rm -f "${GCS_CONTAINER}" >/dev/null 2>&1 || true
@@ -230,6 +245,14 @@ main() {
   kubectl -n pod-migration-system rollout status deployment/pod-migration-controller --timeout=180s
   kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine --timeout=180s
   kubectl -n pod-migration-criu-system rollout status daemonset/pod-migrate-agent --timeout=180s
+  # The agent tolerates every taint, so only the label keeps it off the
+  # control-plane node.
+  local agents
+  agents="$(kubectl -n pod-migration-criu-system get daemonset/pod-migrate-agent -o jsonpath='{.status.desiredNumberScheduled}')"
+  if [[ "${agents}" != 2 ]]; then
+    echo "pod-migrate-agent is scheduled on ${agents} nodes, want the 2 labeled workers" >&2
+    return 1
+  fi
 
   # The gate webhook fails closed and the restore webhook fails open (a
   # replacement it misses starts cold), so neither may be missing its CA.
@@ -243,7 +266,7 @@ main() {
   kubectl label namespace default pod-migration.gke.io/managed="true" --overwrite
 
   local node
-  for node in $(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name); do
+  for node in $(worker_nodes); do
     if ! wait_until 180 "${node} to be CRIU-ready" criu_ready "${node}"; then
       kubectl get "${node}" -o jsonpath='{.metadata.annotations}' >&2
       echo >&2

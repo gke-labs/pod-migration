@@ -76,10 +76,12 @@ const (
 	LabelEngine = "pod-migrate.io/engine"
 	EngineCRIU  = "criu"
 	// LabelCRIUNode opts a Node into running the CRIU node agent DaemonSet and
-	// serving CRIU migrations. It lives under pod-migrate.io/ rather than
-	// criu.pod-migrate.io/ or missing-cpu.criu.pod-migrate.io/ because the agent
-	// deletes labels it does not publish under those placement-fact prefixes.
-	LabelCRIUNode = "pod-migrate.io/criu-node"
+	// serving CRIU migrations. It is under node-restriction.kubernetes.io, so a
+	// node's own kubelet can't set it (NodeRestriction), and not under
+	// criu.pod-migrate.io/ or missing-cpu.criu.pod-migrate.io/, because the
+	// agent deletes labels it does not publish under those placement-fact
+	// prefixes.
+	LabelCRIUNode = "pod-migrate.io.node-restriction.kubernetes.io/criu-node"
 	// LabelTriggeredBy is the label GKE Pod Snapshots puts on the PodSnapshots
 	// it creates for a manual trigger, valued with the trigger's name. The
 	// orchestrator's CheckpointState finds a job's snapshots by it once the

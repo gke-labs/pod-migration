@@ -45,8 +45,10 @@ const (
 
 	// CRIUNodeLabel is the operator opt-in label required on a Node to run the
 	// CRIU node agent DaemonSet and serve CRIU migrations: Eligible requires
-	// it on the source node, and Placement on the node a restore goes to.
-	CRIUNodeLabel = "pod-migrate.io/criu-node"
+	// it on the source node, and Placement on the node a restore goes to. It
+	// is under node-restriction.kubernetes.io, so a node's own kubelet can't
+	// set it (NodeRestriction).
+	CRIUNodeLabel = "pod-migrate.io.node-restriction.kubernetes.io/criu-node"
 
 	// CRIUNodeReadyAnnotation is published on a Node by the CRIU node agent once
 	// its node-capability probe confirms CRIU + containerd readiness.
@@ -143,7 +145,7 @@ func (*CRIU) RuntimeClasses() []string {
 //   - no native sidecar initContainers;
 //   - no hostNetwork (#229);
 //   - not already restored by the engine, and not wrapped by its holder (#236);
-//   - a cached source node opted into CRIU (label pod-migrate.io/criu-node=true)
+//   - a cached source node opted into CRIU (CRIUNodeLabel=true)
 //     and verified CRIU-ready (annotation pod-migrate.io/criu-ready=true).
 //
 // If node is nil (unscheduled pod or source node missing from cache), Eligible

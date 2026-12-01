@@ -14,18 +14,15 @@
 # limitations under the License.
 
 # kind cluster for the CRIU engine E2E (#230), created by up.sh. Two workers,
-# so that a migration moves the pod to the other one; only the workers carry
-# pod-migrate.io/criu-node=true, leaving the control-plane node unlabeled so
-# the CRIU node agent runs only on the workers. The kubelet's
-# ContainerCheckpoint feature gate is on by default (beta since 1.30) and is
-# left unset, so a node image where the gate is GA and removed still boots.
+# so that a migration moves the pod to the other one. up.sh gives only the
+# workers the CRIU opt-in label, so the CRIU node agent runs only there, and
+# uses kubectl: a label set here goes through the kubelet, which can't set
+# this one. The kubelet's ContainerCheckpoint feature gate is on by default
+# (beta since 1.30) and is left unset, so a node image where the gate is GA and
+# removed still boots.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
 - role: worker
-  labels:
-    pod-migrate.io/criu-node: "true"
 - role: worker
-  labels:
-    pod-migrate.io/criu-node: "true"
