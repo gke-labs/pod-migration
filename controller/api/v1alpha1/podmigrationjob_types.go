@@ -43,7 +43,7 @@ const (
 
 // ContainerResourceRecord records the resource requests and limits of a single container.
 type ContainerResourceRecord struct {
-	Name     string               `json:"name"`
+	Name     string              `json:"name"`
 	Requests corev1.ResourceList `json:"requests,omitempty"`
 	Limits   corev1.ResourceList `json:"limits,omitempty"`
 }

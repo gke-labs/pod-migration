@@ -1916,7 +1916,7 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 			Name:      podName,
 			Namespace: namespace,
 			Labels: map[string]string{
-				"app":                            "worker",
+				"app":                          "worker",
 				"pod-migration.gke.io/enabled": "true",
 			},
 		},
@@ -2008,7 +2008,66 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 		t.Errorf("Expected 429 TooManyRequests, got %d: %v", respInProgress.Result.Code, respInProgress.Result.Message)
 	}
 
-	// 3. Different user does NOT match VPAUpdaterCallers.
+	// 3. Caller does not bypass when a replacement pod is still being restored by its migration job (#162 / #332 item 2).
+	restoringPodName := "restoring-replacement-pod"
+	restoringJobName := "pmj-restoring-origin"
+	restoringPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      restoringPodName,
+			Namespace: namespace,
+			UID:       types.UID("restoring-pod-uid-456"),
+			Annotations: map[string]string{
+				util.AnnotationAssignedPMJ: restoringJobName,
+			},
+			Labels: map[string]string{
+				"app":                          "worker",
+				"pod-migration.gke.io/enabled": "true",
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorRuntime,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+		},
+	}
+	restoringPMJ := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      restoringJobName,
+			Namespace: namespace,
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase: pmv1alpha1.PodMigrationJobPhaseRestoring,
+		},
+	}
+	if err := fakeClient.Create(context.Background(), restoringPod); err != nil {
+		t.Fatalf("failed to create restoring pod: %v", err)
+	}
+	if err := fakeClient.Create(context.Background(), restoringPMJ); err != nil {
+		t.Fatalf("failed to create restoring PMJ: %v", err)
+	}
+
+	respRestoring := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        restoringPodName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if respRestoring.Allowed {
+		t.Errorf("Expected VPA eviction of restoring replacement pod to be rejected with 429, got allowed")
+	}
+	if respRestoring.Result.Code != http.StatusTooManyRequests {
+		t.Errorf("Expected 429 TooManyRequests for restoring pod eviction, got %d: %v", respRestoring.Result.Code, respRestoring.Result.Message)
+	}
+	if !strings.Contains(respRestoring.Result.Message, "still being restored by migration job") {
+		t.Errorf("Expected response message to mention pod is still being restored, got: %q", respRestoring.Result.Message)
+	}
+
+	// 4. Different user does NOT match VPAUpdaterCallers.
 	if handler.isVPAUpdaterCaller("system:serviceaccount:kube-system:generic-drainer") {
 		t.Errorf("isVPAUpdaterCaller returned true for generic-drainer, want false")
 	}

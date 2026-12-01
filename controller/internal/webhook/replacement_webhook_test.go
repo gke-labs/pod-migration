@@ -2013,24 +2013,26 @@ func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
 		t.Errorf("Handle failed to restore container resources on warm replacement; patches = %+v", resp.Patches)
 	}
 
-	// Edge case: PMJ in Failed phase (cold replacement) must NOT restore origin resources (#332)
-	coldNamespace := "cold-ns"
-	pmjFailed := &pmv1alpha1.PodMigrationJob{
+	// Edge case: replacement matching an active PMJ that has not yet completed a snapshot
+	// (e.g. Snapshotting with an empty SnapshotRef) must be gated and assigned to the PMJ,
+	// but must NOT restore origin resources (#332 item 1).
+	snapshottingNamespace := "snap-ns"
+	pmjSnapshotting := &pmv1alpha1.PodMigrationJob{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pmj-failed",
-			Namespace: coldNamespace,
+			Name:      "pmj-snapshotting",
+			Namespace: snapshottingNamespace,
 			Labels: map[string]string{
-				util.LabelParentName: "web-rs-cold",
+				util.LabelParentName: "web-rs-snap",
 				util.LabelParentKind: "ReplicaSet",
-				util.LabelParentUID:  "rs-uid-cold",
+				util.LabelParentUID:  "rs-uid-snap",
 			},
 		},
 		Spec: pmv1alpha1.PodMigrationJobSpec{
-			PodRef: corev1.LocalObjectReference{Name: "origin-pod-cold"},
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod-snap"},
 		},
 		Status: pmv1alpha1.PodMigrationJobStatus{
-			Phase:       pmv1alpha1.PodMigrationJobPhaseFailed,
-			SnapshotRef: "snapshot-failed",
+			Phase:       pmv1alpha1.PodMigrationJobPhaseSnapshotting,
+			SnapshotRef: "", // Empty: snapshot not yet completed
 			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
 				{
 					Name: "app",
@@ -2045,41 +2047,52 @@ func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
 			},
 		},
 	}
-	rsCold := &appsv1.ReplicaSet{
+	rsSnap := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "web-rs-cold",
-			Namespace: coldNamespace,
-			UID:       "rs-uid-cold",
+			Name:      "web-rs-snap",
+			Namespace: snapshottingNamespace,
+			UID:       "rs-uid-snap",
 		},
 	}
-	_ = fakeClient.Create(context.Background(), pmjFailed)
-	_ = fakeClient.Create(context.Background(), rsCold)
+	_ = fakeClient.Create(context.Background(), pmjSnapshotting)
+	_ = fakeClient.Create(context.Background(), rsSnap)
 
-	coldPod := replacementPod.DeepCopy()
-	coldPod.Namespace = coldNamespace
-	coldPod.Name = "web-rs-cold-repl"
-	coldPod.OwnerReferences[0].Name = "web-rs-cold"
-	coldPod.OwnerReferences[0].UID = "rs-uid-cold"
-	coldBytes, _ := json.Marshal(coldPod)
+	snapPod := replacementPod.DeepCopy()
+	snapPod.Namespace = snapshottingNamespace
+	snapPod.Name = "web-rs-snap-repl"
+	snapPod.OwnerReferences[0].Name = "web-rs-snap"
+	snapPod.OwnerReferences[0].UID = "rs-uid-snap"
+	snapBytes, _ := json.Marshal(snapPod)
 
-	reqCold := admission.Request{
+	reqSnap := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
-			UID:       types.UID("adm-cold-uid"),
-			Namespace: coldNamespace,
-			Name:      "web-rs-cold-repl",
+			UID:       types.UID("adm-snap-uid"),
+			Namespace: snapshottingNamespace,
+			Name:      "web-rs-snap-repl",
 			Operation: admissionv1.Create,
 			Object: runtime.RawExtension{
-				Raw: coldBytes,
+				Raw: snapBytes,
 			},
 		},
 	}
-	respCold := injector.Handle(context.Background(), reqCold)
-	if !respCold.Allowed {
-		t.Fatalf("Handle rejected cold admission: %v", respCold.Result)
+	respSnap := injector.Handle(context.Background(), reqSnap)
+	if !respSnap.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respSnap.Result)
 	}
-	for _, p := range respCold.Patches {
-		if strings.Contains(p.Path, "/spec/containers/0/resources") {
-			t.Errorf("Cold replacement unexpectedly received resource mutation patch: %+v", p)
+
+	var assignedToPMJ, hasGate bool
+	for _, p := range respSnap.Patches {
+		if strings.Contains(p.Path, "/metadata/annotations") && strings.Contains(fmt.Sprintf("%v", p.Value), "pmj-snapshotting") {
+			assignedToPMJ = true
 		}
+		if strings.Contains(p.Path, "/spec/schedulingGates") {
+			hasGate = true
+		}
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			t.Errorf("Early replacement without SnapshotRef unexpectedly received resource restoration patch: %+v", p)
+		}
+	}
+	if !assignedToPMJ || !hasGate {
+		t.Errorf("Expected replacement to be assigned to PMJ and gated, got patches: %+v", respSnap.Patches)
 	}
 }

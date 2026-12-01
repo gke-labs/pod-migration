@@ -87,25 +87,29 @@ func (r *PodMigrationJobReconciler) recordSourcePodResources(job *pmv1alpha1.Pod
 		req := corev1.ResourceList{}
 		lim := corev1.ResourceList{}
 
-		if cs, ok := statusByName[c.Name]; ok {
-			if cs.Resources != nil {
-				if len(cs.Resources.Requests) > 0 {
-					req = cs.Resources.Requests.DeepCopy()
-				}
-				if len(cs.Resources.Limits) > 0 {
-					lim = cs.Resources.Limits.DeepCopy()
-				}
-			}
-			if len(req) == 0 && len(cs.AllocatedResources) > 0 {
-				req = cs.AllocatedResources.DeepCopy()
-			}
-		}
-
-		if len(req) == 0 && len(c.Resources.Requests) > 0 {
+		if c.Resources.Requests != nil {
 			req = c.Resources.Requests.DeepCopy()
 		}
-		if len(lim) == 0 && len(c.Resources.Limits) > 0 {
+		if c.Resources.Limits != nil {
 			lim = c.Resources.Limits.DeepCopy()
+		}
+
+		if cs, ok := statusByName[c.Name]; ok {
+			if cs.Resources != nil {
+				for k, v := range cs.Resources.Requests {
+					req[k] = v.DeepCopy()
+				}
+				for k, v := range cs.Resources.Limits {
+					lim[k] = v.DeepCopy()
+				}
+			}
+			if len(cs.AllocatedResources) > 0 {
+				for k, v := range cs.AllocatedResources {
+					if _, hasStatus := cs.Resources.Requests[k]; !hasStatus {
+						req[k] = v.DeepCopy()
+					}
+				}
+			}
 		}
 
 		if len(req) > 0 || len(lim) > 0 {
