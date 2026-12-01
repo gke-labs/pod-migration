@@ -2078,3 +2078,279 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 		t.Errorf("isVPAUpdaterCaller returned false for system:vpa-updater, want true")
 	}
 }
+
+func TestHasDeferredOrInfeasibleUpsize(t *testing.T) {
+	podWith := func(mutate func(p *corev1.Pod)) *corev1.Pod {
+		p := &corev1.Pod{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name: "worker",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("500m"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: "worker",
+						Resources: &corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("500m"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		if mutate != nil {
+			mutate(p)
+		}
+		return p
+	}
+
+	// 1. No resize status/condition -> returns false
+	if hasDeferredOrInfeasibleUpsize(podWith(nil)) {
+		t.Errorf("expected pod without resize status/condition to return false")
+	}
+
+	// 2. Status.Resize == Infeasible with spec upsize -> returns true (#349)
+	pInfeasible := podWith(func(p *corev1.Pod) {
+		p.Status.Resize = corev1.PodResizeStatusInfeasible
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+	})
+	if !hasDeferredOrInfeasibleUpsize(pInfeasible) {
+		t.Errorf("expected Infeasible upsize to return true")
+	}
+
+	// 3. Condition PodResizePending with Reason: Deferred with spec upsize -> returns true
+	pDeferred := podWith(func(p *corev1.Pod) {
+		p.Status.Conditions = []corev1.PodCondition{
+			{Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: "Deferred"},
+		}
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
+	})
+	if !hasDeferredOrInfeasibleUpsize(pDeferred) {
+		t.Errorf("expected Deferred upsize to return true")
+	}
+
+	// 4. Infeasible but downscale (spec memory limit 1Gi < status 2Gi) -> returns false (#349 invariant 3)
+	pDown := podWith(func(p *corev1.Pod) {
+		p.Status.Resize = corev1.PodResizeStatusInfeasible
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("1Gi")
+	})
+	if hasDeferredOrInfeasibleUpsize(pDown) {
+		t.Errorf("expected Infeasible downscale to return false")
+	}
+
+	// 5. Infeasible upsize but container specifies RestartContainer -> returns false (#349 invariant 2)
+	pRestart := podWith(func(p *corev1.Pod) {
+		p.Status.Resize = corev1.PodResizeStatusInfeasible
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+		p.Spec.Containers[0].ResizePolicy = []corev1.ContainerResizePolicy{
+			{ResourceName: corev1.ResourceMemory, RestartPolicy: corev1.RestartContainer},
+		}
+	})
+	if hasDeferredOrInfeasibleUpsize(pRestart) {
+		t.Errorf("expected RestartContainer policy to return false")
+	}
+
+	// 6. Nil pod
+	if hasDeferredOrInfeasibleUpsize(nil) {
+		t.Errorf("nil pod should return false")
+	}
+}
+
+func TestEvictionGate_VPAUpdaterCaller_AllowsWarmRelocationForInfeasibleUpsize(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	podName := "infeasible-upsize-pod"
+	gvisorRuntime := "gvisor"
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: namespace,
+			UID:       types.UID("infeasible-pod-uid"),
+			Labels: map[string]string{
+				"app":                          "worker",
+				"pod-migration.gke.io/enabled": "true",
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorRuntime,
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			Resize: corev1.PodResizeStatusInfeasible,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "app",
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	psp := &unstructured.Unstructured{}
+	psp.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   "podsnapshot.gke.io",
+		Version: "v1",
+		Kind:    "PodSnapshotPolicy",
+	})
+	psp.SetName("test-psp")
+	psp.SetNamespace(namespace)
+	psp.Object["spec"] = map[string]interface{}{
+		"selector": map[string]interface{}{
+			"matchExpressions": []interface{}{
+				map[string]interface{}{
+					"key":      "pod-migration.gke.io/enabled",
+					"operator": "In",
+					"values":   []interface{}{"true"},
+				},
+			},
+		},
+		"triggerConfig": map[string]interface{}{
+			"type":           "manual",
+			"postCheckpoint": "stop",
+		},
+	}
+	psp.Object["status"] = map[string]interface{}{
+		"conditions": []interface{}{
+			map[string]interface{}{
+				"type":   "Ready",
+				"status": "True",
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, psp).Build()
+	recorder := record.NewFakeRecorder(10)
+	handler := &EvictionGate{
+		Client:            fakeClient,
+		APIReader:         fakeClient,
+		Recorder:          recorder,
+		VPAUpdaterCallers: []string{"system:serviceaccount:kube-system:vpa-updater"},
+		decoder:           admission.NewDecoder(scheme),
+	}
+
+	// 1. Caller is VPA updater, pod is on GKE Pod Snapshots with an Infeasible upsize:
+	// MUST NOT skip live migration; must deny with 429 and spawn PMJ to relocate to a larger node (#349).
+	resp := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        podName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+
+	if resp.Allowed {
+		t.Fatalf("Expected VPA eviction with Infeasible upsize on GKE Pod Snapshots to be denied (migrated warm), got allowed cold: %v", resp.Result.Message)
+	}
+	if resp.Result.Code != http.StatusTooManyRequests {
+		t.Errorf("Expected 429 TooManyRequests, got %d: %v", resp.Result.Code, resp.Result.Message)
+	}
+
+	// Verify PMJ was created
+	pmjList := &pmv1alpha1.PodMigrationJobList{}
+	if err := fakeClient.List(context.Background(), pmjList); err != nil {
+		t.Fatalf("Failed to list PMJs: %v", err)
+	}
+	if len(pmjList.Items) != 1 {
+		t.Fatalf("Expected 1 PMJ created for warm upsize relocation, got %d", len(pmjList.Items))
+	}
+
+	// 2. Contrast: If the resize was a downscale, it MUST be allowed cold (#349 invariant 3)
+	downscaledPod := pod.DeepCopy()
+	downscaledPod.Name = "downscaled-pod"
+	downscaledPod.UID = types.UID("downscaled-pod-uid")
+	downscaledPod.ResourceVersion = ""
+	downscaledPod.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("512Mi")
+	if err := fakeClient.Create(context.Background(), downscaledPod); err != nil {
+		t.Fatalf("create downscaled pod: %v", err)
+	}
+
+	respDown := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        downscaledPod.Name,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if !respDown.Allowed {
+		t.Fatalf("Expected downscaled VPA eviction to be allowed cold, got rejected: %v", respDown.Result)
+	}
+
+	// 3. Contrast: If the upsize specified RestartContainer, it MUST be allowed cold (#349 invariant 2)
+	restartPod := pod.DeepCopy()
+	restartPod.Name = "restart-policy-pod"
+	restartPod.UID = types.UID("restart-policy-pod-uid")
+	restartPod.ResourceVersion = ""
+	restartPod.Spec.Containers[0].ResizePolicy = []corev1.ContainerResizePolicy{
+		{ResourceName: corev1.ResourceMemory, RestartPolicy: corev1.RestartContainer},
+	}
+	if err := fakeClient.Create(context.Background(), restartPod); err != nil {
+		t.Fatalf("create restart policy pod: %v", err)
+	}
+
+	respRestart := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        restartPod.Name,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if !respRestart.Allowed {
+		t.Fatalf("Expected RestartContainer VPA eviction to be allowed cold, got rejected: %v", respRestart.Result)
+	}
+}

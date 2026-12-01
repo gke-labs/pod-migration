@@ -526,15 +526,15 @@ Because Pod probe specs are immutable after creation, any gated Pod that starts 
 - **Opt-out:** If a workload's readiness endpoint answers healthy before initialization completes and relies on `initialDelaySeconds` to hold traffic back during a cold start, set the Pod annotation `pod-migration.gke.io/preserve-readiness-delay: "true"` (exact `"true"`) or pass `--shorten-restored-readiness-delay=false` on the controller.
 - **Manifest recommendation:** Where you control the Pod manifest, prefer a short-period `startupProbe` with `readinessProbe.initialDelaySeconds: 0` instead of a long `initialDelaySeconds`, which speeds up both warm restores and cold starts without waiting on a long `periodSeconds` interval.
 
-#### Vertical Pod Autoscaler (VPA) & Rightsizing Guidance (#332)
+#### Vertical Pod Autoscaler (VPA) & Rightsizing Guidance (#332, #349)
 
 When running workloads under the Kubernetes **Vertical Pod Autoscaler (VPA)** alongside Live Pod Migration:
 
-1. **VPA Evictions Restart Cold with New Sizes**:
-   When VPA's updater evicts a pod to apply new resource recommendations, the eviction webhook matches the caller identity (`--vpa-updater-callers`) and skips live migration (`metrics.RecordMigrationSkipped("vpa_resize_eviction", ...)`), emitting a `MigrationSkippedVPAResize` warning event. The pod restarts cold under its owner controller, picking up VPA's updated resource recommendations and allowing container runtimes/frameworks (e.g. JVM heap sizing) to initialize cleanly.
+1. **VPA Evictions & Rightsizing**:
+   When VPA's updater evicts a pod to apply new resource recommendations, the eviction webhook matches the caller identity (`--vpa-updater-callers`). On GKE Pod Snapshots, when container sizes grow (such as an in-place resize that was `Deferred` or `Infeasible` on a capacity-constrained node) and no container specifies `resizePolicy: RestartContainer`, the controller orchestrates a warm live migration to a larger node that satisfies the expanded allocations (#349). Otherwise (for scale-downs, container restart policies, or non-GKE engines), the pod restarts cold under its owner controller (`metrics.RecordMigrationSkipped("vpa_resize_eviction", ...)`, warning event `MigrationSkippedVPAResize`) to pick up downscaled allocations and reinitialize runtimes cleanly.
 
-2. **Warm Moves Preserve Allocations**:
-   During infrastructure-driven warm moves (e.g. node drain or upgrade), the controller records origin container CPU and memory allocations at fence time and restores them onto the replacement pod at creation. This prevents VPA's mutating admission webhook from altering in-flight container resource sizes across a warm move. In-place resizes (`pods/resize`) attempted while a pod is fenced are rejected by the `pod-migration-reject-fenced-resize` admission policy until the migration concludes.
+2. **Warm Moves & VPA Recreate Coordination**:
+   During infrastructure-driven warm moves (e.g. node drain or upgrade), the controller records origin container CPU and memory allocations at fence time. On GKE Pod Snapshots, replacement pods whose container resource limits increased under VPA mutating admission preserve those expanded allocations and restore warm into the new sizes, eliminating double disruptions in VPA `Recreate` mode (#349). If limits shrank or specify `resizePolicy: RestartContainer`, origin allocations are restored onto the replacement to prevent guest OOM kills. In-place resizes (`pods/resize`) attempted while a pod is fenced are rejected by the `pod-migration-reject-fenced-resize` admission policy until the migration concludes.
 
 3. **Checkpoint Memory Headroom (#332 item 4)**:
    Taking a memory snapshot spikes container memory usage beyond quiescent working sets (flushing dirty pages, dumping execution buffers). If VPA rightsizing decays container memory limits down to resting working sets, subsequent live migration checkpoints risk hitting container memory limits and triggering an OOM kill. For workloads opted into live migration:

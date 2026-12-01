@@ -333,10 +333,23 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 		(pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseEvicting || pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseRestoring) &&
 		pmj.Status.SnapshotRef != "" &&
 		len(pmj.Status.OriginContainerResources) > 0 {
-		restoredResources = restoreOriginContainerResources(pod, pmj.Status.OriginContainerResources)
-		if restoredResources > 0 {
-			logger.Info("Preserved origin container resources from PodMigrationJob onto warm replacement pod",
-				"pmj", assignedPMJ, "containers", restoredResources)
+
+		isGKEEngine := false
+		if eng, ok := a.podEngine(ctx, pod); ok && eng.Name() == engine.GKEPodSnapshotsName {
+			isGKEEngine = true
+		} else if pmj.Annotations != nil && pmj.Annotations[engine.AnnotationEngine] == engine.GKEPodSnapshotsName {
+			isGKEEngine = true
+		}
+
+		if isGKEEngine && canAdoptVPAUpsize(pod, pmj.Status.OriginContainerResources) {
+			logger.Info("Preserving VPA upsized container resources on warm replacement pod",
+				"pmj", assignedPMJ)
+		} else {
+			restoredResources = restoreOriginContainerResources(pod, pmj.Status.OriginContainerResources)
+			if restoredResources > 0 {
+				logger.Info("Preserved origin container resources from PodMigrationJob onto warm replacement pod",
+					"pmj", assignedPMJ, "containers", restoredResources)
+			}
 		}
 	}
 
@@ -367,6 +380,108 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 	}
 
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
+}
+
+// canAdoptVPAUpsize reports whether a warm replacement pod on GKE Pod Snapshots
+// can adopt VPA's new recommended resource sizes instead of being pinned to
+// origin allocations (#349).
+//
+// Invariants:
+// 1. No container in the pod may specify resizePolicy: RestartContainer for CPU or Memory.
+// 2. Across all containers matching an origin record:
+//   - Memory limit is at least the origin recorded memory limit (and at least origin request).
+//   - CPU limit is at least the origin recorded CPU limit (and at least origin request).
+//   - Neither memory nor CPU request has decreased below origin request.
+//
+// 3. At least one resource limit or request grew across the containers.
+func canAdoptVPAUpsize(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) bool {
+	if pod == nil || len(originResources) == 0 {
+		return false
+	}
+
+	// 1. Invariant: no container may specify resizePolicy: RestartContainer.
+	for _, c := range pod.Spec.Containers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+
+	byName := make(map[string]pmv1alpha1.ContainerResourceRecord, len(originResources))
+	for _, rec := range originResources {
+		byName[rec.Name] = rec
+	}
+
+	hasGrowth := false
+
+	for _, c := range pod.Spec.Containers {
+		rec, ok := byName[c.Name]
+		if !ok {
+			continue
+		}
+
+		// Check Memory Limit:
+		if origLim, exists := rec.Limits[corev1.ResourceMemory]; exists && !origLim.IsZero() {
+			newLim, hasNewLim := c.Resources.Limits[corev1.ResourceMemory]
+			if !hasNewLim || newLim.Cmp(origLim) < 0 {
+				return false // memory limit shrank or was omitted
+			}
+			if newLim.Cmp(origLim) > 0 {
+				hasGrowth = true
+			}
+		}
+		// Check that new Memory limit/request is at least origin request:
+		if origReq, exists := rec.Requests[corev1.ResourceMemory]; exists && !origReq.IsZero() {
+			if newLim, hasNewLim := c.Resources.Limits[corev1.ResourceMemory]; hasNewLim && newLim.Cmp(origReq) < 0 {
+				return false
+			}
+			newReq, hasNewReq := c.Resources.Requests[corev1.ResourceMemory]
+			if hasNewReq {
+				if newReq.Cmp(origReq) < 0 {
+					return false // memory request shrank
+				}
+				if newReq.Cmp(origReq) > 0 {
+					hasGrowth = true
+				}
+			}
+		}
+
+		// Check CPU Limit:
+		if origLim, exists := rec.Limits[corev1.ResourceCPU]; exists && !origLim.IsZero() {
+			newLim, hasNewLim := c.Resources.Limits[corev1.ResourceCPU]
+			if !hasNewLim || newLim.Cmp(origLim) < 0 {
+				return false // cpu limit shrank or was omitted
+			}
+			if newLim.Cmp(origLim) > 0 {
+				hasGrowth = true
+			}
+		}
+		// Check that new CPU limit/request is at least origin request:
+		if origReq, exists := rec.Requests[corev1.ResourceCPU]; exists && !origReq.IsZero() {
+			if newLim, hasNewLim := c.Resources.Limits[corev1.ResourceCPU]; hasNewLim && newLim.Cmp(origReq) < 0 {
+				return false
+			}
+			newReq, hasNewReq := c.Resources.Requests[corev1.ResourceCPU]
+			if hasNewReq {
+				if newReq.Cmp(origReq) < 0 {
+					return false // cpu request shrank
+				}
+				if newReq.Cmp(origReq) > 0 {
+					hasGrowth = true
+				}
+			}
+		}
+	}
+
+	return hasGrowth
 }
 
 // resourceListsEqual compares two ResourceLists by quantity value (.Cmp) rather than reflect.DeepEqual (#332).

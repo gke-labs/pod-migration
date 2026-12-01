@@ -2179,3 +2179,330 @@ func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
 		t.Errorf("Expected replacement to be assigned to PMJ and gated, got patches: %+v", respEvict.Patches)
 	}
 }
+
+func TestCanAdoptVPAUpsize(t *testing.T) {
+	originRecs := []pmv1alpha1.ContainerResourceRecord{
+		{
+			Name: "worker",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+			},
+		},
+	}
+
+	podWith := func(mutate func(p *corev1.Pod)) *corev1.Pod {
+		p := &corev1.Pod{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name: "worker",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("500m"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		if mutate != nil {
+			mutate(p)
+		}
+		return p
+	}
+
+	// 1. Equal resources (no growth) -> returns false (keep origin resources)
+	if canAdoptVPAUpsize(podWith(nil), originRecs) {
+		t.Errorf("expected equal resources to return false (no growth)")
+	}
+
+	// 2. Pure upsize: memory limit 2Gi -> 4Gi, cpu limit 1 -> 2 -> returns true (#349)
+	pGrow := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
+	})
+	if !canAdoptVPAUpsize(pGrow, originRecs) {
+		t.Errorf("expected pure upsize to return true")
+	}
+
+	// 3. Memory limit grows, CPU unchanged -> returns true
+	pMemGrow := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+	})
+	if !canAdoptVPAUpsize(pMemGrow, originRecs) {
+		t.Errorf("expected memory-only upsize to return true")
+	}
+
+	// 4. Memory limit shrinks (2Gi -> 1500Mi) -> returns false (must restore origin to prevent OOM)
+	pMemShrink := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("1500Mi")
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
+	})
+	if canAdoptVPAUpsize(pMemShrink, originRecs) {
+		t.Errorf("expected memory downscale to return false")
+	}
+
+	// 5. CPU limit shrinks (1 -> 500m) -> returns false
+	pCPUShrink := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("500m")
+	})
+	if canAdoptVPAUpsize(pCPUShrink, originRecs) {
+		t.Errorf("expected CPU downscale to return false")
+	}
+
+	// 6. Memory request shrinks (1Gi -> 512Mi) -> returns false
+	pReqShrink := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("512Mi")
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+	})
+	if canAdoptVPAUpsize(pReqShrink, originRecs) {
+		t.Errorf("expected memory request shrink to return false")
+	}
+
+	// 7. RestartContainer policy on memory -> returns false (#349 invariant 2)
+	pRestartMem := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+		p.Spec.Containers[0].ResizePolicy = []corev1.ContainerResizePolicy{
+			{ResourceName: corev1.ResourceMemory, RestartPolicy: corev1.RestartContainer},
+		}
+	})
+	if canAdoptVPAUpsize(pRestartMem, originRecs) {
+		t.Errorf("expected resizePolicy RestartContainer on memory to return false")
+	}
+
+	// 8. RestartContainer policy on CPU -> returns false (#349 invariant 2)
+	pRestartCPU := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
+		p.Spec.Containers[0].ResizePolicy = []corev1.ContainerResizePolicy{
+			{ResourceName: corev1.ResourceCPU, RestartPolicy: corev1.RestartContainer},
+		}
+	})
+	if canAdoptVPAUpsize(pRestartCPU, originRecs) {
+		t.Errorf("expected resizePolicy RestartContainer on CPU to return false")
+	}
+
+	// 9. RestartContainer on init container -> returns false
+	pRestartInit := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+		p.Spec.InitContainers = []corev1.Container{
+			{
+				Name: "init-db",
+				ResizePolicy: []corev1.ContainerResizePolicy{
+					{ResourceName: corev1.ResourceMemory, RestartPolicy: corev1.RestartContainer},
+				},
+			},
+		}
+	})
+	if canAdoptVPAUpsize(pRestartInit, originRecs) {
+		t.Errorf("expected resizePolicy RestartContainer on init container to return false")
+	}
+
+	// 10. Nil / empty checks
+	if canAdoptVPAUpsize(nil, originRecs) {
+		t.Errorf("nil pod should return false")
+	}
+	if canAdoptVPAUpsize(pGrow, nil) {
+		t.Errorf("nil originRecs should return false")
+	}
+}
+
+func TestPodGateInjector_Handle_PreservesVPAUpsizedResources(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	pmjName := "pmj-gvisor-warm-vpa"
+	gvisorRuntime := "gvisor"
+
+	pmj := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pmjName,
+			Namespace: namespace,
+			Annotations: map[string]string{
+				engine.AnnotationEngine: engine.GKEPodSnapshotsName,
+			},
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-123",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseRestoring,
+			SnapshotRef: "snapshot-123",
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+
+	isController := true
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs",
+			Namespace: namespace,
+			UID:       "rs-uid-123",
+		},
+	}
+
+	// Replacement pod with VPA-upsized specs (1 CPU, 2Gi req, 4Gi limit)
+	upsizedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-repl",
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app":                          "web",
+				"pod-migration.gke.io/enabled": "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "web-rs",
+					UID:        "rs-uid-123",
+					Controller: &isController,
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorRuntime,
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "web:latest",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&pmv1alpha1.PodMigrationJob{}, util.PMJParentKeyIndexKey, util.PMJParentKeyIndexValue).
+		WithIndex(&corev1.Pod{}, util.PodAssignedPMJIndexKey, util.PodAssignedPMJIndexValue).
+		WithObjects(pmj, rs).
+		Build()
+	injector := &PodGateInjector{
+		Client:    fakeClient,
+		APIReader: fakeClient,
+		decoder:   admission.NewDecoder(scheme),
+	}
+
+	podBytes, err := json.Marshal(upsizedPod)
+	if err != nil {
+		t.Fatalf("failed to marshal upsized pod: %v", err)
+	}
+
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-req-uid"),
+			Namespace: namespace,
+			Name:      "web-rs-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: podBytes,
+			},
+		},
+	}
+
+	resp := injector.Handle(context.Background(), req)
+	if !resp.Allowed {
+		t.Fatalf("Handle rejected admission: %v", resp.Result)
+	}
+
+	// 1. Invariant: replacement MUST NOT receive patches reverting resources to old sizes (#349)
+	for _, p := range resp.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			t.Errorf("Expected upsized replacement to keep new sizes, but got resource patch: %+v", p)
+		}
+	}
+
+	// 2. But scheduling gate and PMJ assignment must still be stamped
+	var assigned, hasGate bool
+	for _, p := range resp.Patches {
+		if strings.Contains(p.Path, "/metadata/annotations") && strings.Contains(fmt.Sprintf("%v", p.Value), pmjName) {
+			assigned = true
+		}
+		if strings.Contains(p.Path, "/spec/schedulingGates") {
+			hasGate = true
+		}
+	}
+	if !assigned || !hasGate {
+		t.Errorf("Expected replacement to be assigned and gated; patches = %+v", resp.Patches)
+	}
+
+	// 3. Contrast: Downscaled replacement DOES get reverted to origin resources (#349 invariant 3)
+	downscaledPod := upsizedPod.DeepCopy()
+	downscaledPod.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("512Mi")
+	downBytes, _ := json.Marshal(downscaledPod)
+	reqDown := req
+	reqDown.Object.Raw = downBytes
+	respDown := injector.Handle(context.Background(), reqDown)
+	if !respDown.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respDown.Result)
+	}
+	var revertedMem bool
+	for _, p := range respDown.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") && strings.Contains(fmt.Sprintf("%v", p.Value), "2Gi") {
+			revertedMem = true
+		}
+	}
+	if !revertedMem {
+		t.Errorf("Expected downscaled replacement to be reverted to origin sizes (2Gi limit), but got patches: %+v", respDown.Patches)
+	}
+
+	// 4. Contrast: Replacement with RestartContainer DOES get reverted to origin resources (#349 invariant 2)
+	restartPod := upsizedPod.DeepCopy()
+	restartPod.Spec.Containers[0].ResizePolicy = []corev1.ContainerResizePolicy{
+		{ResourceName: corev1.ResourceMemory, RestartPolicy: corev1.RestartContainer},
+	}
+	restartBytes, _ := json.Marshal(restartPod)
+	reqRestart := req
+	reqRestart.Object.Raw = restartBytes
+	respRestart := injector.Handle(context.Background(), reqRestart)
+	if !respRestart.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respRestart.Result)
+	}
+	var revertedRestartMem bool
+	for _, p := range respRestart.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") && strings.Contains(fmt.Sprintf("%v", p.Value), "2Gi") {
+			revertedRestartMem = true
+		}
+	}
+	if !revertedRestartMem {
+		t.Errorf("Expected RestartContainer replacement to be reverted to origin sizes (2Gi limit), but got patches: %+v", respRestart.Patches)
+	}
+}

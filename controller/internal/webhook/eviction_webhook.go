@@ -284,22 +284,6 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		return admission.Allowed("skipping migration: pod readiness gates not satisfied")
 	}
 
-	// Allow evictions from VPA updater callers to proceed cold without creating a
-	// PodMigrationJob (#332). A warm move would preserve the old container sizes,
-	// causing VPA to repeatedly re-evict the pod.
-	// Placed after the existing-job and restoring-job checks so a VPA eviction cannot
-	// cut into an active migration or gate a replacement mid-flight.
-	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
-		logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
-			"caller", req.UserInfo.Username, "pod", req.Name)
-		metrics.RecordMigrationSkipped("vpa_resize_eviction", engineNameForPod())
-		if a.Recorder != nil {
-			a.Recorder.Eventf(pod, corev1.EventTypeWarning, "MigrationSkippedVPAResize",
-				"Eviction requested by VPA updater caller %s; allowing cold eviction with new resource sizes", req.UserInfo.Username)
-		}
-		return admission.Allowed("skipping migration: eviction requested by VPA updater")
-	}
-
 	// Pick the snapshot engine for the pod: the one its runtime class routes
 	// to, through the namespace's PodMigration or the controller's routes.
 	// This comes after the job checks above, which answer for a job in
@@ -315,6 +299,28 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		logger.Info("No snapshot engine serves the pod's runtime class, allowing eviction immediately", "runtimeClass", runtimeClass)
 		metrics.RecordMigrationSkipped("unsupported_runtime", "none")
 		return admission.Allowed(fmt.Sprintf("No snapshot engine serves runtime class %s, skipping migration", runtimeClass))
+	}
+
+	// Allow evictions from VPA updater callers to proceed cold without creating a
+	// PodMigrationJob (#332), UNLESS the pod is on GKE Pod Snapshots and has a deferred
+	// or infeasible in-place upsize that can be relocated warm to a larger node (#349).
+	// Placed after the existing-job and restoring-job checks so a VPA eviction cannot
+	// cut into an active migration or gate a replacement mid-flight.
+	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
+		_, isGKE := eng.(*engine.GKEPodSnapshots)
+		if isGKE && hasDeferredOrInfeasibleUpsize(pod) {
+			logger.Info("Eviction requested by VPA updater with deferred/infeasible upsize on GKE Pod Snapshots; allowing live migration to larger node",
+				"caller", req.UserInfo.Username, "pod", req.Name)
+		} else {
+			logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
+				"caller", req.UserInfo.Username, "pod", req.Name)
+			metrics.RecordMigrationSkipped("vpa_resize_eviction", engineNameForPod())
+			if a.Recorder != nil {
+				a.Recorder.Eventf(pod, corev1.EventTypeWarning, "MigrationSkippedVPAResize",
+					"Eviction requested by VPA updater caller %s; allowing cold eviction with new resource sizes", req.UserInfo.Username)
+			}
+			return admission.Allowed("skipping migration: eviction requested by VPA updater")
+		}
 	}
 	var sourceNode *corev1.Node
 	if _, isGKE := eng.(*engine.GKEPodSnapshots); !isGKE && pod.Spec.NodeName != "" {
@@ -596,6 +602,104 @@ func (a *EvictionGate) apiReader() client.Reader {
 func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 	a.decoder = d
 	return nil
+}
+
+// hasDeferredOrInfeasibleUpsize reports whether pod has an accepted in-place resize
+// that is Deferred or Infeasible, where all changed resources are upsizes (>= allocated)
+// and no container specifies resizePolicy: RestartContainer (#349).
+func hasDeferredOrInfeasibleUpsize(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+
+	// 1. Invariant: no container may specify resizePolicy: RestartContainer.
+	for _, c := range pod.Spec.Containers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+
+	// 2. Check for Deferred or Infeasible status/condition.
+	isDeferredOrInfeasible := false
+	if pod.Status.Resize == corev1.PodResizeStatusDeferred || pod.Status.Resize == corev1.PodResizeStatusInfeasible {
+		isDeferredOrInfeasible = true
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodResizePending && cond.Status == corev1.ConditionTrue {
+			if cond.Reason == "Infeasible" || cond.Reason == "Deferred" {
+				isDeferredOrInfeasible = true
+			}
+		}
+	}
+	if !isDeferredOrInfeasible {
+		return false
+	}
+
+	// 3. Verify that spec is an upsize compared to status allocations (no downscales).
+	statusByName := make(map[string]corev1.ContainerStatus, len(pod.Status.ContainerStatuses))
+	for _, cs := range pod.Status.ContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+
+	hasGrowth := false
+	for _, c := range pod.Spec.Containers {
+		cs, ok := statusByName[c.Name]
+		if !ok || cs.Resources == nil {
+			continue
+		}
+		// Check Memory Limit:
+		if curLim, ok := cs.Resources.Limits[corev1.ResourceMemory]; ok && !curLim.IsZero() {
+			specLim, hasSpecLim := c.Resources.Limits[corev1.ResourceMemory]
+			if !hasSpecLim || specLim.Cmp(curLim) < 0 {
+				return false // memory limit removed or shrank
+			}
+			if specLim.Cmp(curLim) > 0 {
+				hasGrowth = true
+			}
+		}
+		// Check Memory Request:
+		if curReq, ok := cs.Resources.Requests[corev1.ResourceMemory]; ok && !curReq.IsZero() {
+			specReq, hasSpecReq := c.Resources.Requests[corev1.ResourceMemory]
+			if !hasSpecReq || specReq.Cmp(curReq) < 0 {
+				return false // memory request shrank
+			}
+			if specReq.Cmp(curReq) > 0 {
+				hasGrowth = true
+			}
+		}
+
+		// Check CPU Limit:
+		if curLim, ok := cs.Resources.Limits[corev1.ResourceCPU]; ok && !curLim.IsZero() {
+			specLim, hasSpecLim := c.Resources.Limits[corev1.ResourceCPU]
+			if !hasSpecLim || specLim.Cmp(curLim) < 0 {
+				return false // cpu limit removed or shrank
+			}
+			if specLim.Cmp(curLim) > 0 {
+				hasGrowth = true
+			}
+		}
+		// Check CPU Request:
+		if curReq, ok := cs.Resources.Requests[corev1.ResourceCPU]; ok && !curReq.IsZero() {
+			specReq, hasSpecReq := c.Resources.Requests[corev1.ResourceCPU]
+			if !hasSpecReq || specReq.Cmp(curReq) < 0 {
+				return false // cpu request shrank
+			}
+			if specReq.Cmp(curReq) > 0 {
+				hasGrowth = true
+			}
+		}
+	}
+
+	return hasGrowth
 }
 
 // SetupEvictionWebhookWithManager registers the webhook on the manager.
