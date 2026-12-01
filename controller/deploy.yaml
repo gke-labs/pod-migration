@@ -622,11 +622,6 @@ spec:
         operations: ["UPDATE"]
         resources: ["pods/resize"]
         scope: Namespaced
-      - apiGroups: [""]
-        apiVersions: ["v1"]
-        operations: ["UPDATE"]
-        resources: ["pods"]
-        scope: Namespaced
     namespaceSelector:
       matchLabels:
         pod-migration.gke.io/managed: "true"
@@ -637,13 +632,11 @@ spec:
             - pod-migration-system
             - kube-system
   matchConditions:
-    - name: pod-is-fenced-and-resize-attempted
+    - name: pod-is-fenced
       expression: >-
         has(oldObject.metadata.labels) &&
         'pod-migration.gke.io/fenced' in oldObject.metadata.labels &&
-        oldObject.metadata.labels['pod-migration.gke.io/fenced'] == 'true' &&
-        (request.subResource == 'resize' ||
-         object.spec.containers.exists(i, object.spec.containers[i].resources != oldObject.spec.containers[i].resources))
+        oldObject.metadata.labels['pod-migration.gke.io/fenced'] == 'true'
   validations:
     - expression: "false"
       message: "in-place resize cannot be applied while pod migration is in progress (pod is fenced)"

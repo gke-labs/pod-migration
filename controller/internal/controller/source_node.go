@@ -64,19 +64,50 @@ func (r *PodMigrationJobReconciler) recordSourceNode(ctx context.Context, job *p
 }
 
 // recordSourcePodResources records in job's status the container resource requests
-// and limits of originPod (#332). When Vertical Pod Autoscaler (VPA) is active on
-// the workload, its mutating admission webhook sizes new replacement pods from its
-// current recommendation on CREATE. Recording the origin container resources allows
-// the replacement webhook to preserve the exact sizes the source pod ran with,
-// ensuring warm restores do not fail under lower memory limits or diverge from checkpoint state.
+// and limits of originPod at fence time (#332). Resizes are allowed while a job
+// waits in Pending; capturing resources at fence time from status.containerStatuses[].resources
+// ensures the recorded sizes reflect the enacted allocations at checkpoint time,
+// preventing stale pre-resize records from pinning warm replacements to obsolete sizes.
 func (r *PodMigrationJobReconciler) recordSourcePodResources(job *pmv1alpha1.PodMigrationJob, originPod *corev1.Pod) {
 	if originPod == nil || len(job.Status.OriginContainerResources) > 0 {
 		return
 	}
+
+	statusByName := make(map[string]corev1.ContainerStatus, len(originPod.Status.ContainerStatuses)+len(originPod.Status.InitContainerStatuses))
+	for _, cs := range originPod.Status.ContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+	for _, cs := range originPod.Status.InitContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+
 	var records []pmv1alpha1.ContainerResourceRecord
-	for _, c := range originPod.Spec.Containers {
-		req := c.Resources.Requests.DeepCopy()
-		lim := c.Resources.Limits.DeepCopy()
+
+	recordContainer := func(c corev1.Container) {
+		req := corev1.ResourceList{}
+		lim := corev1.ResourceList{}
+
+		if cs, ok := statusByName[c.Name]; ok {
+			if cs.Resources != nil {
+				if len(cs.Resources.Requests) > 0 {
+					req = cs.Resources.Requests.DeepCopy()
+				}
+				if len(cs.Resources.Limits) > 0 {
+					lim = cs.Resources.Limits.DeepCopy()
+				}
+			}
+			if len(req) == 0 && len(cs.AllocatedResources) > 0 {
+				req = cs.AllocatedResources.DeepCopy()
+			}
+		}
+
+		if len(req) == 0 && len(c.Resources.Requests) > 0 {
+			req = c.Resources.Requests.DeepCopy()
+		}
+		if len(lim) == 0 && len(c.Resources.Limits) > 0 {
+			lim = c.Resources.Limits.DeepCopy()
+		}
+
 		if len(req) > 0 || len(lim) > 0 {
 			records = append(records, pmv1alpha1.ContainerResourceRecord{
 				Name:     c.Name,
@@ -85,6 +116,26 @@ func (r *PodMigrationJobReconciler) recordSourcePodResources(job *pmv1alpha1.Pod
 			})
 		}
 	}
+
+	for _, c := range originPod.Spec.Containers {
+		recordContainer(c)
+	}
+	for _, c := range originPod.Spec.InitContainers {
+		recordContainer(c)
+	}
+
+	if originPod.Spec.Resources != nil {
+		req := originPod.Spec.Resources.Requests.DeepCopy()
+		lim := originPod.Spec.Resources.Limits.DeepCopy()
+		if len(req) > 0 || len(lim) > 0 {
+			records = append(records, pmv1alpha1.ContainerResourceRecord{
+				Name:     "",
+				Requests: req,
+				Limits:   lim,
+			})
+		}
+	}
+
 	if len(records) > 0 {
 		job.Status.OriginContainerResources = records
 	}

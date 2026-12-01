@@ -299,6 +299,12 @@ func (r *PodMigrationJobReconciler) fenceSource(ctx context.Context, job, origJo
 		return err
 	}
 
+	// Record origin container resources at fence time (#332).
+	// In-place resizes are permitted while waiting in Pending; only once fenced
+	// are in-place resizes rejected by admission policy. Recording at fence time
+	// captures enacted allocations from status.containerStatuses[].resources at checkpoint time.
+	r.recordSourcePodResources(job, pod)
+
 	if !meta.IsStatusConditionTrue(job.Status.Conditions, ConditionSourceFenced) {
 		now := metav1.Now()
 		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
@@ -311,6 +317,11 @@ func (r *PodMigrationJobReconciler) fenceSource(ctx context.Context, job, origJo
 		if job.Status.TrafficStoppedTime == nil {
 			job.Status.TrafficStoppedTime = &now
 		}
+		if err := r.patchStatus(ctx, job, origJob); err != nil {
+			return err
+		}
+		*origJob = *job.DeepCopy()
+	} else if len(job.Status.OriginContainerResources) > 0 && len(origJob.Status.OriginContainerResources) == 0 {
 		if err := r.patchStatus(ctx, job, origJob); err != nil {
 			return err
 		}

@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -369,6 +370,56 @@ func TestFenceSource_FencesBeforeTheTrigger(t *testing.T) {
 		if strings.HasPrefix(w, "pod ") {
 			t.Errorf("second pass wrote %q to the source; the fence should be done", w)
 		}
+	}
+}
+
+// TestFenceSource_RecordsOriginContainerResourcesAtFenceTime verifies that
+// fenceSource records OriginContainerResources on job.Status from status.containerStatuses[].resources
+// before triggering the checkpoint (#332). Dropping this call leaves OriginContainerResources unrecorded.
+func TestFenceSource_RecordsOriginContainerResourcesAtFenceTime(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("250m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	}
+	// Status reflects in-place resize enacted by VPA / kubelet
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("750m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
+		},
+	}
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+	f.provider.onEnsure = func() {
+		job := f.job(t)
+		if len(job.Status.OriginContainerResources) != 1 {
+			t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+		}
+		rec := job.Status.OriginContainerResources[0]
+		if rec.Name != "app" {
+			t.Errorf("record.Name = %q, want 'app'", rec.Name)
+		}
+		if rec.Requests[corev1.ResourceCPU] != resource.MustParse("750m") {
+			t.Errorf("record.Requests[cpu] = %v, want 750m", rec.Requests[corev1.ResourceCPU])
+		}
+		if rec.Requests[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+			t.Errorf("record.Requests[memory] = %v, want 2Gi", rec.Requests[corev1.ResourceMemory])
+		}
+		if rec.Limits[corev1.ResourceMemory] != resource.MustParse("4Gi") {
+			t.Errorf("record.Limits[memory] = %v, want 4Gi", rec.Limits[corev1.ResourceMemory])
+		}
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1", f.provider.ensureCalls)
 	}
 }
 

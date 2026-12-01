@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -1826,11 +1827,259 @@ func TestRestoreOriginContainerResources(t *testing.T) {
 		t.Errorf("second restore call returned %d, want 0", second)
 	}
 
+	// Semantic equality check: 1024Mi == 1Gi, 500m == 0.5; .Cmp equality reports no change (#332)
+	podEquiv := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("0.5"),
+							corev1.ResourceMemory: resource.MustParse("1024Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("2048Mi"),
+						},
+					},
+				},
+				{
+					Name: "sidecar",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+	}
+	if equivRestored := restoreOriginContainerResources(podEquiv, originRecs); equivRestored != 0 {
+		t.Errorf("restoreOriginContainerResources returned %d for semantically equal quantities, want 0", equivRestored)
+	}
+
 	// Nil / empty checks
 	if restoreOriginContainerResources(nil, originRecs) != 0 {
 		t.Errorf("nil pod should return 0")
 	}
 	if restoreOriginContainerResources(pod, nil) != 0 {
 		t.Errorf("nil originRecs should return 0")
+	}
+}
+
+// TestPodGateInjector_Handle_RestoresOriginContainerResources tests the Handle wiring (#332 item 5):
+// when a replacement pod is admitted with an assigned PMJ in Restoring phase carrying OriginContainerResources,
+// Handle must generate patches restoring the origin resources. When the PMJ is Failed or lacks a snapshot ref,
+// it must NOT restore old resources, allowing the replacement to run with its newly recommended sizes.
+func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	pmjName := "pmj-warm-restore"
+
+	pmj := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pmjName,
+			Namespace: namespace,
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-123",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseRestoring,
+			SnapshotRef: "snapshot-123",
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+
+	// Workload owner (ReplicaSet)
+	isController := true
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs",
+			Namespace: namespace,
+			UID:       "rs-uid-123",
+		},
+	}
+
+	// Replacement pod with VPA-downsized specs (100m / 256Mi)
+	replacementPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-repl",
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app":                          "web",
+				"pod-migration.gke.io/enabled": "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "web-rs",
+					UID:        "rs-uid-123",
+					Controller: &isController,
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "web:latest",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&pmv1alpha1.PodMigrationJob{}, util.PMJParentKeyIndexKey, util.PMJParentKeyIndexValue).
+		WithIndex(&corev1.Pod{}, util.PodAssignedPMJIndexKey, util.PodAssignedPMJIndexValue).
+		WithObjects(pmj, rs).
+		Build()
+	injector := &PodGateInjector{
+		Client:    fakeClient,
+		APIReader: fakeClient,
+		decoder:   admission.NewDecoder(scheme),
+	}
+
+	podBytes, err := json.Marshal(replacementPod)
+	if err != nil {
+		t.Fatalf("failed to marshal replacement pod: %v", err)
+	}
+
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-req-uid"),
+			Namespace: namespace,
+			Name:      "web-rs-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: podBytes,
+			},
+		},
+	}
+
+	resp := injector.Handle(context.Background(), req)
+	if !resp.Allowed {
+		t.Fatalf("Handle rejected admission: %v", resp.Result)
+	}
+
+	// Verify patches contain resource restorations
+	var restoredCPU, restoredMemReq, restoredMemLim bool
+	for _, p := range resp.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			valStr := fmt.Sprintf("%v", p.Value)
+			if strings.Contains(valStr, "500m") {
+				restoredCPU = true
+			}
+			if strings.Contains(valStr, "1Gi") {
+				restoredMemReq = true
+			}
+			if strings.Contains(valStr, "2Gi") {
+				restoredMemLim = true
+			}
+		}
+	}
+	if !restoredCPU || !restoredMemReq || !restoredMemLim {
+		t.Errorf("Handle failed to restore container resources on warm replacement; patches = %+v", resp.Patches)
+	}
+
+	// Edge case: PMJ in Failed phase (cold replacement) must NOT restore origin resources (#332)
+	coldNamespace := "cold-ns"
+	pmjFailed := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pmj-failed",
+			Namespace: coldNamespace,
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs-cold",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-cold",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod-cold"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseFailed,
+			SnapshotRef: "snapshot-failed",
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+	rsCold := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-cold",
+			Namespace: coldNamespace,
+			UID:       "rs-uid-cold",
+		},
+	}
+	_ = fakeClient.Create(context.Background(), pmjFailed)
+	_ = fakeClient.Create(context.Background(), rsCold)
+
+	coldPod := replacementPod.DeepCopy()
+	coldPod.Namespace = coldNamespace
+	coldPod.Name = "web-rs-cold-repl"
+	coldPod.OwnerReferences[0].Name = "web-rs-cold"
+	coldPod.OwnerReferences[0].UID = "rs-uid-cold"
+	coldBytes, _ := json.Marshal(coldPod)
+
+	reqCold := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-cold-uid"),
+			Namespace: coldNamespace,
+			Name:      "web-rs-cold-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: coldBytes,
+			},
+		},
+	}
+	respCold := injector.Handle(context.Background(), reqCold)
+	if !respCold.Allowed {
+		t.Fatalf("Handle rejected cold admission: %v", respCold.Result)
+	}
+	for _, p := range respCold.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			t.Errorf("Cold replacement unexpectedly received resource mutation patch: %+v", p)
+		}
 	}
 }

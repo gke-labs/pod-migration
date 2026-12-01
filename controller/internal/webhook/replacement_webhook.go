@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"reflect"
 	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -327,7 +326,13 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 	restoredResources := 0
-	if pmj != nil && len(pmj.Status.OriginContainerResources) > 0 {
+	// Only restore origin container resources if the PMJ is warm-restoring a completed snapshot (#332).
+	// If the migration failed or completed without restore, the replacement is released cold and should
+	// retain the workload's latest resource specs rather than being pinned to old sizes.
+	if pmj != nil &&
+		(pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseEvicting || pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseRestoring) &&
+		pmj.Status.SnapshotRef != "" &&
+		len(pmj.Status.OriginContainerResources) > 0 {
 		restoredResources = restoreOriginContainerResources(pod, pmj.Status.OriginContainerResources)
 		if restoredResources > 0 {
 			logger.Info("Preserved origin container resources from PodMigrationJob onto warm replacement pod",
@@ -364,6 +369,20 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
 }
 
+// resourceListsEqual compares two ResourceLists by quantity value (.Cmp) rather than reflect.DeepEqual (#332).
+func resourceListsEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.Cmp(vb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // restoreOriginContainerResources restores the recorded source pod container requests
 // and limits onto the replacement pod's matching containers (#332). This guarantees that
 // even if downstream mutating webhooks (such as Vertical Pod Autoscaler) size new pods from
@@ -378,35 +397,48 @@ func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alph
 		byName[rec.Name] = rec
 	}
 	restored := 0
-	for i := range pod.Spec.Containers {
-		c := &pod.Spec.Containers[i]
+
+	applyToContainer := func(c *corev1.Container) {
 		rec, ok := byName[c.Name]
 		if !ok {
-			continue
+			return
 		}
 		mutated := false
-		if len(rec.Requests) > 0 && !reflect.DeepEqual(c.Resources.Requests, rec.Requests) {
-			if c.Resources.Requests == nil {
-				c.Resources.Requests = make(corev1.ResourceList)
-			}
-			for k, v := range rec.Requests {
-				c.Resources.Requests[k] = v.DeepCopy()
-			}
+		if len(rec.Requests) > 0 && !resourceListsEqual(c.Resources.Requests, rec.Requests) {
+			c.Resources.Requests = rec.Requests.DeepCopy()
 			mutated = true
 		}
-		if len(rec.Limits) > 0 && !reflect.DeepEqual(c.Resources.Limits, rec.Limits) {
-			if c.Resources.Limits == nil {
-				c.Resources.Limits = make(corev1.ResourceList)
-			}
-			for k, v := range rec.Limits {
-				c.Resources.Limits[k] = v.DeepCopy()
-			}
+		if len(rec.Limits) > 0 && !resourceListsEqual(c.Resources.Limits, rec.Limits) {
+			c.Resources.Limits = rec.Limits.DeepCopy()
 			mutated = true
 		}
 		if mutated {
 			restored++
 		}
 	}
+
+	for i := range pod.Spec.Containers {
+		applyToContainer(&pod.Spec.Containers[i])
+	}
+	for i := range pod.Spec.InitContainers {
+		applyToContainer(&pod.Spec.InitContainers[i])
+	}
+
+	if podRec, ok := byName[""]; ok && pod.Spec.Resources != nil {
+		mutated := false
+		if len(podRec.Requests) > 0 && !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
+			pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
+			mutated = true
+		}
+		if len(podRec.Limits) > 0 && !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
+			pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
+			mutated = true
+		}
+		if mutated {
+			restored++
+		}
+	}
+
 	return restored
 }
 

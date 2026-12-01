@@ -1966,7 +1966,49 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 		t.Errorf("Expected 0 PMJs created for VPA updater eviction, got %d", len(pmjList.Items))
 	}
 
-	// 2. Different user does NOT match VPAUpdaterCallers.
+	// Verify MigrationSkippedVPAResize warning event was emitted (#332)
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "MigrationSkippedVPAResize") {
+			t.Errorf("Expected MigrationSkippedVPAResize event, got: %q", event)
+		}
+	default:
+		t.Errorf("Expected MigrationSkippedVPAResize event to be emitted on VPA bypass")
+	}
+
+	// 2. Caller does not bypass when a migration job is already in progress (#332 item 2).
+	inProgressJobName := util.FormatPMJName(pod.Name, string(pod.UID))
+	inProgressJob := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      inProgressJobName,
+			Namespace: namespace,
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase: pmv1alpha1.PodMigrationJobPhaseSnapshotting,
+		},
+	}
+	if err := fakeClient.Create(context.Background(), inProgressJob); err != nil {
+		t.Fatalf("failed to create in-progress PMJ: %v", err)
+	}
+
+	respInProgress := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        podName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if respInProgress.Allowed {
+		t.Errorf("Expected VPA eviction to be rejected with 429 when PMJ is in Snapshotting, got allowed")
+	}
+	if respInProgress.Result.Code != http.StatusTooManyRequests {
+		t.Errorf("Expected 429 TooManyRequests, got %d: %v", respInProgress.Result.Code, respInProgress.Result.Message)
+	}
+
+	// 3. Different user does NOT match VPAUpdaterCallers.
 	if handler.isVPAUpdaterCaller("system:serviceaccount:kube-system:generic-drainer") {
 		t.Errorf("isVPAUpdaterCaller returned true for generic-drainer, want false")
 	}

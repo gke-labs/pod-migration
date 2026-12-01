@@ -189,16 +189,6 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		return "none"
 	}
 
-	// Allow evictions from VPA updater callers to proceed cold without creating a
-	// PodMigrationJob (#332). A warm move would preserve the old container sizes,
-	// causing VPA to repeatedly re-evict the pod.
-	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
-		logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
-			"caller", req.UserInfo.Username, "pod", req.Name)
-		metrics.RecordMigrationSkipped("vpa_resize_eviction", engineNameForPod())
-		return admission.Allowed("skipping migration: eviction requested by VPA updater")
-	}
-
 	// Check if this pod already had a migration that timed out waiting for PDB
 	if util.HasPDBEvictionTimedOut(pod) {
 		logger.Info("Prior migration for pod timed out on PDB budget, skipping re-snapshot and allowing eviction", "pod", req.Name)
@@ -292,6 +282,22 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		logger.Info("Pod readiness gates are not satisfied, skipping migration and allowing eviction", "pod", req.Name)
 		metrics.RecordMigrationSkipped("readiness_gates_unsatisfied", engineNameForPod())
 		return admission.Allowed("skipping migration: pod readiness gates not satisfied")
+	}
+
+	// Allow evictions from VPA updater callers to proceed cold without creating a
+	// PodMigrationJob (#332). A warm move would preserve the old container sizes,
+	// causing VPA to repeatedly re-evict the pod.
+	// Placed after the existing-job and restoring-job checks so a VPA eviction cannot
+	// cut into an active migration or gate a replacement mid-flight.
+	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
+		logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
+			"caller", req.UserInfo.Username, "pod", req.Name)
+		metrics.RecordMigrationSkipped("vpa_resize_eviction", engineNameForPod())
+		if a.Recorder != nil {
+			a.Recorder.Eventf(pod, corev1.EventTypeWarning, "MigrationSkippedVPAResize",
+				"Eviction requested by VPA updater caller %s; allowing cold eviction with new resource sizes", req.UserInfo.Username)
+		}
+		return admission.Allowed("skipping migration: eviction requested by VPA updater")
 	}
 
 	// Pick the snapshot engine for the pod: the one its runtime class routes

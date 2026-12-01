@@ -234,16 +234,25 @@ func TestRejectFencedResizePolicy_MatchesTheControllerManifest(t *testing.T) {
 		t.Errorf("validation expression = %q, want false", policy.Spec.Validations[0].Expression)
 	}
 
-	// Verify matchConditions match fenced label and resize
+	// Verify resourceRules only matches pods/resize (#332)
+	if len(policy.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatalf("len(ResourceRules) = %d, want 1", len(policy.Spec.MatchConstraints.ResourceRules))
+	}
+	rr := policy.Spec.MatchConstraints.ResourceRules[0]
+	if len(rr.Resources) != 1 || rr.Resources[0] != "pods/resize" {
+		t.Errorf("ResourceRules[0].Resources = %v, want [pods/resize]", rr.Resources)
+	}
+
+	// Verify matchConditions match fenced label
 	var foundMatch bool
 	for _, mc := range policy.Spec.MatchConditions {
-		if strings.Contains(mc.Expression, "pod-migration.gke.io/fenced") && strings.Contains(mc.Expression, "subResource == 'resize'") {
+		if mc.Name == "pod-is-fenced" && strings.Contains(mc.Expression, "pod-migration.gke.io/fenced") {
 			foundMatch = true
 			break
 		}
 	}
 	if !foundMatch {
-		t.Errorf("policy missing expected matchCondition checking fenced label and resize subresource")
+		t.Errorf("policy missing expected matchCondition checking fenced label")
 	}
 
 	// Verify binding binds Deny

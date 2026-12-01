@@ -402,11 +402,30 @@ func TestPodMigrationJobReconciler_RecordSourcePodResources(t *testing.T) {
 						},
 					},
 				},
+			},
+			InitContainers: []corev1.Container{
 				{
 					Name: "sidecar",
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "app",
+					// In-place resized resources enacted on the container
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("750m"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("4Gi"),
 						},
 					},
 				},
@@ -422,14 +441,24 @@ func TestPodMigrationJobReconciler_RecordSourcePodResources(t *testing.T) {
 	if appRec.Name != "app" {
 		t.Errorf("record[0].Name = %q, want 'app'", appRec.Name)
 	}
-	if appRec.Requests[corev1.ResourceCPU] != resource.MustParse("250m") {
-		t.Errorf("record[0].Requests[cpu] = %v, want 250m", appRec.Requests[corev1.ResourceCPU])
+	// Verify it picked up status.ContainerStatuses resources over spec (#332)
+	if appRec.Requests[corev1.ResourceCPU] != resource.MustParse("750m") {
+		t.Errorf("record[0].Requests[cpu] = %v, want 750m (from status.containerStatuses)", appRec.Requests[corev1.ResourceCPU])
 	}
-	if appRec.Requests[corev1.ResourceMemory] != resource.MustParse("512Mi") {
-		t.Errorf("record[0].Requests[memory] = %v, want 512Mi", appRec.Requests[corev1.ResourceMemory])
+	if appRec.Requests[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("record[0].Requests[memory] = %v, want 2Gi (from status.containerStatuses)", appRec.Requests[corev1.ResourceMemory])
 	}
-	if appRec.Limits[corev1.ResourceMemory] != resource.MustParse("1Gi") {
-		t.Errorf("record[0].Limits[memory] = %v, want 1Gi", appRec.Limits[corev1.ResourceMemory])
+	if appRec.Limits[corev1.ResourceMemory] != resource.MustParse("4Gi") {
+		t.Errorf("record[0].Limits[memory] = %v, want 4Gi (from status.containerStatuses)", appRec.Limits[corev1.ResourceMemory])
+	}
+
+	// Verify init container was recorded
+	sidecarRec := job.Status.OriginContainerResources[1]
+	if sidecarRec.Name != "sidecar" {
+		t.Errorf("record[1].Name = %q, want 'sidecar'", sidecarRec.Name)
+	}
+	if sidecarRec.Requests[corev1.ResourceCPU] != resource.MustParse("50m") {
+		t.Errorf("record[1].Requests[cpu] = %v, want 50m", sidecarRec.Requests[corev1.ResourceCPU])
 	}
 
 	// Calling again does not overwrite
@@ -448,7 +477,7 @@ func TestPodMigrationJobReconciler_RecordSourcePodResources(t *testing.T) {
 		},
 	}
 	r.recordSourcePodResources(job, pod2)
-	if job.Status.OriginContainerResources[0].Requests[corev1.ResourceCPU] != resource.MustParse("250m") {
+	if job.Status.OriginContainerResources[0].Requests[corev1.ResourceCPU] != resource.MustParse("750m") {
 		t.Errorf("re-recording overwrote OriginContainerResources")
 	}
 }
