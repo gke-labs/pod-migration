@@ -36,7 +36,7 @@ The order of operations is critical: **remediate the exposure path before genera
    Permanently remove the compromised VM instance from the cluster before generating the new key.
 
    > [!WARNING]
-   > Do **not** run `kubectl drain` on the node while it still carries `pod-migrate.io/criu-node=true`.
+   > Do **not** run `kubectl drain` on the node while it still carries `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true`.
    > In routine node removal ([Removing a node from CRIU](../../engines/criu/README.md#removing-a-node-from-criu)), the node is drained first so pods migrate warm and the agent cleans up restored container resources. For a compromised node, this order is dangerous: draining while opted in live-migrates workloads off the compromised host via CRIU checkpoints signed by that node's agent and restores them on healthy nodes, which still trust the old signing key. That risks executing untrusted archives signed by a compromised agent or moving potentially compromised workload memory onto clean nodes. Furthermore, local cleanup does not matter on a host that is about to be destroyed.
 
    Choose one of the following containment options:
@@ -45,18 +45,19 @@ The order of operations is critical: **remediate the exposure path before genera
      Delete the underlying virtual machine instance from its cloud provider or node pool (e.g. via `gcloud compute instances delete` or by removing the instance from its instance group / node pool).
 
      > [!IMPORTANT]
-     > Deleting the VM is the required containment step. Running only `kubectl delete node` removes only the Kubernetes Node API object while the underlying VM and its credentials continue running, allowing the kubelet to re-register the node (which would regain the opt-in label if the node pool carries `--node-labels=pod-migrate.io/criu-node=true`). After the VM is deleted, run `kubectl delete node <compromised-node>` only if needed to clean up any leftover Node object.
+     > Deleting the VM is the required containment step. Running only `kubectl delete node` removes only the Kubernetes Node API object while the underlying VM and its credentials continue running, allowing the kubelet to re-register the node (which would regain the opt-in label if the node pool carries `--node-labels=pod-migrate.io.node-restriction.kubernetes.io/criu-node=true`). After the VM is deleted, run `kubectl delete node <compromised-node>` only if needed to clean up any leftover Node object.
 
    - **Or, if workloads must be rescheduled first:**
+     Take this path only if you're sure the node isn't actually under an attacker's control, because steps 2 and 3 trust its kubelet to stop the agent and the pods; otherwise delete the VM directly, as above.
      1. Remove the CRIU opt-in label:
         ```bash
-        kubectl label node <compromised-node> pod-migrate.io/criu-node-
+        kubectl label node <compromised-node> pod-migrate.io.node-restriction.kubernetes.io/criu-node-
         ```
      2. Confirm that no `pod-migrate-agent` pod remains running on the node:
         ```bash
         kubectl get pods -n pod-migration-criu-system -l app=pod-migrate-agent --field-selector spec.nodeName=<compromised-node>
         ```
-        With `pod-migrate.io/criu-node` removed, `pod-migrate-agent` terminates on that node so it stops mounting the signing key Secret. Any evictions from that node skip CRIU migration (`MigrationSkippedIneligible`) and restart cold, and restore placement ceases selecting this node.
+        With the label removed, `pod-migrate-agent` terminates on that node so it stops mounting the signing key Secret. Any evictions from that node skip CRIU migration (`MigrationSkippedIneligible`) and restart cold, and restore placement ceases selecting this node.
      3. Cordon and drain the node:
         ```bash
         kubectl cordon <compromised-node>
@@ -144,7 +145,7 @@ kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
 > ```bash
 > kubectl -n pod-migration-criu-system delete pod -l app=pod-migrate-agent
 > ```
-> In-flight migrations are already expected to fall back to a cold start during key replacement, and each newly scheduled agent pod runs its startup orphan sweep to thaw any source container left frozen.
+> In-flight migrations are already expected to fall back to a cold start during key replacement, and each restarted agent thaws any source container that an interrupted checkpoint left frozen.
 
 ---
 

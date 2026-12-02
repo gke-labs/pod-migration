@@ -42,9 +42,10 @@
 # before applying (see engines/criu/README.md). Requires cert-manager in the
 # cluster for the restore-injection webhook certificate, and Workload
 # Identity on the cluster for bucket access. The pod-migrate-agent DaemonSet
-# runs only on Linux, non-gVisor nodes labeled pod-migrate.io/criu-node=true
-# (label nodes before applying this manifest when upgrading an existing
-# install).
+# runs only on Linux, non-gVisor nodes labeled
+# pod-migrate.io.node-restriction.kubernetes.io/criu-node=true (when
+# upgrading, label nodes before applying this manifest, including nodes that
+# still carry the old pod-migrate.io/criu-node=true).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -310,12 +311,12 @@ spec:
                   - key: sandbox.gke.io/runtime
                     operator: NotIn
                     values: ["gvisor"]
-                  - key: pod-migrate.io/criu-node
+                  - key: pod-migrate.io.node-restriction.kubernetes.io/criu-node
                     operator: In
                     values: ["true"]
       # Dedicated CRIU node pools may be tainted; keep the broad toleration
-      # so the agent can schedule onto tainted nodes that opt in via the
-      # pod-migrate.io/criu-node=true affinity rule above.
+      # so the agent can schedule onto tainted nodes that opt in with the
+      # label in the affinity rule above.
       tolerations:
         - operator: Exists
       containers:
