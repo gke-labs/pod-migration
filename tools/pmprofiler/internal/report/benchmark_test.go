@@ -186,7 +186,7 @@ func TestCheckPublishable(t *testing.T) {
 		"missing app pause": {func(rs []*analyze.Run) []*analyze.Run {
 			rs[1].Migrations[0].AppPauseS = nil
 			return rs
-		}, "app pause recorded for 9 of 10 completed trials"},
+		}, "app pause recorded for 9 trials, fewer than the 10 restored"},
 		"missing checkpoint": {func(rs []*analyze.Run) []*analyze.Run {
 			rs[1].Migrations[0].CheckpointS = nil
 			return rs
@@ -236,6 +236,28 @@ func TestCheckPublishable(t *testing.T) {
 	rs[0].Migrations[0].CheckpointS = nil // the snapshot never went Ready
 	if err := CheckPublishable(BenchmarkRows(rs), bothEngines); err != nil {
 		t.Errorf("cold start with a failed state check refused: %v", err)
+	}
+}
+
+// A cold start the controller recorded no app pause for (PlacementTimeout,
+// NoCompatibleNode, SnapshotDeleted) is a valid trial: it publishes, and the
+// cell shows that 9 of the 10 completed trials have a pause.
+func TestColdStartWithoutAppPause(t *testing.T) {
+	rs := goodRuns(10)
+	m := &rs[0].Migrations[0]
+	m.Outcome, m.Restored, m.AppPauseS, m.CheckpointS = analyze.OutcomeColdStart, false, nil, nil
+	rs[0].Checks[0].Pass = false
+	rows := BenchmarkRows(rs)
+	if err := CheckPublishable(rows, bothEngines); err != nil {
+		t.Fatalf("cold start without an app pause refused: %v", err)
+	}
+	var b bytes.Buffer
+	if err := WriteBenchmarkMarkdown(&b, "t", rs, rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := "| CRIU (runc) | B1 busybox counter | 10 | 9 | 6 s / 10 s (9 of 10) | 5.0 MiB | 3 s / 5 s (9 of 10) | 50 s / 100 s | 9/10 | n/r | 1/10 (10%) | 0 |"
+	if !strings.Contains(b.String(), want) {
+		t.Errorf("markdown missing %q\n---\n%s", want, b.String())
 	}
 }
 

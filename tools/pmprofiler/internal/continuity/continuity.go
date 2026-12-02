@@ -489,7 +489,13 @@ echo "${INST}|${PREV}|%d"
 		script := fmt.Sprintf(`
 RUN_ID=$(redis-cli INFO server 2>/dev/null | grep '^run_id:' | cut -d: -f2 | tr -d '[:space:]')
 DBSZ=$(redis-cli DBSIZE 2>/dev/null | tr -dc '0-9')
-if [ "${DBSZ:-0}" -eq 0 ]; then
+# An unreachable redis-server (e.g. a replacement still being restored) is
+# an error, never an empty source: a reachable empty one still answers with
+# a run_id and DBSIZE 0. Same as the postgres adapter.
+if [ -z "${RUN_ID}" ] || [ -z "${DBSZ}" ]; then
+  exit 1
+fi
+if [ "${DBSZ}" -eq 0 ]; then
   echo "${RUN_ID}|0|0"
   exit 0
 fi

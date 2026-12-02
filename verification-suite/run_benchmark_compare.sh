@@ -41,8 +41,8 @@
 # Usage:
 #   verification-suite/run_benchmark_compare.sh --self-test
 #   verification-suite/run_benchmark_compare.sh --context <KUBE_CONTEXT> \
-#     --gvisor-location gs://<YOUR_GVISOR_BUCKET>/bench \
-#     --criu-location gs://<YOUR_CRIU_BUCKET>/bench \
+#     --gvisor-location gs://<YOUR_GVISOR_BUCKET>[/<prefix>] \
+#     --criu-location gs://<YOUR_CRIU_BUCKET>[/<prefix>] \
 #     --busybox-image busybox:1.36@sha256:<DIGEST> \
 #     --redis-image redis:7-alpine@sha256:<DIGEST> [--trials 10] [--publish]
 #
@@ -122,11 +122,13 @@ Cluster:
   --controller-ns <ns>      controller namespace (default pod-migration-system)
   --criu-ns <ns>            CRIU engine namespace (default pod-migration-criu-system)
   --criu-api-group <group>  CRIU engine API group (default criu.podmigration.gke.io)
-  --gvisor-location <gs://> GKE Pod Snapshots storage location (namespace is appended)
+  --gvisor-location <gs://> GKE Pod Snapshots storage, gs://<bucket>[/<prefix>];
+                            each namespace stores under gs://<bucket>/<namespace>[/<prefix>]
+                            (the controller requires the namespace first)
   --gvisor-token-source <s> spec.storage.tokenSource for the gVisor namespaces
                             (podKSA or federatedP4SA; default: the controller's)
-  --criu-location <gs://>   CRIU storage location (namespace is appended); use a
-                            bucket only the CRIU engine uses
+  --criu-location <gs://>   CRIU storage, gs://<bucket>[/<prefix>], laid out the same
+                            way; use a bucket only the CRIU engine uses
   --controller-image <ref>  expected controller image (digest); required by --publish
   --criu-engine-image <ref> expected CRIU engine image (digest); required by --publish
 
@@ -262,9 +264,49 @@ cell_ns() { echo "${NS_PREFIX}-$(cell_id "$1" "$2")"; }    # pm-bench-gvisor-b1
 cell_app() { echo "bench-$(cell_id "$1" "$2")"; }          # bench-gvisor-b1
 location_for() { if [[ "$1" == criu ]]; then echo "${CRIU_LOCATION%/}"; else echo "${GVISOR_LOCATION%/}"; fi; }
 
+# storage_location <engine> <namespace>: the namespace's PodMigration storage
+# location, gs://<bucket>/<namespace>[/<prefix>]. The controller
+# (ValidateStorageLocationForNamespace) and the pod-migration-storage-location
+# admission policy require the namespace as the first path segment.
+storage_location() {
+  local rest bucket prefix=""
+  rest="$(location_for "$1")"
+  rest="${rest#gs://}"
+  bucket="${rest%%/*}"
+  [[ "${rest}" != */* ]] || prefix="${rest#*/}"
+  echo "gs://${bucket}/$2${prefix:+/${prefix}}"
+}
+
 # ---- validation helpers (pure; covered by --self-test) -------------------------------
 is_digest_ref() { [[ "$1" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; }
-is_gs_location() { [[ "$1" =~ ^gs://[a-z0-9][-_.a-z0-9]*[a-z0-9](/[^[:space:]]*)?$ ]]; }
+# is_gs_location <loc>: gs://<bucket>[/<path>] (one trailing / allowed),
+# with no empty, "." or ".." path segment, as the controller parses it.
+is_gs_location() {
+  [[ "$1" =~ ^gs://[a-z0-9][-_.a-z0-9]*[a-z0-9](/[^[:space:]]*)?$ ]] || return 1
+  [[ "${1#gs://}" == */* ]] || return 0
+  local path="${1#gs://*/}" seg segs
+  path="${path%/}"
+  [[ -n "${path}" ]] || return 0
+  [[ "${path}" != *//* && "${path}" != /* ]] || return 1
+  IFS=/ read -r -a segs <<<"${path}"
+  for seg in "${segs[@]}"; do
+    [[ -n "${seg}" && "${seg}" != . && "${seg}" != .. ]] || return 1
+  done
+}
+
+# location_problem <engine> <namespace>: why the namespace's storage
+# location would be refused, or nothing.
+location_problem() {
+  local loc
+  is_gs_location "$(location_for "$1")" || {
+    echo "--$1-location must be gs://<bucket>[/<prefix>] with no empty, '.' or '..' segment, got '$(location_for "$1")'"
+    return
+  }
+  loc="$(storage_location "$1" "$2")"
+  is_gs_location "${loc}" || echo "storage location ${loc} for namespace $2 is not a valid gs:// location"
+  [[ "${loc#gs://*/}" == "$2" || "${loc#gs://*/}" == "$2"/* ]] ||
+    echo "storage location ${loc} must start its path with namespace $2"
+}
 
 # count_usable_nodes <selector-kind> <nodes-json>: Ready, schedulable nodes of
 # a pool. gvisor = sandbox.gke.io/runtime=gvisor; criu = the CRIU opt-in label
@@ -286,6 +328,15 @@ image_running() {
   [[ "$(jq --arg d "${digest}" --arg ref "$1" '
     [.items[] | .spec.containers[]?.image, .status.containerStatuses[]?.imageID]
     | map(select(. == $ref or endswith($d))) | length' <<<"$2")" -gt 0 ]]
+}
+
+# daemonset_image_ids <pods-json>: the distinct running image digests
+# (imageID) of the containers of DaemonSet pods, comma-separated: for the
+# CRIU namespace, the node agent that carries the CRIU binary.
+daemonset_image_ids() {
+  jq -r '[.items[] | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet"))
+          | .status.containerStatuses[]?.imageID | select(test("@sha256:[0-9a-f]{64}$"))]
+         | unique | join(",")' <<<"$1"
 }
 
 # controller_flag <flag> <deployments-json>: the value of --<flag> on the
@@ -357,7 +408,7 @@ metadata:
     ${ROUTES_ANNOTATION}: "${route}"
 spec:
   storage:
-    location: $(location_for "${engine}")/${ns}
+    location: $(storage_location "${engine}" "${ns}")
 ${token}
 ---
 apiVersion: apps/v1
@@ -578,7 +629,7 @@ preflight() {
   fi
 
   k get crd podmigrationjobs.podmigration.gke.io >/dev/null 2>&1 || problems+=("CRD podmigrationjobs.podmigration.gke.io missing: install the controller")
-  local deploys line
+  local deploys line sc agent_images=""
   deploys="$(k -n "${CONTROLLER_NS}" get deploy -o json 2>/dev/null || echo '{"items":[]}')"
   if ! jq -e '[.items[] | select((.status.readyReplicas // 0) > 0)] | length > 0' >/dev/null <<<"${deploys}"; then
     problems+=("no ready controller Deployment in ${CONTROLLER_NS}")
@@ -586,7 +637,10 @@ preflight() {
   while IFS= read -r line; do [[ -z "${line}" ]] || problems+=("${line}"); done < <(controller_problems "${deploys}")
   nodes="$(k get nodes -o json)"
   for e in $(list_items "${ENGINES}"); do
-    is_gs_location "$(location_for "${e}")" || problems+=("--${e}-location must be gs://<bucket>[/prefix], got '$(location_for "${e}")'")
+    for sc in $(list_items "${SCENARIOS}"); do
+      line="$(location_problem "${e}" "$(cell_ns "${e}" "${sc}")")"
+      [[ -z "${line}" ]] || problems+=("${line}")
+    done
     if [[ "${e}" == gvisor ]]; then
       k get crd podsnapshots.podsnapshot.gke.io >/dev/null 2>&1 || problems+=("CRD podsnapshots.podsnapshot.gke.io missing: enable GKE Pod Snapshots")
       (($(count_usable_nodes gvisor "${nodes}") >= 2)) || problems+=("need 2+ Ready, schedulable nodes labeled ${GVISOR_NODE_LABEL} (a gVisor pool with Pod Snapshots)")
@@ -602,9 +656,13 @@ preflight() {
     pods="$(k -n "${CONTROLLER_NS}" get pods -o json)"
     image_running "${CONTROLLER_IMAGE}" "${pods}" || problems+=("controller image ${CONTROLLER_IMAGE} is not running in ${CONTROLLER_NS}")
   fi
-  if [[ -n "${CRIU_ENGINE_IMAGE}" ]]; then
+  if has_item "$(list_items "${ENGINES}" | paste -sd, -)" criu; then
     pods="$(k -n "${CRIU_NS}" get pods -o json)"
-    image_running "${CRIU_ENGINE_IMAGE}" "${pods}" || problems+=("CRIU engine image ${CRIU_ENGINE_IMAGE} is not running in ${CRIU_NS}")
+    if [[ -n "${CRIU_ENGINE_IMAGE}" ]]; then
+      image_running "${CRIU_ENGINE_IMAGE}" "${pods}" || problems+=("CRIU engine image ${CRIU_ENGINE_IMAGE} is not running in ${CRIU_NS}")
+    fi
+    agent_images="$(daemonset_image_ids "${pods}")"
+    [[ -n "${agent_images}" ]] || problems+=("no running CRIU node agent image digest in ${CRIU_NS}")
   fi
   if ((${#problems[@]} > 0)); then
     printf '  - %s\n' "${problems[@]}" >&2
@@ -612,14 +670,14 @@ preflight() {
   fi
   mkdir -p "${OUT_DIR}"
   jq -n --arg busybox "${BUSYBOX_IMAGE}" --arg redis "${REDIS_IMAGE}" \
-    --arg controller "${CONTROLLER_IMAGE}" --arg criu "${CRIU_ENGINE_IMAGE}" --arg trials "${TRIALS}" \
+    --arg controller "${CONTROLLER_IMAGE}" --arg criu "${CRIU_ENGINE_IMAGE}" --arg agent "${agent_images}" --arg trials "${TRIALS}" \
     --arg server "$(k version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // ""')" \
     --arg mode "$(controller_flag invariant-mode "${deploys}")" \
     --arg classes "$(controller_flag migratable-runtime-classes "${deploys}")" \
     --arg routes "$(controller_flag runtime-class-engines "${deploys}")" \
     '{serverVersion: $server, trials: ($trials | tonumber),
       controller: {invariantMode: $mode, migratableRuntimeClasses: $classes, runtimeClassEngines: $routes},
-      images: {busybox: $busybox, redis: $redis, controller: $controller, criuEngine: $criu}}' \
+      images: {busybox: $busybox, redis: $redis, controller: $controller, criuEngine: $criu, criuNodeAgent: $agent}}' \
     >"${OUT_DIR}/environment.json"
   log "preflight ok (${OUT_DIR}/environment.json)"
 }
@@ -681,14 +739,11 @@ run_trial() {
 
   log "   ${pod} on ${src_node}: draining ${src_node} (pod selector bench-cell=${app})"
   CORDONED="${src_node}"
-  if ! k drain "${src_node}" --pod-selector="bench-cell=${app}" --delete-emptydir-data \
+  if ! k drain "${src_node}" --pod-selector="bench-cell=${app}" --ignore-daemonsets --delete-emptydir-data \
     --timeout="${TIMEOUT}s" >"${OUT_DIR}/drain.log" 2>&1; then
     cat "${OUT_DIR}/drain.log" >&2
-    k uncordon "${src_node}" >/dev/null 2>&1 || warn "could not uncordon ${src_node}: uncordon it by hand"
-    CORDONED=""
-    stop_bg "${PROBE_PID}"
-    PROBE_PID=""
     warn "drain of ${src_node} failed"
+    release_after_failed_drain "${src_node}"
     return 1
   fi
   local ok=true
@@ -702,6 +757,15 @@ run_trial() {
     fail "could not uncordon ${src_node}; stopping (cleanup retries it)"
   fi
   CORDONED=""
+  # The controller fills the app pause of a FallbackToColdStart job on a
+  # requeue; give it a bounded moment before the next trial replaces the pod.
+  local w
+  for ((w = 0; w < 15; w++)); do
+    job="$(job_for "${ns}" "${src_uid}")"
+    [[ "$(jq -r '.status.phase // ""' <<<"${job:-null}")" =~ ^Succeeded ]] || break
+    [[ -z "$(jq -r '.status.applicationPauseDuration // ""' <<<"${job:-null}")" ]] || break
+    sleep 2
+  done
   job="$(job_for "${ns}" "${src_uid}")"
   phase="$(jq -r '.status.phase // "none"' <<<"${job:-null}")"
   got_engine="$(jq -r --arg a "${ENGINE_ANNOTATION}" '.metadata.annotations[$a] // ""' <<<"${job:-null}")"
@@ -749,6 +813,18 @@ run_trial() {
   }
 }
 
+# release_after_failed_drain <node>: stop the probe and uncordon. If the
+# uncordon fails, CORDONED stays set and the run stops, so the EXIT trap's
+# cleanup retries it (the next drain would otherwise overwrite CORDONED).
+release_after_failed_drain() {
+  stop_bg "${PROBE_PID}"
+  PROBE_PID=""
+  if ! k uncordon "$1" >/dev/null 2>&1; then
+    fail "could not uncordon $1 after a failed drain; stopping (cleanup retries it)"
+  fi
+  CORDONED=""
+}
+
 # ---- one engine x scenario cell -------------------------------------------------------
 run_cell() {
   local engine=$1 scenario=$2 ns app label run_dir loc i
@@ -756,7 +832,7 @@ run_cell() {
   app="$(cell_app "${engine}" "${scenario}")"
   label="$(scenario_label "${scenario}")"
   run_dir="${OUT_DIR}/runs/$(cell_id "${engine}" "${scenario}")"
-  loc="$(location_for "${engine}")/${ns}"
+  loc="$(storage_location "${engine}" "${ns}")"
   log "== ${engine} / ${label}: namespace ${ns}"
   clean_namespace "${ns}"
   k create namespace "${ns}" >/dev/null
@@ -830,13 +906,15 @@ environment_problems() {
     echo "no $1 (the preflight writes it; --report-only needs the earlier run's run.XXXXXX directory)"
     return
   }
-  local controller criu mode
+  local controller criu mode agent
   controller="$(jq -r '.images.controller // ""' "$1")"
   criu="$(jq -r '.images.criuEngine // ""' "$1")"
+  agent="$(jq -r '.images.criuNodeAgent // ""' "$1")"
   mode="$(jq -r '.controller.invariantMode // ""' "$1")"
   is_digest_ref "${controller}" || echo "$1 has no controller image digest (run with --controller-image)"
   if has_item "$(list_items "${ENGINES}" | paste -sd, -)" criu; then
     is_digest_ref "${criu}" || echo "$1 has no CRIU engine image digest (run with --criu-engine-image)"
+    [[ "${agent}" == *@sha256:* ]] || echo "$1 has no CRIU node agent image digest"
   fi
   [[ "${mode}" == observe || "${mode}" == strict ]] || echo "$1 records invariant mode '${mode:-disabled}', want observe or strict"
 }
@@ -974,9 +1052,22 @@ run_self_test() {
   ! is_digest_ref "redis:7-alpine" || fail "self-test: tag accepted as digest"
   ! is_digest_ref "redis@sha256:abc" || fail "self-test: short digest accepted"
   st_ok "images must be pinned by digest"
-  if ! is_gs_location "gs://my-bucket/bench" || ! is_gs_location "gs://my-bucket"; then fail "self-test: gs location rejected"; fi
-  if is_gs_location "s3://b/x" || is_gs_location "gs://"; then fail "self-test: bad location accepted"; fi
-  st_ok "storage locations must be gs://"
+  local l
+  for l in gs://my-bucket gs://my-bucket/ gs://my-bucket/bench gs://my-bucket/a/b/; do
+    is_gs_location "${l}" || fail "self-test: ${l} rejected"
+  done
+  for l in s3://b/x gs:// gs://b//x gs://b/a//b gs://b/./x gs://b/x/.. gs://b//; do
+    ! is_gs_location "${l}" || fail "self-test: ${l} accepted"
+  done
+  # shellcheck disable=SC2030,SC2031
+  [[ "$(GVISOR_LOCATION=gs://gv-b storage_location gvisor ns1)" == gs://gv-b/ns1 &&
+    "$(CRIU_LOCATION=gs://cr-b/bench/ storage_location criu ns2)" == gs://cr-b/ns2/bench &&
+    "$(CRIU_LOCATION=gs://cr-b/a/b storage_location criu ns3)" == gs://cr-b/ns3/a/b ]] || fail "self-test: storage_location"
+  # shellcheck disable=SC2030,SC2031
+  [[ -z "$(CRIU_LOCATION=gs://cr-b/bench location_problem criu pm-bench-criu-b1)" &&
+    "$(CRIU_LOCATION=gs://cr-b/../x location_problem criu pm-bench-criu-b1)" == *"no empty, '.' or '..'"* ]] ||
+    fail "self-test: location_problem"
+  st_ok "storage locations: gs://<bucket>/<namespace>[/<prefix>], no empty, '.' or '..' segments"
   local nodes
   nodes='{"items":[
     {"metadata":{"labels":{"sandbox.gke.io/runtime":"gvisor"}},"spec":{},"status":{"conditions":[{"type":"Ready","status":"True"}]}},
@@ -992,6 +1083,28 @@ run_self_test() {
   ! image_running "ctl@sha256:${d64}" '{"items":[{"spec":{"containers":[{"image":"ctl:v1"}]},"status":{}}]}' ||
     fail "self-test: unrelated image matched"
   st_ok "release images are matched by digest"
+  [[ "$(daemonset_image_ids '{"items":[
+    {"metadata":{"ownerReferences":[{"kind":"DaemonSet"}]},"status":{"containerStatuses":[{"imageID":"reg/agent@sha256:'"${d64}"'"},{"imageID":"reg/agent@sha256:'"${d64}"'"}]}},
+    {"metadata":{"ownerReferences":[{"kind":"ReplicaSet"}]},"status":{"containerStatuses":[{"imageID":"reg/ctl@sha256:'"${d64}"'"}]}}]}')" == "reg/agent@sha256:${d64}" ]] ||
+    fail "self-test: CRIU node agent image digest"
+  st_ok "the CRIU node agent's running image digest is recorded"
+  # A failed drain whose uncordon also fails keeps CORDONED for the EXIT
+  # trap and stops the run; a successful uncordon clears it.
+  local kstub
+  kstub="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark-kstub.XXXXXX")"
+  # shellcheck disable=SC2016 # expanded by the stub, not here
+  printf '#!/bin/sh\nexit "${UNCORDON_RC:-0}"\n' >"${kstub}/kubectl"
+  chmod +x "${kstub}/kubectl"
+  local drained
+  drained="$(PATH="${kstub}:${PATH}" UNCORDON_RC=1 bash -c "$(declare -f log fail warn stop_bg k release_after_failed_drain)
+    KUBE_CONTEXT=c; PROBE_PID=''; CORDONED=n1; trap 'echo \"cordoned=\${CORDONED}\"' EXIT
+    release_after_failed_drain n1; echo continued" 2>/dev/null || true)"
+  [[ "${drained}" == "cordoned=n1" ]] || { rm -rf "${kstub}"; fail "self-test: failed uncordon after a failed drain: '${drained}'"; }
+  drained="$(PATH="${kstub}:${PATH}" UNCORDON_RC=0 bash -c "$(declare -f log fail warn stop_bg k release_after_failed_drain)
+    KUBE_CONTEXT=c; PROBE_PID=''; CORDONED=n1; release_after_failed_drain n1; echo \"cordoned=\${CORDONED}\"" 2>/dev/null || true)"
+  rm -rf "${kstub}"
+  [[ "${drained}" == "cordoned=" ]] || fail "self-test: uncordon after a failed drain: '${drained}'"
+  st_ok "a failed drain whose uncordon fails stops the run and leaves the node for the EXIT trap"
   local deploys
   deploys='{"items":[{"spec":{"template":{"spec":{"containers":[{"command":["/manager"],"args":["--invariant-mode=strict","--migratable-runtime-classes","gvisor,@default","--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu"]}]}}}}]}'
   [[ "$(controller_flag invariant-mode "${deploys}")" == strict &&
@@ -1011,13 +1124,13 @@ run_self_test() {
   local y
   # shellcheck disable=SC2030,SC2031
   y="$(BUSYBOX_IMAGE="busybox:1.36@sha256:${d64}" CRIU_LOCATION=gs://criu-b/x/ GVISOR_LOCATION=gs://gv-b GVISOR_TOKEN_SOURCE=podKSA render_workload gvisor B1 pm-bench-gvisor-b1)"
-  [[ "${y}" == *"runtimeClassName: gvisor"* && "${y}" == *"location: gs://gv-b/pm-bench-gvisor-b1"* &&
+  [[ "${y}" == *"runtimeClassName: gvisor"* && "${y}" == *"location: gs://gv-b/pm-bench-gvisor-b1"$'\n'* &&
     "${y}" == *"tokenSource: podKSA"* && "${y}" == *"image: busybox:1.36@sha256:${d64}"* &&
     "${y}" == *"name: bench-gvisor-b1"* && "${y}" == *"${ROUTES_ANNOTATION}: \"gvisor=gke-pod-snapshots\""* ]] || fail "self-test: gVisor B1 manifest:"$'\n'"${y}"
   # shellcheck disable=SC2030,SC2031
   y="$(REDIS_IMAGE="redis:7-alpine@sha256:${d64}" CRIU_LOCATION=gs://criu-b/x/ GVISOR_TOKEN_SOURCE=podKSA render_workload criu B2 pm-bench-criu-b2)"
   [[ "${y}" != *runtimeClassName* && "${y}" != *tokenSource* && "${y}" == *"${CRIU_NODE_LABEL}: \"true\""* &&
-    "${y}" == *'command: ["redis-server"]'* && "${y}" == *"location: gs://criu-b/x/pm-bench-criu-b2"* &&
+    "${y}" == *'command: ["redis-server"]'* && "${y}" == *"location: gs://criu-b/pm-bench-criu-b2/x"$'\n'* &&
     "${y}" == *"${ROUTES_ANNOTATION}: \"@default=criu\""* ]] ||
     fail "self-test: CRIU B2 manifest:"$'\n'"${y}"
   st_ok "manifests: gVisor runtime class vs CRIU node opt-in, explicit routes and commands, per-namespace locations"
@@ -1090,7 +1203,7 @@ run_self_test() {
   # A leftover cell from an earlier run in the same out-dir.
   st_cell "${OUT_DIR}/runs/stale-b9" other "B9 stale" podsnapshot.gke.io 1 1
   jq -n --arg d "${d64}" '{serverVersion: "v1.36.0-gke.100", controller: {invariantMode: "observe"},
-    images: {controller: ("ctl@sha256:" + $d), criuEngine: ("criu@sha256:" + $d)}}' >"${OUT_DIR}/environment.json"
+    images: {controller: ("ctl@sha256:" + $d), criuEngine: ("criu@sha256:" + $d), criuNodeAgent: ("reg/agent@sha256:" + $d)}}' >"${OUT_DIR}/environment.json"
   # shellcheck disable=SC2030,SC2031
   (ENGINES=criu,gvisor SCENARIOS=B1,B2 generate_report) 2>/dev/null
   local md
@@ -1130,8 +1243,13 @@ run_self_test() {
   if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
     fail "self-test: published without a controller image digest"
   fi
+  jq '.images.criuNodeAgent = ""' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  # shellcheck disable=SC2030,SC2031
+  if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
+    fail "self-test: published without a CRIU node agent image digest"
+  fi
   cp "${OUT_DIR}/environment.good" "${OUT_DIR}/environment.json"
-  st_ok "publish: refused without invariant evaluation or release image digests"
+  st_ok "publish: refused without invariant evaluation or release image digests (controller, CRIU engine, CRIU node agent)"
 
   st_expect_fail "publish check with a ledger short one trial" publish_check <(head -n 7 "${LEDGER}") "${n}" criu,gvisor B1,B2
   st_expect_fail "publish check with a failed trial" publish_check <(fail_line 3 "${LEDGER}") "${n}" criu,gvisor B1,B2

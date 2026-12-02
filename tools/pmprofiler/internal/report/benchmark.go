@@ -204,12 +204,18 @@ func engineLabel(e string) string {
 	return "`" + e + "`"
 }
 
-func secCell(s analyze.Stats) string {
+// secCell renders p50 / p95 in whole seconds (Kubernetes timestamps have
+// 1 s resolution), with the sample count when fewer than the completed
+// trials have the value, so left-out trials are visible.
+func secCell(s analyze.Stats, completed int) string {
 	if s.N == 0 {
 		return NotRecorded
 	}
-	// Kubernetes timestamps have 1 s resolution, so whole seconds.
-	return fmt.Sprintf("%.0f s / %.0f s", s.P50, s.P95)
+	cell := fmt.Sprintf("%.0f s / %.0f s", s.P50, s.P95)
+	if s.N < completed {
+		cell += fmt.Sprintf(" (%d of %d)", s.N, completed)
+	}
+	return cell
 }
 
 func bytesCell(s analyze.Stats) string {
@@ -281,7 +287,7 @@ func WriteBenchmarkMarkdown(w io.Writer, title string, runs []*analyze.Run, rows
 	for _, r := range rows {
 		fmt.Fprintf(&b, "| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s |\n",
 			engineLabel(r.Engine), mdCell(r.Scenario), trialsCell(r), r.Restored,
-			secCell(r.Checkpoint), bytesCell(r.Archive), secCell(r.AppPause), secCell(r.E2E),
+			secCell(r.Checkpoint, r.Completed), bytesCell(r.Archive), secCell(r.AppPause, r.Completed), secCell(r.E2E, r.Completed),
 			ratioCell(r.StatePass, r.StateN, r.MixedChecks), ratioCell(r.ContPass, r.ContN, r.MixedChecks),
 			coldCell(r), invCell(r))
 	}
@@ -421,19 +427,21 @@ func CheckPublishable(rows []BenchRow, req PublishRequirements) error {
 		if fails := r.ContN - r.ContPass; fails > r.ColdStart {
 			errs = append(errs, fmt.Sprintf("%s: %d failed write-continuity check(s) but %d cold start(s): a restored trial lost writes", cell, fails, r.ColdStart))
 		}
-		// Pause and end-to-end exist for every completed trial; a cold
-		// start may have no Ready snapshot, so checkpoint is only required
-		// for as many trials as were restored.
+		// End-to-end exists for every completed trial. A cold start may
+		// have no Ready snapshot, and the controller records the app pause
+		// only for some cold starts (not PlacementTimeout, NoCompatibleNode
+		// or SnapshotDeleted), so those two are only required for as many
+		// trials as were restored; the cell shows the sample count.
+		if r.E2E.N != r.Completed {
+			errs = append(errs, fmt.Sprintf("%s: end-to-end recorded for %d of %d completed trials", cell, r.E2E.N, r.Completed))
+		}
 		for _, col := range []struct {
 			name string
 			n    int
-		}{{"app pause", r.AppPause.N}, {"end-to-end", r.E2E.N}} {
-			if col.n != r.Completed {
-				errs = append(errs, fmt.Sprintf("%s: %s recorded for %d of %d completed trials", cell, col.name, col.n, r.Completed))
+		}{{"checkpoint + upload", r.Checkpoint.N}, {"app pause", r.AppPause.N}} {
+			if col.n < r.Restored {
+				errs = append(errs, fmt.Sprintf("%s: %s recorded for %d trials, fewer than the %d restored", cell, col.name, col.n, r.Restored))
 			}
-		}
-		if r.Checkpoint.N < r.Restored {
-			errs = append(errs, fmt.Sprintf("%s: checkpoint + upload recorded for %d trials, fewer than the %d restored", cell, r.Checkpoint.N, r.Restored))
 		}
 		if len(req.Engines) > 0 && r.Engine != UnknownEngine && !contains(req.Engines, r.Engine) {
 			errs = append(errs, fmt.Sprintf("%s: engine not in the required engines (%s)", cell, strings.Join(req.Engines, ",")))

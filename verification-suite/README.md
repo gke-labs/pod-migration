@@ -107,7 +107,10 @@ trials (default 10), each on a fresh pod: the script drains the pod's node with
 a pod selector, waits for the PodMigrationJob and the Ready replacement,
 uncordons the node, and records the app checks. Each cell has its own namespace,
 `<prefix>-<engine>-<scenario>` (for example `pm-bench-gvisor-b1`), deleted when
-the cell ends, and its own storage location (`<location>/<namespace>`).
+the cell ends, and its own storage location, `gs://<bucket>/<namespace>[/<prefix>]`
+from `--<engine>-location gs://<bucket>[/<prefix>]`: the controller and the
+`pod-migration-storage-location` admission policy require the namespace as
+the first path segment.
 
 Requirements checked by the preflight (`--preflight-only` runs only that):
 
@@ -131,8 +134,11 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   each.
 - Workload images pinned by digest (`--busybox-image`, `--redis-image`);
   `--publish` also needs `--controller-image` and `--criu-engine-image`,
-  which must be running.
-- `--gvisor-location` and `--criu-location` are `gs://` locations.
+  which must be running. The running CRIU node agent's image digest (it
+  carries the CRIU binary) is recorded too.
+- `--gvisor-location` and `--criu-location` are `gs://<bucket>[/<prefix>]`
+  with no empty, `.` or `..` path segment, so every namespace's location
+  passes the controller's check.
 
 Not checked, set these up yourself: use a bucket only the CRIU engine uses for
 CRIU, and with `podKSA` grant the gVisor bucket to the benchmark namespaces as
@@ -142,11 +148,11 @@ delete an existing namespace without that label.
 
 ```bash
 # offline: argument parsing, manifests, report generation and the publish check
-./run_benchmark_compare.sh --self-test
+./run_benchmark_compare.sh --self-test   # CI runs it: make -C controller test-benchmark-compare
 
 ./run_benchmark_compare.sh --context <KUBE_CONTEXT> \
-  --gvisor-location gs://<YOUR_GVISOR_BUCKET>/bench \
-  --criu-location gs://<YOUR_CRIU_BUCKET>/bench \
+  --gvisor-location gs://<YOUR_GVISOR_BUCKET> \
+  --criu-location gs://<YOUR_CRIU_BUCKET> \
   --busybox-image busybox:1.36@sha256:<DIGEST> \
   --redis-image redis:7-alpine@sha256:<DIGEST> \
   --controller-image <YOUR_CONTROLLER_IMAGE>@sha256:<DIGEST> \
@@ -161,12 +167,12 @@ group- or world-writable, and a missing one is created with `mkdir -m 700`
 (its parent must exist). The run directory holds one `pmprofiler` run per
 cell in `runs/`, the trial ledger `ledger.tsv`, `report.html` and
 `benchmark.md`, plus `environment.json` (server version, controller flags,
-image digests), which the table lists under Environment. Only this
+image digests, including the running CRIU node agent), which the table lists under Environment. Only this
 invocation's engine x scenario cells are reported, never other cells in the run directory.
 
 `--publish` writes `docs/benchmarks/v0.1.0-alpha.md` only when the ledger shows
 exactly N completed trials and no failed one for every cell, `environment.json`
-records the controller and CRIU engine image digests and an invariant mode of
+records the controller, CRIU engine and CRIU node agent image digests and an invariant mode of
 `observe` or `strict`, and `pmprofiler report --require-trials` (with
 `--require-continuity B2`) accepts the analyzed runs. Cold starts and failed
 app checks of cold-started trials are published as measurements; a failed
