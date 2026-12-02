@@ -1,7 +1,8 @@
 # Trimmed Makefile mirroring what `kubebuilder init` produces.
 # The real Makefile is ~200 lines; this captures the targets you'll touch.
 
-IMG ?= controller:latest
+REGISTRY ?= ghcr.io/gke-labs
+IMG ?= $(REGISTRY)/pod-migration-controller:$(VERSION)
 VERSION ?= $(shell git describe --tags --match 'v*' --dirty 2>/dev/null || echo "v0.1.0-dev")
 GIT_COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE ?= $(shell git log -1 --format=%cI 2>/dev/null || echo "unknown")
