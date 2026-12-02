@@ -108,11 +108,6 @@ func TestStatistics_Succeeded(t *testing.T) {
 		t.Fatalf("patchStatus failed: %v", err)
 	}
 
-	// Verify condition StatsRecorded on job
-	if !meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
-		t.Errorf("expected StatsRecorded condition on job status, got %v", job.Status.Conditions)
-	}
-
 	// Verify PodMigration statistics
 	gotPM := &pmv1alpha1.PodMigration{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
@@ -300,11 +295,6 @@ func TestStatistics_Idempotency(t *testing.T) {
 		t.Fatalf("second patchStatus failed: %v", err)
 	}
 
-	// Third call via recordTerminalStatistics directly
-	if err := r.recordTerminalStatistics(ctx, job); err != nil {
-		t.Fatalf("recordTerminalStatistics failed: %v", err)
-	}
-
 	// Verify stats remain exactly 1
 	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
 		t.Fatalf("get PodMigration: %v", err)
@@ -485,10 +475,6 @@ func TestStatistics_NonTerminalPhases_Skipped(t *testing.T) {
 			ctx := context.Background()
 			if err := r.recordTerminalStatistics(ctx, job); err != nil {
 				t.Fatalf("unexpected error for non-terminal phase %s: %v", phase, err)
-			}
-
-			if meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
-				t.Errorf("ConditionStatsRecorded should not be set for non-terminal phase %s", phase)
 			}
 
 			gotPM := &pmv1alpha1.PodMigration{}

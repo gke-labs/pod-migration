@@ -25,7 +25,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -186,8 +185,7 @@ func TestStatistics_Envtest(t *testing.T) {
 		if err := directClient.Get(ctx, client.ObjectKeyFromObject(job1), curJob); err != nil {
 			return false
 		}
-		return curJob.Status.Phase == pmv1alpha1.PodMigrationJobPhaseFailed &&
-			meta.IsStatusConditionTrue(curJob.Status.Conditions, ConditionStatsRecorded)
+		return curJob.Status.Phase == pmv1alpha1.PodMigrationJobPhaseFailed
 	})
 
 	// Verify PodMigration statistics updated to 1
@@ -241,8 +239,7 @@ func TestStatistics_Envtest(t *testing.T) {
 			if err := directClient.Get(ctx, jobKey, curJob); err != nil {
 				return false
 			}
-			return curJob.Status.Phase == pmv1alpha1.PodMigrationJobPhaseFailed &&
-				meta.IsStatusConditionTrue(curJob.Status.Conditions, ConditionStatsRecorded)
+			return curJob.Status.Phase == pmv1alpha1.PodMigrationJobPhaseFailed
 		})
 	}
 

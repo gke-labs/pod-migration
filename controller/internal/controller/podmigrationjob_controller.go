@@ -82,12 +82,6 @@ const (
 	// ReasonUnrecognizedRestoreCrash is the reason paired with
 	// ConditionUnrecognizedRestoreCrash.
 	ReasonUnrecognizedRestoreCrash = "UnrecognizedRestoreCrash"
-
-	// ConditionStatsRecorded marks that the terminal outcome of this PodMigrationJob
-	// has been recorded in the active PodMigration's status.statistics.
-	ConditionStatsRecorded = "StatsRecorded"
-	// ReasonStatsRecorded marks the condition set when migration statistics are recorded.
-	ReasonStatsRecorded = "StatsRecorded"
 )
 
 // postCheckpointEvictionGracePeriodSeconds is the grace period the controller
@@ -2985,8 +2979,8 @@ func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1al
 	if err != nil {
 		return err
 	}
-	if isEnteringTerminal && !meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
-		// Observability is best-effort and must not block the job's terminal transition.
+	if isEnteringTerminal {
+		// Observability is best-effort (at-most-once) and must not block the job's terminal transition.
 		if statsErr := r.recordTerminalStatistics(ctx, job); statsErr != nil {
 			log.FromContext(ctx).Error(statsErr, "Failed to record terminal statistics on PodMigration (best effort)", "job", job.Name, "namespace", job.Namespace)
 		}
@@ -3008,15 +3002,13 @@ func (r *PodMigrationJobReconciler) handleStatusError(ctx context.Context, err e
 
 // recordTerminalStatistics updates the active PodMigration's status.statistics
 // with the terminal outcome of this job, guarded by per-namespace synchronization,
-// live API reader to avoid stale-cache conflicts, and merge patch without resourceVersion.
+// live API reader to avoid stale-cache conflicts, and optimistic locking merge patch
+// (MergeFromWithOptimisticLock) with conflict retry.
 func (r *PodMigrationJobReconciler) recordTerminalStatistics(
 	ctx context.Context,
 	job *pmv1alpha1.PodMigrationJob,
 ) error {
 	if !invariants.IsTerminalPhase(job.Status.Phase) {
-		return nil
-	}
-	if meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
 		return nil
 	}
 
@@ -3083,22 +3075,13 @@ func (r *PodMigrationJobReconciler) recordTerminalStatistics(
 		updateSourceStatistics(stats, source, job.Status.Phase)
 		updateTriggerStatistics(stats, trigger, job.Status.Phase)
 
-		patch := client.MergeFrom(origPM)
+		patch := client.MergeFromWithOptions(origPM, client.MergeFromWithOptimisticLock{})
 		return r.Status().Patch(ctx, latestPM, patch)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to patch PodMigration statistics: %w", err)
 	}
 
-	origJob := job.DeepCopy()
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               ConditionStatsRecorded,
-		Status:             metav1.ConditionTrue,
-		Reason:             ReasonStatsRecorded,
-		Message:            "Migration statistics recorded on PodMigration",
-		ObservedGeneration: job.Generation,
-	})
-	_ = r.Status().Patch(ctx, job, client.MergeFrom(origJob))
 	return nil
 }
 
