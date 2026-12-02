@@ -1,6 +1,11 @@
 # Pod Migration Controller
 
-This controller provides **Pod Migration**—the ability to "move" a running Pod from one node to another while preserving its internal runtime state (including memory, CPU registers, and system sockets). It uses [GKE Pod Snapshots](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/pod-snapshots) to reliably capture the state of the pod and restore it. This feature requires the use of the [GKE Sandbox](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/sandbox-pods), which is based on the [gVisor](https://gvisor.dev/) container runtime.
+This controller provides **Pod Migration**—the ability to "move" a running Pod from one node to another while preserving its internal runtime state (including memory, CPU registers, and system sockets). A snapshot engine captures the state of the pod and restores it:
+
+- **[GKE Pod Snapshots](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/pod-snapshots)**, for Pods that run in [GKE Sandbox](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/sandbox-pods), which is based on the [gVisor](https://gvisor.dev/) container runtime.
+- **The experimental [CRIU engine](engines/criu/README.md)**, for regular `runc` Pods. It is for non-production test clusters only: see its [known limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha).
+
+Both engines can run in one cluster, on separate node pools (see [Installation & Upgrade Guide](#installation--upgrade-guide)).
 
 This controller implements Pod Migration by intercepting eviction requests (e.g. during node drains), triggering manual snapshots with container termination (`postCheckpoint: stop`), and managing the scheduling of replacement pods. This reduces downtime and prevents progress loss from evictions caused by:
 
@@ -106,13 +111,13 @@ Notes:
 
 ## Prerequisites
 
-Before deploying the Pod Migration Controller, ensure your cluster meets the following requirements:
+Before deploying the Pod Migration Controller, ensure your cluster meets the following requirements. Every installation needs a GKE Standard cluster (1) and cert-manager (3). Add a gVisor node pool (2) for GKE Pod Snapshots, CRIU nodes (4) for the experimental CRIU engine, or both.
 
-### 1. GKE Standard Cluster with Pod Snapshots Enabled
+### 1. GKE Standard Cluster
 
-A GKE Standard cluster with the GKE Pod Snapshots addon enabled.
+A GKE Standard cluster with Workload Identity enabled (`--workload-pool`). For GKE Pod Snapshots, enable the GKE Pod Snapshots addon (`--enable-pod-snapshots`); a cluster that runs only the CRIU engine doesn't need it.
 
-- **Minimum GKE Version**: `1.36.0-gke.2253000` or later (required to support GKE Pod Snapshots with VPA and manual triggers).
+- **Minimum GKE Version (GKE Pod Snapshots)**: `1.36.0-gke.2253000` or later (required to support GKE Pod Snapshots with VPA and manual triggers).
 - **Release Channel**: Depending on availability in your region, you may need to use the `Rapid` release channel to obtain a compatible version.
 
 Example cluster creation command (using Rapid channel):
@@ -126,9 +131,9 @@ gcloud container clusters create pod-migration-cluster \
   --project=<YOUR_PROJECT>
 ```
 
-### 2. gVisor Node Pool
+### 2. gVisor Node Pool (GKE Pod Snapshots)
 
-At least one node pool must have gVisor sandboxing enabled (`--sandbox=type=gvisor`) to run the sandboxed workloads:
+For GKE Pod Snapshots, at least one node pool must have gVisor sandboxing enabled (`--sandbox=type=gvisor`) to run the sandboxed workloads:
 
 ```bash
 gcloud container node-pools create gvisor-pool \
@@ -147,6 +152,30 @@ gcloud container node-pools create gvisor-pool \
 ```bash
 kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.15.0/cert-manager.yaml
 kubectl wait --for=condition=Available --timeout=5m -n cert-manager deployment/cert-manager-webhook
+```
+
+### 4. CRIU Nodes (Experimental)
+
+The CRIU engine is for non-production test clusters only (see [known limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha)). Its node agent runs on nodes that meet the [Node & Cluster Requirements](engines/criu/README.md#node--cluster-requirements). In short:
+
+- **Node image**: Ubuntu (`UBUNTU_CONTAINERD`) or Container-Optimized OS (`COS_CONTAINERD`) nodes without gVisor (see [Node images](engines/criu/README.md#node-images)).
+- **Runtime**: containerd 2.x and runc, with the kubelet's `ContainerCheckpoint` feature enabled and a kernel that passes `criu check`. containerd must be 2.0.x, 2.2.7 or later 2.2, 2.3.4 or later 2.3, or 2.4 or later, with `enable_experimental_restore_via_create` unset or `false`. The node agent checks this itself, and marks a node it refuses `pod-migrate.io/criu-ready: "false"`.
+- **Bucket access**: Workload Identity on the cluster (above), and the GKE metadata server (`--workload-metadata=GKE_METADATA`) on the node pool that runs the engine controller. The engine uses a bucket of its own (configured by ServiceAccount UID in [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)) as its own Kubernetes service accounts, never as the nodes' service account.
+- **Opt-in label**: every node that should run CRIU migrations carries `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)).
+- **Workloads**: single-container `runc` Pods with an explicit `command`, migrated between nodes of the same CPU family (see [How to Use Pod Migration](#step-1-opt-in-your-workload)).
+
+Example CRIU node pool (or `--image-type=COS_CONTAINERD`). GKE sets the opt-in label on every node of the pool, including nodes it creates later:
+
+```bash
+gcloud container node-pools create criu-pool \
+  --cluster=pod-migration-cluster \
+  --image-type=UBUNTU_CONTAINERD \
+  --workload-metadata=GKE_METADATA \
+  --node-labels=pod-migrate.io.node-restriction.kubernetes.io/criu-node=true \
+  --machine-type=n2-standard-4 \
+  --num-nodes=2 \
+  --zone=<YOUR_ZONE> \
+  --project=<YOUR_PROJECT>
 ```
 
 ---
@@ -172,50 +201,71 @@ kubectl wait --for=condition=Available --timeout=5m -n cert-manager deployment/c
 > The controller strictly enforces cross-namespace storage isolation in all modes. Storage locations (`spec.storage.location`) must be scoped to the namespace (`gs://<bucket>/<namespace>/...`).
 >
 > - **What breaks**: Existing single-namespace clusters configured with legacy un-scoped paths like `gs://<bucket>/snapshots` (or an empty root path `gs://<bucket>`) fail scoping validation on upgrade. The `PodMigration` transitions to `Ready=False` with reason `UnscopedStorageLocation`. In-flight migrations drain, after which the controller deletes the managed `PodSnapshotStorageConfig` (PSSC) and `PodSnapshotPolicy` (PSP). The eviction webhook then finds no `Ready` policy and allows cold evictions (`eviction_webhook.go:380`), causing live migration to quietly stop.
-> - **How to tell**: Run `kubectl get podmigrations -A` (look for `READY: False`, reason `UnscopedStorageLocation`) or inspect events with `kubectl get events -A --field-selector reason=UnscopedStorageLocation`.
-> - **How to fix**: Update `spec.storage.location` in each `PodMigration` to begin with its namespace: e.g. `gs://<bucket>/default/snapshots`. The controller immediately reconciles, recreates storage objects, and restores `Ready=True`. (Alternatively, `--allow-bucket-root-storage=true` can be passed to the controller for single-tenant clusters dedicated to a single namespace).
+> - **How to tell**: Check each `PodMigration`'s `Ready` condition with the `kubectl get podmigrations` query in step 7 of the upgrade below (look for `False`, reason `UnscopedStorageLocation`) or inspect events with `kubectl get events -A --field-selector reason=UnscopedStorageLocation` (and `reason=BucketReservedForRootStorage` if you use `--allow-bucket-root-storage-namespaces`).
+> - **How to fix**: Update `spec.storage.location` in each `PodMigration` to begin with its namespace: e.g. `gs://<bucket>/default/snapshots`. The controller immediately reconciles, recreates storage objects, and restores `Ready=True`. (Alternatively, `--allow-bucket-root-storage-namespaces=<namespace>=<bucket>` lets a namespace keep the root of the bucket bound to it, and reserves that bucket for the namespace. It is only appropriate when exactly one namespace can create PodMigrations on that bucket, and the `pod-migration-storage-location` admission policy rejects the bucket root regardless. `--allow-bucket-root-storage=true` on its own no longer allows any namespace: the controller refuses to start unless `--allow-bucket-root-storage-namespaces` binds at least one.)
 
-### Upgrading an Existing Installation (from v0.1.0 or earlier)
+### Upgrading an Existing Installation (Pre-Alpha Builds of `main`)
 
-Follow these ordered steps when upgrading an existing cluster:
+Follow these ordered steps when upgrading a cluster that runs a pre-alpha build of `main` to a release. Download and verify the release first (see [Step 1](#step-1-download-and-verify-the-release)), and skip the steps marked CRIU if you don't run the CRIU engine. A CRIU install that still serves `podsnapshot.gke.io` first follows [Upgrading an existing CRIU install from `podsnapshot.gke.io`](engines/criu/README.md#upgrading-an-existing-criu-install-from-podsnapshotgkeio).
 
-1. **Label Workload Namespaces**:
+> [!IMPORTANT]
+> **Upgrading from Single-Replica to Multi-Replica HA**:
+> The controller runs in High Availability (2 replicas) with active/standby Leader Election enabled by default. When upgrading an existing cluster from the legacy un-elected single-replica deployment, scale down and wait for the old pod to fully terminate before applying the HA manifests in step 5:
+>
+> ```bash
+> kubectl scale deployment/pod-migration-controller -n pod-migration-system --replicas=0
+> kubectl wait --for=delete pod -l app=pod-migration-controller -n pod-migration-system --timeout=60s
+> ```
+
+1. **Let In-Flight Migrations Finish**:
+   Wait until no `PodMigrationJob` is `Snapshotting`, `Evicting` or `Restoring`:
+   ```bash
+   kubectl get podmigrationjobs -A
+   ```
+2. **Label Workload Namespaces**:
    Label every namespace hosting workloads that use live migration:
    ```bash
    kubectl label namespace <target-namespace> pod-migration.gke.io/managed="true"
    ```
-2. **Label CRIU Nodes (CRIU)**:
-   If running the CRIU engine, label every node that should run CRIU migrations with `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` before applying the controller manifests. The upgraded controller starts a CRIU migration only from a node with this label: if the controller is upgraded first, every CRIU migration is ineligible until the nodes are labeled, and the Pod is evicted cold with a Warning `MigrationSkippedIneligible` event, even while the old CRIU agent still runs on its node. Restore placement also keeps a ReplicaSet or StatefulSet replacement off unlabeled nodes (see [Restore placement](engines/criu/README.md#restore-placement)). On GKE, label the node pool, so that the label survives node re-creation (upgrades, auto-repair, autoscaling):
+3. **Label CRIU Nodes (CRIU)**:
+   If running the CRIU engine, label every node that should run CRIU migrations with `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` before applying the controller manifests in step 5. The upgraded controller starts a CRIU migration only from a node with this label: if the controller is upgraded first, every CRIU migration is ineligible until the nodes are labeled, and the Pod is evicted cold with a Warning `MigrationSkippedIneligible` event, even while the old CRIU agent still runs on its node. Restore placement also keeps a ReplicaSet or StatefulSet replacement off unlabeled nodes (see [Restore placement](engines/criu/README.md#restore-placement)). On GKE, label the node pool, so that the label survives node re-creation (upgrades, auto-repair, autoscaling); on other clusters, label each node (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)):
    ```bash
    gcloud container node-pools update <YOUR_CRIU_NODE_POOL> --cluster=<YOUR_CLUSTER> --location=<YOUR_LOCATION> \
      --node-labels=<CURRENT_LABELS>,pod-migrate.io.node-restriction.kubernetes.io/criu-node=true
    # Or, for an individual node:
    kubectl label node <node> pod-migrate.io.node-restriction.kubernetes.io/criu-node=true
    ```
-   _Note_: `--node-labels` replaces the node pool's existing user-managed labels, so `<CURRENT_LABELS>` must list the ones to keep (see [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster)). That includes `pod-migrate.io/criu-node=true` if the nodes have it from an earlier build of `main`: keep it until step 4 is done, then remove it (see **Upgrading from `pod-migrate.io/criu-node`** there). The CRIU manifests in step 4 run the agent only on labeled nodes. So cordon every node that you leave unlabeled, then drain them now, before step 3, while their pods can still migrate and their agents can still clean up after the pods that CRIU restored there; cordoning them all first keeps a pod migrated off one from landing on another. Keep them cordoned until step 4 has removed their agents, then uncordon them (see [Removing a node from CRIU](engines/criu/README.md#removing-a-node-from-criu)).
-3. **Apply Controller Manifests**:
-   Apply the updated controller deployment and webhook manifests:
+   _Note_: `--node-labels` replaces the node pool's existing user-managed labels, so `<CURRENT_LABELS>` must list the ones to keep (see [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster)). That includes `pod-migrate.io/criu-node=true` if the nodes have it from an earlier build of `main`: keep it until step 6 is done, then remove it (see **Upgrading from `pod-migrate.io/criu-node`** there). The CRIU manifests in step 6 run the agent only on labeled nodes. So cordon every node that you leave unlabeled, then drain them now, before step 5, while their pods can still migrate and their agents can still clean up after the pods that CRIU restored there; cordoning them all first keeps a pod migrated off one from landing on another. Let the migrations that the drains start finish, as in step 1. Keep those nodes cordoned until step 6 has removed their agents, then uncordon them (see [Removing a node from CRIU](engines/criu/README.md#removing-a-node-from-criu)).
+4. **Create the Archive Signing Key (CRIU)**:
+   If running the CRIU engine, create the `pod-migrate-archive-signing-keys` Secret before step 6 if it doesn't exist yet: the agent's pods don't start without it (see [Archive signing](engines/criu/README.md#archive-signing)):
    ```bash
-   sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:latest|' controller/deploy.yaml | kubectl apply -f -
+   kubectl -n pod-migration-criu-system get secret pod-migrate-archive-signing-keys \
+     || kubectl -n pod-migration-criu-system create secret generic pod-migrate-archive-signing-keys \
+          --from-literal=k1="$(openssl rand -base64 48)"
+   ```
+5. **Apply Controller Manifests (CRDs + Controller)**:
+   Apply the release's `controller-install.yaml`, which bundles the controller CRDs, deployment, RBAC, and webhook manifests. If running the CRIU engine, apply it through the kustomization with your CRIU flags (see [Step 3](#step-3-deploy-the-pod-migration-controller)): applying `controller-install.yaml` on its own drops them, and CRIU Pods are then evicted without a migration.
+   ```bash
+   kubectl apply -f controller-install.yaml   # CRIU, instead: cp controller-install.yaml controller-overlay/ && kubectl apply -k controller-overlay/
    ```
    _Note_: Webhook configuration names (`mutating-webhook-configuration` and `validating-webhook-configuration`) are preserved in place, so nothing needs deleting and `kubectl apply` cleanly updates them without orphaned configurations. (During a rolling upgrade, a `reinvocationPolicy: IfNeeded` config can briefly reach an older controller replica before rollout completes; this is transient).
-4. **Apply Engine Manifests (CRIU)**:
-   If running the CRIU engine, apply its updated manifests while substituting your image registry and Workload Identity parameters (see [Deploy the CRIU Engine](engines/criu/README.md#storage-credentials)). `ENGINE_IMG`, `AGENT_IMG`, and `HOLDER_IMG` can be set to the images already running (e.g. read from the existing Deployment `pod-migrate-psengine` and DaemonSet `pod-migrate-agent` in `pod-migration-criu-system`):
+6. **Apply Engine Manifests and Storage Grants (CRIU)**:
+   If running the CRIU engine, apply the release's `criu-engine-install.yaml` (which bundles the CRIU CRDs, engine, and agent) with your Workload Identity values (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)), so that the engine, the agent and the holder all come from the same release. If the agent used the nodes' service account for its bucket before, first move the engine to a bucket of its own (see **Upgrading** under [Storage credentials](engines/criu/README.md#storage-credentials)). Drain CRIU nodes only after the agent rollout finishes: a migration whose checkpoint and restore run on agents of different versions can start cold (see **Upgrading** under [Archive signing](engines/criu/README.md#archive-signing)).
    ```bash
-   sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|${ENGINE_IMG}|g" \
-       -e "s|<YOUR_CRIU_AGENT_IMAGE>|${AGENT_IMG}|g" \
-       -e "s|<YOUR_CRIU_HOLDER_IMAGE>|${HOLDER_IMG}|g" \
-       -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
+   WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
+   IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
+   sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
        -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
-       engines/criu/deploy/deploy.yaml | kubectl apply -f -
+       criu-engine-install.yaml | kubectl apply -f -
+   kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
    ```
-   _Important_: Applying raw `engines/criu/deploy/deploy.yaml` without substituting placeholders will roll running engine and agent daemonset pods back to `<YOUR_CRIU_...>` placeholder images. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
+   _Important_: The agent exits at startup while a Workload Identity placeholder is left in place. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
 
    Then, if your CRIU bucket grants the engine's service accounts by namespace and name (as an earlier `patches/setup-criu-storage.sh` did, and as the manual steps in earlier versions of `engines/criu/README.md` had you do), run the current script on it. A grant by name also matches same-named service accounts in the project's other clusters. The script grants the two service accounts by UID and removes the grants by name, so another cluster that used the same bucket loses access to it: give that cluster a bucket of its own first (see **Upgrading from grants by name** under [Storage credentials](engines/criu/README.md#storage-credentials), and **Upgrading** there if the agent still used the nodes' VM service account):
    ```bash
    CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME>
    ```
-5. **Verify Upgrade**:
+7. **Verify Upgrade**:
    Verify that the live webhook configurations require `pod-migration.gke.io/managed: "true"`:
    ```bash
    kubectl get mutatingwebhookconfiguration mutating-webhook-configuration pod-migrate-psengine-restore-inject \
@@ -223,15 +273,68 @@ Follow these ordered steps when upgrading an existing cluster:
    kubectl get validatingwebhookconfiguration validating-webhook-configuration \
      -o jsonpath='{range .webhooks[*]}{.name}{"\t"}{.namespaceSelector.matchLabels}{"\n"}{end}'
    ```
-   The output should confirm `map[pod-migration.gke.io/managed:true]` on `veviction.podmigration.gke.io`, `mpodgate.podmigration.gke.io`, `mpodgate-runc.podmigration.gke.io`, and `restore-inject.psengine.pod-migrate.io` (while status and fence webhooks remain cluster-scoped without `matchLabels`).
+   The output should confirm `map[pod-migration.gke.io/managed:true]` on `veviction.podmigration.gke.io`, `mpodgate.podmigration.gke.io`, `mpodgate-runc.podmigration.gke.io`, and `restore-inject.psengine.pod-migrate.io` (while status and fence webhooks remain cluster-scoped without `matchLabels`). If running the CRIU engine, check that every labeled node is CRIU-ready (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)). Then check that every `PodMigration` is `Ready=True`:
+   ```bash
+   kubectl get podmigrations -A \
+     -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,REASON:.status.conditions[?(@.type=="Ready")].reason'
+   ```
 
 ### Fresh Installation
 
-Follow these steps to deploy the Pod Migration Controller for a new installation once the prerequisites are met:
+Follow these steps to deploy the Pod Migration Controller for a new installation once the prerequisites are met. You install from the assets of a [GitHub Release](https://github.com/gke-labs/pod-migration/releases), whose manifests pin the release's images to the release version (and immutable `@sha256` digest when published by the release workflow). Pick the track for the engines you run:
 
-#### Step 1: One-Time Snapshot Storage & Workload Identity Configuration
+| Track | Cluster (see [Prerequisites](#prerequisites)) | Snapshot storage | Controller flags (Step 3) | CRIU steps (Step 4) |
+| :--- | :--- | :--- | :--- | :--- |
+| **A: GKE Pod Snapshots (gVisor)** | GKE Standard `1.36.0-gke.2253000` or later, with `--enable-pod-snapshots` and a gVisor node pool | `patches/setup-storage.sh` (Step 2) | None (defaults) | None |
+| **B: CRIU (test clusters)** | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu` | Opt-in label, signing key, filled `criu-engine-install.yaml`, `criu-ready` check, CRIU bucket |
+| **C: Both (test clusters)** | Separate gVisor and CRIU node pools; one engine per namespace | Both scripts, two buckets (Steps 2 and 4) | `--migratable-runtime-classes=gvisor,@default`<br>`--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu` | As Track B |
 
-Run the provided setup script to automatically create the GCS bucket, configure IAM permissions for Workload Identity, and create the test Kubernetes Service Account (KSA):
+> [!WARNING]
+> Tracks B and C install the experimental CRIU engine: use them only on non-production test clusters. See [Known Limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha).
+
+- Take every component from one release: don't mix its assets with manifests from `main`, and run the setup scripts from the same release tag (Step 1 checks it out).
+- Keep the CRIU flags in the kustomization of Step 3: applying `controller-install.yaml` on its own drops them.
+- The release's images, for example to mirror them, are `ghcr.io/gke-labs/pod-migration-controller`, `ghcr.io/gke-labs/pod-migration-criu-engine`, `ghcr.io/gke-labs/pod-migration-criu-agent` and `ghcr.io/gke-labs/pod-migration-criu-holder`, tagged with the release version (for example `v0.1.0-alpha`).
+
+#### Step 1: Download and Verify the Release
+
+Check out the release tag, which provides the setup scripts, verification helper, and sample `PodMigration`, then download the release manifests and verify their `.sha256` checksums. Track A needs only `controller-install.yaml` (and its `.sha256`); Tracks B and C also download `criu-engine-install.yaml` (the release also publishes a combined `install.yaml`). Run the following steps from this directory.
+
+```bash
+VERSION=v0.1.0-alpha
+git clone --depth 1 --branch "${VERSION}" https://github.com/gke-labs/pod-migration.git
+cd pod-migration
+BASE="https://github.com/gke-labs/pod-migration/releases/download/${VERSION}"
+for f in controller-install.yaml controller-install.yaml.sha256; do
+  curl -fsSLO "${BASE}/${f}"
+done
+# Tracks B and C also download the CRIU engine manifest:
+for f in criu-engine-install.yaml criu-engine-install.yaml.sha256; do
+  curl -fsSLO "${BASE}/${f}"
+done
+
+# Verify SHA-256 checksums (Linux):
+sha256sum -c controller-install.yaml.sha256
+sha256sum -c criu-engine-install.yaml.sha256   # Tracks B and C
+# On macOS, replace `sha256sum -c` with `shasum -a 256 -c`.
+```
+
+**Optional — verify Cosign image signatures (requires `cosign`).** All tracks can verify the keyless GitHub OIDC signatures for the full 4-image release set using the release's `digests.txt` asset before applying:
+
+```bash
+for f in digests.txt digests.txt.sha256; do
+  curl -fsSLO "${BASE}/${f}"
+done
+sha256sum -c digests.txt.sha256   # On macOS: shasum -a 256 -c digests.txt.sha256
+tools/release/sign_images.sh --mode verify \
+  --digests-file digests.txt \
+  --cert-identity-regexp "^https://github\\.com/gke-labs/pod-migration/\\.github/workflows/release\\.yaml@refs/tags/${VERSION//./\\.}$" \
+  --cert-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+#### Step 2: Configure GKE Pod Snapshots Storage (Tracks A and C)
+
+**GKE Pod Snapshots (Tracks A and C).** Run the provided setup script to automatically create the GCS bucket, configure IAM permissions for Workload Identity, and create the test Kubernetes Service Account (KSA) (Track B skips straight to Step 3; CRIU's bucket is configured in Step 4 after deploying the CRIU engine so `patches/setup-criu-storage.sh` can bind its ServiceAccount UIDs):
 
 ```bash
 chmod +x patches/setup-storage.sh
@@ -244,73 +347,118 @@ _This script performs the following:_
 - **Single-Tenant Mode (`MODE=single-tenant`, default)**: Configures dedicated bucket storage (`tokenSource: podKSA`). Binds `roles/storage.objectUser` and `roles/storage.bucketViewer` to all KSAs in the `default` namespace and to the GKE container engine robot service account. Creates KSA `pm-test-ksa` in the `default` namespace.
 - **Multi-Tenant Mode (`MODE=multi-tenant`)**: Configures shared-bucket storage with path-restricted tokens (`tokenSource: federatedP4SA`). Binds `roles/storage.admin` to the GKE node service account (`service-${PROJECT_NUMBER}@gcp-sa-gkenode.iam.gserviceaccount.com`), creates per-namespace managed folders, and grants workload KSAs zero bucket-wide permissions. Pass a comma-separated list of namespaces as the 5th argument (e.g. `"tenant-a,tenant-b"`). See [Multi-Tenant Snapshot Storage Architecture & Guidance](docs/storage-multitenancy.md).
 
-This bucket is for GKE Pod Snapshots. The experimental CRIU engine needs a bucket of its own, which grants object access to its two service accounts, by UID, and to nobody else: an archive is a full memory dump. Once the CRIU engine is deployed (see "Installing on a Test Cluster" in `engines/criu/README.md`), set one up with `CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION]`, with `<CONTEXT>` the kubectl context of the engine's cluster (the script reads the UIDs of the engine's service accounts there), and point only the `PodMigration`s of namespaces that only CRIU serves at it (see "Storage credentials" in `engines/criu/README.md`).
-
-#### Step 2: Install CRDs
-
-Install the custom resource definitions for the pod migration controller:
-
-```bash
-kubectl apply -f controller/config/crd/bases/
-```
-
 #### Step 3: Deploy the Pod Migration Controller
 
-The controller manager orchestrates the migration lifecycle and hosts the admission webhooks.
+The controller manager orchestrates the migration lifecycle and hosts the admission webhooks. `controller-install.yaml` includes both the controller CRDs and the controller Deployment, RBAC, and webhook configurations.
 
-1.  **Build and push the controller image:**
+**Track A** uses the controller's default flags:
 
-    ```bash
-    make -C controller docker-build IMG=<YOUR_REGISTRY>/pod-migration-controller:latest
-    docker push <YOUR_REGISTRY>/pod-migration-controller:latest
-    ```
+```bash
+kubectl apply -f controller-install.yaml
+kubectl rollout status deployment/pod-migration-controller -n pod-migration-system
+```
 
-2.  **Configure the GCS Bucket:**
-    Edit `controller/podmigration-config.yaml` to configure your target GCS bucket for snapshots (remembering that storage locations must begin with the namespace, e.g. `gs://<bucket>/default/snapshots`):
+**Tracks B and C** add the CRIU flags with a kustomize patch, as `verification-suite/kind/up.sh` does. These are Track B's flags; for Track C, use `--migratable-runtime-classes=gvisor,@default` and `--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu` instead (see [How to Use Pod Migration](#step-1-opt-in-your-workload)):
 
-    ```yaml
-    spec:
-      storage:
-        location: gs://<YOUR_BUCKET_NAME>/default/snapshots
-    ```
+```bash
+mkdir -p controller-overlay
+cp controller-install.yaml controller-overlay/
+cat > controller-overlay/kustomization.yaml <<'EOF'
+resources: [controller-install.yaml]
+patches:
+- target: {kind: Deployment, name: pod-migration-controller}
+  patch: |-
+    - {op: add, path: /spec/template/spec/containers/0/args/-, value: "--migratable-runtime-classes=@default"}
+    - {op: add, path: /spec/template/spec/containers/0/args/-, value: "--runtime-class-engines=@default=criu"}
+EOF
+kubectl apply -k controller-overlay/
+kubectl rollout status deployment/pod-migration-controller -n pod-migration-system
+```
 
-    > [!WARNING]
-    > **Upgrade Action Required: Mandatory Storage Namespace Scoping**:
-    > The controller strictly enforces cross-namespace storage isolation in all modes. Storage locations (`spec.storage.location`) must be scoped to the namespace (`gs://<bucket>/<namespace>/...`).
-    >
-    > - **What breaks**: Existing single-namespace clusters configured with legacy un-scoped paths like `gs://<bucket>/snapshots` (or an empty root path `gs://<bucket>`) fail scoping validation on upgrade. The `PodMigration` transitions to `Ready=False` with reason `UnscopedStorageLocation`. In-flight migrations drain, after which the controller deletes the managed `PodSnapshotStorageConfig` (PSSC) and `PodSnapshotPolicy` (PSP). The eviction webhook then finds no `Ready` policy and allows cold evictions (`eviction_webhook.go:380`), causing live migration to quietly stop.
-    > - **How to tell**: Run `kubectl get podmigrations -A` (look for `READY: False`, reason `UnscopedStorageLocation`) or inspect events with `kubectl get events -A --field-selector reason=UnscopedStorageLocation` (and `reason=BucketReservedForRootStorage` if you use `--allow-bucket-root-storage-namespaces`).
-    > - **How to fix**: Update `spec.storage.location` in each `PodMigration` to begin with its namespace: e.g. `gs://<bucket>/default/snapshots`. The controller immediately reconciles, recreates storage objects, and restores `Ready=True`. (Alternatively, `--allow-bucket-root-storage-namespaces=<namespace>=<bucket>` lets a namespace keep the root of the bucket bound to it, and reserves that bucket for the namespace. It is only appropriate when exactly one namespace can create PodMigrations on that bucket, and the `pod-migration-storage-location` admission policy rejects the bucket root regardless. `--allow-bucket-root-storage=true` on its own no longer allows any namespace: the controller refuses to start unless `--allow-bucket-root-storage-namespaces` binds at least one.)
+#### Step 4: Deploy the CRIU Engine (Tracks B and C)
 
-3.  **Deploy the Controller:**
-    Apply the manifests by replacing the `<YOUR_CONTROLLER_IMAGE>` placeholder:
-    ```bash
-    sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:latest|' controller/deploy.yaml | kubectl apply -f -
+**Label the CRIU nodes.** Label every node that should run CRIU migrations with `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true`. The node agent runs only on labeled Linux nodes without gVisor, and the controller and the engine migrate Pods only from labeled nodes (see [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster)):
 
-    # Apply the storage config
-    kubectl apply -f controller/podmigration-config.yaml
+- **GKE**: set the label on the node pool with `--node-labels` (see [4. CRIU Nodes](#4-criu-nodes-experimental)), so that GKE puts it on every node of the pool, including the nodes it re-creates or adds later. On an existing pool, `gcloud container node-pools update` replaces the pool's existing user labels with `--node-labels`, so list the ones to keep too.
+- **Other clusters**: label each node with `kubectl` once it has joined the cluster. Label every node added later too, including the nodes an autoscaler adds: until it's labeled, a node runs no agent.
+- **kind**: `verification-suite/kind/up.sh` labels its two workers after it creates the cluster (see [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind)).
 
-    # Verify deployment status
-    kubectl rollout status deployment/pod-migration-controller -n pod-migration-system
-    ```
+```bash
+# GKE, existing node pool: print its labels, then pass them along with the opt-in label.
+gcloud container node-pools describe <CRIU_NODE_POOL> \
+  --cluster=<CLUSTER> --location=<LOCATION> --format='value(config.labels)'
+# <CURRENT_LABELS>: the key=value pairs printed above, with ';' replaced by ','
+gcloud container node-pools update <CRIU_NODE_POOL> \
+  --cluster=<CLUSTER> --location=<LOCATION> \
+  --node-labels=<CURRENT_LABELS>,pod-migrate.io.node-restriction.kubernetes.io/criu-node=true
 
-> [!IMPORTANT]
-> **Upgrading from Single-Replica to Multi-Replica HA**:
-> The controller runs in High Availability (2 replicas) with active/standby Leader Election enabled by default. When upgrading an existing cluster from the legacy un-elected single-replica deployment, scale down and wait for the old pod to fully terminate before applying the HA manifests:
->
-> ```bash
-> kubectl scale deployment/pod-migration-controller -n pod-migration-system --replicas=0
-> kubectl wait --for=delete pod -l app=pod-migration-controller -n pod-migration-system --timeout=60s
-> sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:latest|' controller/deploy.yaml | kubectl apply -f -
-> ```
+# Other clusters, for each node:
+kubectl label node <node> pod-migrate.io.node-restriction.kubernetes.io/criu-node=true
+```
 
-#### Step 4: Deploy Validating Policies (Optional)
+**Deploy the engine.** `criu-engine-install.yaml` bundles the CRIU CRDs, engine controller, and node agent. Set `WORKLOAD_POOL` and `IDENTITY_PROVIDER` to your cluster's values (see [Storage credentials](engines/criu/README.md#storage-credentials)). Create the archive signing key before applying the manifest: the agent's pods don't start without it (see [Archive signing](engines/criu/README.md#archive-signing)).
+
+```bash
+WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
+IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
+kubectl create namespace pod-migration-criu-system --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n pod-migration-criu-system create secret generic pod-migrate-archive-signing-keys \
+  --from-literal=k1="$(openssl rand -base64 48)"
+sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
+    -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
+    criu-engine-install.yaml | kubectl apply -f -
+kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
+kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
+```
+
+**Configure the CRIU bucket.** The experimental CRIU engine needs a bucket of its own that grants object access to its two service accounts by UID, and to nobody else: an archive is a full memory dump. Run the script with `<CONTEXT>` set to the kubectl context of the engine's cluster (the script reads the UIDs of the engine's service accounts there), and point only `PodMigration`s of namespaces served by CRIU at this bucket (see [Storage credentials](engines/criu/README.md#storage-credentials)):
+
+```bash
+CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION]
+```
+
+**Check that the labeled nodes are CRIU-ready.** `rollout status` succeeds even when no node runs the agent. Each agent marks its node `pod-migrate.io/criu-ready: "true"` once the node passes its checks, or `"false"` with the reason in `pod-migrate.io/criu-reason`, and the controller migrates Pods with CRIU only from ready nodes:
+
+```bash
+kubectl get nodes -l pod-migrate.io.node-restriction.kubernetes.io/criu-node=true \
+  -o custom-columns='NODE:.metadata.name,CRIU-READY:.metadata.annotations.pod-migrate\.io/criu-ready,REASON:.metadata.annotations.pod-migrate\.io/criu-reason'
+```
+
+#### Step 5: Configure Workload Namespaces
+
+Label each namespace that uses live migration, and create its `PodMigration`, whose storage location must begin with the namespace (see **Mandatory Storage Namespace Scoping** above). Point it at the GKE Pod Snapshots bucket for gVisor workloads, or at the CRIU bucket for a namespace that only CRIU serves; in Track C, serve each namespace with one engine (see [Storage credentials](engines/criu/README.md#storage-credentials)). Edit `controller/podmigration-config.yaml`, which configures the `default` namespace:
+
+```yaml
+spec:
+  storage:
+    location: gs://<YOUR_BUCKET_NAME>/default/snapshots
+```
+
+```bash
+kubectl label namespace default pod-migration.gke.io/managed="true"
+kubectl apply -f controller/podmigration-config.yaml
+```
+
+#### Step 6: Deploy Validating Policies (Optional)
 
 To reject incompatible workloads (e.g. BEAM/fsnotify) at admission time:
 
 ```bash
 kubectl apply -f patches/gke-pod-snapshot-admission-webhook.yaml
 ```
+
+### Build from Source
+
+To run a build of `main` instead of a release, build and push the images yourself, and apply the source manifests from your checkout in place of the release assets, replacing their `<YOUR_*_IMAGE>` placeholders. For the controller (Step 3):
+
+```bash
+make -C controller docker-build IMG=<YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>
+docker push <YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>
+kubectl apply -f controller/config/crd/bases/
+sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>|' controller/deploy.yaml | kubectl apply -f -
+```
+
+To add the CRIU flags, write the `sed` output to `controller-overlay/controller-install.yaml` and apply the kustomization of Step 3 instead. For the CRIU engine, build its three images and apply `engines/criu/deploy/` as described in [Building & Testing](engines/criu/README.md#building--testing) and [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster).
 
 ---
 
@@ -530,15 +678,15 @@ kubectl label namespace <target-namespace> pod-migration.gke.io/managed="true"
 
 This namespace label scopes mutating admission webhooks (`mpodgate` and CRIU `restore-inject`) and admission policies to target pods at `CREATE` without cluster-wide blast radius, and ensures reinvocation runs if another webhook (such as `workload-class`) injects `pod-migration.gke.io/enabled: "true"` at creation (#303).
 
-Add the label `pod-migration.gke.io/enabled: "true"` to your workload Pod template and ensure the Pod uses the `gvisor` runtime.
+Add the label `pod-migration.gke.io/enabled: "true"` to your workload Pod template. With GKE Pod Snapshots, ensure the Pod uses the `gvisor` runtime. With the experimental CRIU engine, the Pod is a `runc` Pod with a single container and an explicit `command` (see the CRIU example below).
 
-The eviction webhook only migrates Pods whose runtime class is listed in the controller flag `--migratable-runtime-classes` (default `gvisor`; the token `@default` matches Pods that set no `runtimeClassName`). Only list a class that your installed snapshot engine supports: GKE Pod Snapshots supports `gvisor`.
+The eviction webhook only migrates Pods whose runtime class is listed in the controller flag `--migratable-runtime-classes` (default `gvisor`; the token `@default` matches Pods that set no `runtimeClassName`). Only list a class that your installed snapshot engine supports: GKE Pod Snapshots supports `gvisor`, and the CRIU engine supports `@default` and `runc`.
 
 A snapshot engine serves each migratable runtime class. By default, the controller registers only GKE Pod Snapshots (`gke-pod-snapshots`, using `podsnapshot.gke.io`), which serves every class in `--migratable-runtime-classes`. When `--runtime-class-engines` routes a class to `criu` (for example `--migratable-runtime-classes=gvisor,@default` and `--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu`) or `--criu-api-group` is set, the controller also registers the experimental CRIU engine (`criu`), defaulting to `criu.podmigration.gke.io` (`criu.podmigration.gke.io/ps-name`) so both engines coexist in the same cluster without CRD collisions. A `PodMigration` overrides routes for its namespace with the `pod-migration.gke.io/runtime-class-engines` annotation, in the same syntax; its `EngineRoutesValid` condition reports whether the annotation is valid. A Pod whose class no engine serves is evicted without a migration. So is a Pod that its engine can't migrate, for example a Pod the CRIU engine refuses because its container has no explicit `command`: the eviction webhook and preemption controller record a `Warning MigrationSkippedIneligible` event on the Pod that names the engine and its reason (#275). The engine picked for a Pod is recorded on its `PodMigrationJob` (annotation `pod-migration.gke.io/engine`) and serves the job to the end; a job that names an engine the controller doesn't have fails with reason `EngineNotRegistered`.
 
 An engine that does not fence the source Pod after checkpointing (`FencingNone` or unset) leaves the source running alongside the replacement until evicted. To migrate a Pod using an unfenced engine, the Pod must explicitly opt in with the annotation `pod-migration.gke.io/allow-unfenced: "true"`. Without this annotation, the eviction webhook and preemption controller refuse live migration, record a `Warning MigrationSkippedUnfencedEngine` event on the Pod, and fall back to cold eviction.
 
-Example (Deployment):
+Example (Deployment, GKE Pod Snapshots):
 
 ```yaml
 apiVersion: apps/v1
@@ -559,7 +707,35 @@ spec:
       runtimeClassName: gvisor # Required for GKE Pod Snapshots
       containers:
         - name: app
-          image: my-app-image:latest
+          image: <YOUR_APP_IMAGE>
+```
+
+Example (Deployment, CRIU engine with `--runtime-class-engines=@default=criu`): the Pod sets no `runtimeClassName`, has exactly one container (no sidecar init containers, no `hostNetwork`), and sets an explicit `command`, which the engine needs so that a replacement whose restore fails can still start cold. It runs on nodes that carry the CRIU opt-in label. A Pod outside this scope is evicted without a migration, with a Warning `MigrationSkippedIneligible` event (see the workload scope in [Node & Cluster Requirements](engines/criu/README.md#node--cluster-requirements)).
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-runc-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: my-runc-app
+  template:
+    metadata:
+      labels:
+        app: my-runc-app
+        pod-migration.gke.io/enabled: "true" # Enables migration orchestration
+    spec:
+      # No runtimeClassName: a runc Pod, which @default routes to CRIU
+      nodeSelector:
+        pod-migrate.io.node-restriction.kubernetes.io/criu-node: "true" # CRIU nodes only
+      containers: # Exactly one container
+        - name: app
+          image: <YOUR_APP_IMAGE>
+          command: ["/app/server"] # Explicit command, required by the CRIU engine
+          args: ["--port=8080"]
 ```
 
 #### Readiness Probe Initial Delay (#141)

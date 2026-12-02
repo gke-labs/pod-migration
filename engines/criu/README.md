@@ -1451,6 +1451,15 @@ read, delete or corrupt the checkpoint archives.
 
 ## Installing on a Test Cluster
 
+To install or upgrade from a release, follow Track B or C of the root
+README's [Installation & Upgrade Guide](../../README.md#installation--upgrade-guide):
+it applies the release's `criu-engine-install.yaml`, which bundles the CRIU
+CRDs and deployment with release-pinned images. The steps below install from
+source instead: they apply `deploy/crds.yaml` and `deploy/deploy.yaml` with
+images that you build and push yourself (see
+[Building & Testing](#building--testing)). The node labeling below applies
+to both.
+
 Label the nodes that should run CRIU migrations with
 `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true`. The
 `pod-migrate-agent` DaemonSet schedules only onto Linux, non-`gVisor` nodes
