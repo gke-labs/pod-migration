@@ -2308,7 +2308,74 @@ func TestCanAdoptVPAUpsize(t *testing.T) {
 		t.Errorf("expected resizePolicy RestartContainer on init container to return false")
 	}
 
-	// 10. Nil / empty checks
+	// 10. Native sidecar (init container) limit shrink (512Mi -> 64Mi) while main container upsized -> returns false (#349)
+	originWithSidecar := append(originRecs, pmv1alpha1.ContainerResourceRecord{
+		Name: "sidecar",
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	})
+	pSidecarShrink := pGrow.DeepCopy()
+	pSidecarShrink.Spec.InitContainers = []corev1.Container{
+		{
+			Name: "sidecar",
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("64Mi"),
+				},
+			},
+		},
+	}
+	if canAdoptVPAUpsize(pSidecarShrink, originWithSidecar) {
+		t.Errorf("expected sidecar limit downscale to return false")
+	}
+
+	// 11. Pod-level memory limit shrink (4Gi -> 1500Mi) -> returns false (#349)
+	originWithPodLevel := append(originRecs, pmv1alpha1.ContainerResourceRecord{
+		Name: "",
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
+		},
+	})
+	pPodLevelShrink := pGrow.DeepCopy()
+	pPodLevelShrink.Spec.Resources = &corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("1500Mi"),
+		},
+	}
+	if canAdoptVPAUpsize(pPodLevelShrink, originWithPodLevel) {
+		t.Errorf("expected pod-level limit downscale to return false")
+	}
+
+	// 12. No origin limit (unlimited) -> newly added 1100Mi limit on replacement -> returns false (#349)
+	originUnlimited := []pmv1alpha1.ContainerResourceRecord{
+		{
+			Name: "worker",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+		},
+	}
+	pNewLimit := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("2Gi")
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("1100Mi"),
+		}
+	})
+	if canAdoptVPAUpsize(pNewLimit, originUnlimited) {
+		t.Errorf("expected newly added limit to an unlimited source to return false")
+	}
+
+	// 13. Requests-only growth (controlledValues: RequestsOnly) -> returns true (#349)
+	pReqOnlyGrow := podWith(func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("2Gi")
+	})
+	if !canAdoptVPAUpsize(pReqOnlyGrow, originRecs) {
+		t.Errorf("expected requests-only growth to return true")
+	}
+
+	// 14. Nil / empty checks
 	if canAdoptVPAUpsize(nil, originRecs) {
 		t.Errorf("nil pod should return false")
 	}
@@ -2504,5 +2571,126 @@ func TestPodGateInjector_Handle_PreservesVPAUpsizedResources(t *testing.T) {
 	}
 	if !revertedRestartMem {
 		t.Errorf("Expected RestartContainer replacement to be reverted to origin sizes (2Gi limit), but got patches: %+v", respRestart.Patches)
+	}
+
+	// 5. Contrast: Native sidecar (init container) limit shrink DOES get reverted to origin resources (#349)
+	rsSidecar := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-sidecar",
+			Namespace: namespace,
+			UID:       "rs-uid-sidecar",
+		},
+	}
+	if err := fakeClient.Create(context.Background(), rsSidecar); err != nil {
+		t.Fatalf("create rs sidecar: %v", err)
+	}
+	pmjWithSidecar := pmj.DeepCopy()
+	pmjWithSidecar.Name = "pmj-sidecar-shrink"
+	pmjWithSidecar.ResourceVersion = ""
+	pmjWithSidecar.Labels = map[string]string{
+		util.LabelParentName: "web-rs-sidecar",
+		util.LabelParentKind: "ReplicaSet",
+		util.LabelParentUID:  "rs-uid-sidecar",
+	}
+	pmjWithSidecar.Status.OriginContainerResources = append(pmjWithSidecar.Status.OriginContainerResources, pmv1alpha1.ContainerResourceRecord{
+		Name: "sidecar",
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	})
+	if err := fakeClient.Create(context.Background(), pmjWithSidecar); err != nil {
+		t.Fatalf("create pmj with sidecar: %v", err)
+	}
+	sidecarPod := upsizedPod.DeepCopy()
+	sidecarPod.Name = "sidecar-shrink-pod"
+	sidecarPod.OwnerReferences = []metav1.OwnerReference{
+		{
+			APIVersion: "apps/v1",
+			Kind:       "ReplicaSet",
+			Name:       "web-rs-sidecar",
+			UID:        "rs-uid-sidecar",
+			Controller: &isController,
+		},
+	}
+	sidecarPod.Spec.InitContainers = []corev1.Container{
+		{
+			Name: "sidecar",
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("64Mi"),
+				},
+			},
+		},
+	}
+	sidecarBytes, _ := json.Marshal(sidecarPod)
+	reqSidecar := req
+	reqSidecar.Name = sidecarPod.Name
+	reqSidecar.Object.Raw = sidecarBytes
+	respSidecar := injector.Handle(context.Background(), reqSidecar)
+	if !respSidecar.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respSidecar.Result)
+	}
+	var revertedSidecar bool
+	for _, p := range respSidecar.Patches {
+		if strings.Contains(p.Path, "/spec/initContainers/0/resources") && strings.Contains(fmt.Sprintf("%v", p.Value), "512Mi") {
+			revertedSidecar = true
+		}
+	}
+	if !revertedSidecar {
+		t.Errorf("Expected sidecar-shrunk replacement to be reverted to origin sizes (512Mi limit), but got patches: %+v", respSidecar.Patches)
+	}
+
+	// 6. Contrast: CRIU engine replacement DOES NOT adopt upsize, but reverts to origin resources (#349)
+	rsCRIU := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-criu",
+			Namespace: namespace,
+			UID:       "rs-uid-criu",
+		},
+	}
+	if err := fakeClient.Create(context.Background(), rsCRIU); err != nil {
+		t.Fatalf("create rs criu: %v", err)
+	}
+	pmjCRIU := pmj.DeepCopy()
+	pmjCRIU.Name = "pmj-criu-vpa"
+	pmjCRIU.ResourceVersion = ""
+	pmjCRIU.Labels = map[string]string{
+		util.LabelParentName: "web-rs-criu",
+		util.LabelParentKind: "ReplicaSet",
+		util.LabelParentUID:  "rs-uid-criu",
+	}
+	pmjCRIU.Annotations = map[string]string{
+		engine.AnnotationEngine: engine.CRIUName,
+	}
+	if err := fakeClient.Create(context.Background(), pmjCRIU); err != nil {
+		t.Fatalf("create criu pmj: %v", err)
+	}
+	criuReplPod := upsizedPod.DeepCopy()
+	criuReplPod.Name = "criu-repl-pod"
+	criuReplPod.OwnerReferences = []metav1.OwnerReference{
+		{
+			APIVersion: "apps/v1",
+			Kind:       "ReplicaSet",
+			Name:       "web-rs-criu",
+			UID:        "rs-uid-criu",
+			Controller: &isController,
+		},
+	}
+	criuReplBytes, _ := json.Marshal(criuReplPod)
+	reqCRIU := req
+	reqCRIU.Name = criuReplPod.Name
+	reqCRIU.Object.Raw = criuReplBytes
+	respCRIU := injector.Handle(context.Background(), reqCRIU)
+	if !respCRIU.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respCRIU.Result)
+	}
+	var revertedCRIUMem bool
+	for _, p := range respCRIU.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") && strings.Contains(fmt.Sprintf("%v", p.Value), "2Gi") {
+			revertedCRIUMem = true
+		}
+	}
+	if !revertedCRIUMem {
+		t.Errorf("Expected CRIU engine replacement to be reverted to origin sizes (2Gi limit), but got patches: %+v", respCRIU.Patches)
 	}
 }

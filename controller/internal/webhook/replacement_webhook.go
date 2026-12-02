@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -334,12 +335,13 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 		pmj.Status.SnapshotRef != "" &&
 		len(pmj.Status.OriginContainerResources) > 0 {
 
-		isGKEEngine := false
-		if eng, ok := a.podEngine(ctx, pod); ok && eng.Name() == engine.GKEPodSnapshotsName {
-			isGKEEngine = true
-		} else if pmj.Annotations != nil && pmj.Annotations[engine.AnnotationEngine] == engine.GKEPodSnapshotsName {
-			isGKEEngine = true
+		engineName := engine.GKEPodSnapshotsName
+		if pmj.Annotations != nil {
+			if ann, ok := pmj.Annotations[engine.AnnotationEngine]; ok && strings.TrimSpace(ann) != "" {
+				engineName = strings.TrimSpace(ann)
+			}
 		}
+		isGKEEngine := (engineName == engine.GKEPodSnapshotsName)
 
 		if isGKEEngine && canAdoptVPAUpsize(pod, pmj.Status.OriginContainerResources) {
 			logger.Info("Preserving VPA upsized container resources on warm replacement pod",
@@ -387,19 +389,19 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 // origin allocations (#349).
 //
 // Invariants:
-// 1. No container in the pod may specify resizePolicy: RestartContainer for CPU or Memory.
-// 2. Across all containers matching an origin record:
-//   - Memory limit is at least the origin recorded memory limit (and at least origin request).
-//   - CPU limit is at least the origin recorded CPU limit (and at least origin request).
+// 1. No container or init container in the pod may specify resizePolicy: RestartContainer for CPU or Memory.
+// 2. Across all containers and init containers matching an origin record, and pod-level resources:
+//   - If origin had a limit, the replacement limit must be at least origin limit (and at least origin request).
+//   - If origin had no limit (unlimited), the replacement must not specify a limit (no new limit added, fail closed).
 //   - Neither memory nor CPU request has decreased below origin request.
-//
-// 3. At least one resource limit or request grew across the containers.
+//   - If origin had an init/sidecar container or pod-level record, it must not shrink.
+// 3. At least one resource limit or request grew across the containers, init containers, or pod-level resources.
 func canAdoptVPAUpsize(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) bool {
 	if pod == nil || len(originResources) == 0 {
 		return false
 	}
 
-	// 1. Invariant: no container may specify resizePolicy: RestartContainer.
+	// 1. Invariant: no container or init container may specify resizePolicy: RestartContainer.
 	for _, c := range pod.Spec.Containers {
 		for _, pol := range c.ResizePolicy {
 			if pol.RestartPolicy == corev1.RestartContainer {
@@ -422,61 +424,98 @@ func canAdoptVPAUpsize(pod *corev1.Pod, originResources []pmv1alpha1.ContainerRe
 
 	hasGrowth := false
 
+	// Helper to check resource upsize rules between replacement and origin:
+	checkResources := func(newReq, newLim, origReq, origLim corev1.ResourceList) (growth bool, ok bool) {
+		for _, res := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			origLimVal, hasOrigLim := origLim[res]
+			newLimVal, hasNewLim := newLim[res]
+			origHasLim := hasOrigLim && !origLimVal.IsZero()
+			newHasLim := hasNewLim && !newLimVal.IsZero()
+
+			if origHasLim {
+				if !newHasLim || newLimVal.Cmp(origLimVal) < 0 {
+					return false, false // limit removed or shrank below origin limit
+				}
+				if newLimVal.Cmp(origLimVal) > 0 {
+					growth = true
+				}
+			} else {
+				// Origin had no limit (unlimited). Adding a limit constrains the container (fail closed, #349).
+				if newHasLim {
+					return false, false
+				}
+			}
+
+			origReqVal, hasOrigReq := origReq[res]
+			newReqVal, hasNewReq := newReq[res]
+			origHasReq := hasOrigReq && !origReqVal.IsZero()
+			newHasReq := hasNewReq && !newReqVal.IsZero()
+
+			if origHasReq {
+				// New limit cannot be less than origin request
+				if newHasLim && newLimVal.Cmp(origReqVal) < 0 {
+					return false, false
+				}
+				if !newHasReq || newReqVal.Cmp(origReqVal) < 0 {
+					return false, false // request removed or shrank below origin request
+				}
+				if newReqVal.Cmp(origReqVal) > 0 {
+					growth = true
+				}
+			} else {
+				if newHasReq {
+					growth = true
+				}
+			}
+		}
+		return growth, true
+	}
+
 	for _, c := range pod.Spec.Containers {
 		rec, ok := byName[c.Name]
 		if !ok {
 			continue
 		}
+		growth, ok := checkResources(c.Resources.Requests, c.Resources.Limits, rec.Requests, rec.Limits)
+		if !ok {
+			return false
+		}
+		if growth {
+			hasGrowth = true
+		}
+	}
 
-		// Check Memory Limit:
-		if origLim, exists := rec.Limits[corev1.ResourceMemory]; exists && !origLim.IsZero() {
-			newLim, hasNewLim := c.Resources.Limits[corev1.ResourceMemory]
-			if !hasNewLim || newLim.Cmp(origLim) < 0 {
-				return false // memory limit shrank or was omitted
-			}
-			if newLim.Cmp(origLim) > 0 {
-				hasGrowth = true
-			}
+	for _, c := range pod.Spec.InitContainers {
+		rec, ok := byName[c.Name]
+		if !ok {
+			continue
 		}
-		// Check that new Memory limit/request is at least origin request:
-		if origReq, exists := rec.Requests[corev1.ResourceMemory]; exists && !origReq.IsZero() {
-			if newLim, hasNewLim := c.Resources.Limits[corev1.ResourceMemory]; hasNewLim && newLim.Cmp(origReq) < 0 {
-				return false
-			}
-			newReq, hasNewReq := c.Resources.Requests[corev1.ResourceMemory]
-			if hasNewReq {
-				if newReq.Cmp(origReq) < 0 {
-					return false // memory request shrank
-				}
-				if newReq.Cmp(origReq) > 0 {
-					hasGrowth = true
-				}
-			}
+		growth, ok := checkResources(c.Resources.Requests, c.Resources.Limits, rec.Requests, rec.Limits)
+		if !ok {
+			return false
 		}
+		if growth {
+			hasGrowth = true
+		}
+	}
 
-		// Check CPU Limit:
-		if origLim, exists := rec.Limits[corev1.ResourceCPU]; exists && !origLim.IsZero() {
-			newLim, hasNewLim := c.Resources.Limits[corev1.ResourceCPU]
-			if !hasNewLim || newLim.Cmp(origLim) < 0 {
-				return false // cpu limit shrank or was omitted
-			}
-			if newLim.Cmp(origLim) > 0 {
-				hasGrowth = true
-			}
+	if podRec, ok := byName[""]; ok {
+		var specReq, specLim corev1.ResourceList
+		if pod.Spec.Resources != nil {
+			specReq = pod.Spec.Resources.Requests
+			specLim = pod.Spec.Resources.Limits
 		}
-		// Check that new CPU limit/request is at least origin request:
-		if origReq, exists := rec.Requests[corev1.ResourceCPU]; exists && !origReq.IsZero() {
-			if newLim, hasNewLim := c.Resources.Limits[corev1.ResourceCPU]; hasNewLim && newLim.Cmp(origReq) < 0 {
-				return false
-			}
-			newReq, hasNewReq := c.Resources.Requests[corev1.ResourceCPU]
-			if hasNewReq {
-				if newReq.Cmp(origReq) < 0 {
-					return false // cpu request shrank
-				}
-				if newReq.Cmp(origReq) > 0 {
-					hasGrowth = true
-				}
+		growth, ok := checkResources(specReq, specLim, podRec.Requests, podRec.Limits)
+		if !ok {
+			return false
+		}
+		if growth {
+			hasGrowth = true
+		}
+	} else if pod.Spec.Resources != nil {
+		for _, res := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			if lim, has := pod.Spec.Resources.Limits[res]; has && !lim.IsZero() {
+				return false // newly added pod-level limit
 			}
 		}
 	}

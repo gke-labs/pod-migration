@@ -308,9 +308,14 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 	// cut into an active migration or gate a replacement mid-flight.
 	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
 		_, isGKE := eng.(*engine.GKEPodSnapshots)
-		if isGKE && hasDeferredOrInfeasibleUpsize(pod) {
-			logger.Info("Eviction requested by VPA updater with deferred/infeasible upsize on GKE Pod Snapshots; allowing live migration to larger node",
+		if isGKE && hasInfeasibleUpsize(pod) {
+			logger.Info("Eviction requested by VPA updater with infeasible upsize on GKE Pod Snapshots; allowing live migration to larger node",
 				"caller", req.UserInfo.Username, "pod", req.Name)
+			metrics.RecordVPAResizeTriggered()
+			if a.Recorder != nil {
+				a.Recorder.Eventf(pod, corev1.EventTypeNormal, "MigrationInitiatedVPAResize",
+					"Eviction requested by VPA updater caller %s with infeasible in-place upsize; initiating warm live migration to a larger node", req.UserInfo.Username)
+			}
 		} else {
 			logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
 				"caller", req.UserInfo.Username, "pod", req.Name)
@@ -604,15 +609,16 @@ func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 	return nil
 }
 
-// hasDeferredOrInfeasibleUpsize reports whether pod has an accepted in-place resize
-// that is Deferred or Infeasible, where all changed resources are upsizes (>= allocated)
-// and no container specifies resizePolicy: RestartContainer (#349).
-func hasDeferredOrInfeasibleUpsize(pod *corev1.Pod) bool {
+// hasInfeasibleUpsize reports whether pod has an Infeasible in-place resize
+// where the requested spec is strictly larger than current status allocations (#349).
+// Deferred resizes are excluded so the pod does not sit fenced waiting on a resize
+// that may never land on the capacity-constrained node.
+func hasInfeasibleUpsize(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
 
-	// 1. Invariant: no container may specify resizePolicy: RestartContainer.
+	// 1. Invariant: no container or init container may specify resizePolicy: RestartContainer for CPU/Memory.
 	for _, c := range pod.Spec.Containers {
 		for _, pol := range c.ResizePolicy {
 			if pol.RestartPolicy == corev1.RestartContainer {
@@ -628,74 +634,90 @@ func hasDeferredOrInfeasibleUpsize(pod *corev1.Pod) bool {
 		}
 	}
 
-	// 2. Check for Deferred or Infeasible status/condition.
-	isDeferredOrInfeasible := false
-	if pod.Status.Resize == corev1.PodResizeStatusDeferred || pod.Status.Resize == corev1.PodResizeStatusInfeasible {
-		isDeferredOrInfeasible = true
+	// 2. Check for Infeasible status/condition only (#349).
+	isInfeasible := false
+	if pod.Status.Resize == corev1.PodResizeStatusInfeasible {
+		isInfeasible = true
 	}
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodResizePending && cond.Status == corev1.ConditionTrue {
-			if cond.Reason == "Infeasible" || cond.Reason == "Deferred" {
-				isDeferredOrInfeasible = true
+			if cond.Reason == "Infeasible" {
+				isInfeasible = true
 			}
 		}
 	}
-	if !isDeferredOrInfeasible {
+	if !isInfeasible {
 		return false
 	}
 
 	// 3. Verify that spec is an upsize compared to status allocations (no downscales).
-	statusByName := make(map[string]corev1.ContainerStatus, len(pod.Status.ContainerStatuses))
+	statusByName := make(map[string]corev1.ContainerStatus, len(pod.Status.ContainerStatuses)+len(pod.Status.InitContainerStatuses))
 	for _, cs := range pod.Status.ContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
 		statusByName[cs.Name] = cs
 	}
 
 	hasGrowth := false
-	for _, c := range pod.Spec.Containers {
+
+	checkSpecVsStatus := func(c corev1.Container) bool {
 		cs, ok := statusByName[c.Name]
 		if !ok || cs.Resources == nil {
-			continue
+			return true
 		}
-		// Check Memory Limit:
-		if curLim, ok := cs.Resources.Limits[corev1.ResourceMemory]; ok && !curLim.IsZero() {
-			specLim, hasSpecLim := c.Resources.Limits[corev1.ResourceMemory]
-			if !hasSpecLim || specLim.Cmp(curLim) < 0 {
-				return false // memory limit removed or shrank
-			}
-			if specLim.Cmp(curLim) > 0 {
-				hasGrowth = true
-			}
-		}
-		// Check Memory Request:
-		if curReq, ok := cs.Resources.Requests[corev1.ResourceMemory]; ok && !curReq.IsZero() {
-			specReq, hasSpecReq := c.Resources.Requests[corev1.ResourceMemory]
-			if !hasSpecReq || specReq.Cmp(curReq) < 0 {
-				return false // memory request shrank
-			}
-			if specReq.Cmp(curReq) > 0 {
-				hasGrowth = true
-			}
-		}
+		for _, res := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			curLim, hasCurLim := cs.Resources.Limits[res]
+			specLim, hasSpecLim := c.Resources.Limits[res]
+			curHasLim := hasCurLim && !curLim.IsZero()
+			specHasLim := hasSpecLim && !specLim.IsZero()
 
-		// Check CPU Limit:
-		if curLim, ok := cs.Resources.Limits[corev1.ResourceCPU]; ok && !curLim.IsZero() {
-			specLim, hasSpecLim := c.Resources.Limits[corev1.ResourceCPU]
-			if !hasSpecLim || specLim.Cmp(curLim) < 0 {
-				return false // cpu limit removed or shrank
+			if curHasLim {
+				if !specHasLim || specLim.Cmp(curLim) < 0 {
+					return false // limit removed or shrank
+				}
+				if specLim.Cmp(curLim) > 0 {
+					hasGrowth = true
+				}
+			} else {
+				// Current status had no limit (unlimited). Introducing a limit fails closed (#349).
+				if specHasLim {
+					return false
+				}
 			}
-			if specLim.Cmp(curLim) > 0 {
-				hasGrowth = true
+
+			curReq, hasCurReq := cs.Resources.Requests[res]
+			specReq, hasSpecReq := c.Resources.Requests[res]
+			curHasReq := hasCurReq && !curReq.IsZero()
+			specHasReq := hasSpecReq && !specReq.IsZero()
+
+			if curHasReq {
+				if specHasLim && specLim.Cmp(curReq) < 0 {
+					return false
+				}
+				if !specHasReq || specReq.Cmp(curReq) < 0 {
+					return false // request shrank
+				}
+				if specReq.Cmp(curReq) > 0 {
+					hasGrowth = true
+				}
+			} else {
+				if specHasReq {
+					hasGrowth = true
+				}
 			}
 		}
-		// Check CPU Request:
-		if curReq, ok := cs.Resources.Requests[corev1.ResourceCPU]; ok && !curReq.IsZero() {
-			specReq, hasSpecReq := c.Resources.Requests[corev1.ResourceCPU]
-			if !hasSpecReq || specReq.Cmp(curReq) < 0 {
-				return false // cpu request shrank
-			}
-			if specReq.Cmp(curReq) > 0 {
-				hasGrowth = true
-			}
+		return true
+	}
+
+	for _, c := range pod.Spec.Containers {
+		if !checkSpecVsStatus(c) {
+			return false
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if !checkSpecVsStatus(c) {
+			return false
 		}
 	}
 

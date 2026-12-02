@@ -44,6 +44,7 @@ import (
 	"github.com/gke-labs/pod-migration/controller/internal/eligibility"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
 	"github.com/gke-labs/pod-migration/controller/internal/metrics"
+	"github.com/gke-labs/pod-migration/controller/internal/snapshot"
 	"github.com/gke-labs/pod-migration/controller/internal/util"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -2079,7 +2080,7 @@ func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
 	}
 }
 
-func TestHasDeferredOrInfeasibleUpsize(t *testing.T) {
+func TestHasInfeasibleUpsize(t *testing.T) {
 	podWith := func(mutate func(p *corev1.Pod)) *corev1.Pod {
 		p := &corev1.Pod{
 			Spec: corev1.PodSpec{
@@ -2124,7 +2125,7 @@ func TestHasDeferredOrInfeasibleUpsize(t *testing.T) {
 	}
 
 	// 1. No resize status/condition -> returns false
-	if hasDeferredOrInfeasibleUpsize(podWith(nil)) {
+	if hasInfeasibleUpsize(podWith(nil)) {
 		t.Errorf("expected pod without resize status/condition to return false")
 	}
 
@@ -2133,19 +2134,19 @@ func TestHasDeferredOrInfeasibleUpsize(t *testing.T) {
 		p.Status.Resize = corev1.PodResizeStatusInfeasible
 		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
 	})
-	if !hasDeferredOrInfeasibleUpsize(pInfeasible) {
+	if !hasInfeasibleUpsize(pInfeasible) {
 		t.Errorf("expected Infeasible upsize to return true")
 	}
 
-	// 3. Condition PodResizePending with Reason: Deferred with spec upsize -> returns true
+	// 3. Condition PodResizePending with Reason: Deferred -> returns false (Deferred restarts cold, #349)
 	pDeferred := podWith(func(p *corev1.Pod) {
 		p.Status.Conditions = []corev1.PodCondition{
 			{Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: "Deferred"},
 		}
 		p.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("2")
 	})
-	if !hasDeferredOrInfeasibleUpsize(pDeferred) {
-		t.Errorf("expected Deferred upsize to return true")
+	if hasInfeasibleUpsize(pDeferred) {
+		t.Errorf("expected Deferred resize to return false (restart cold)")
 	}
 
 	// 4. Infeasible but downscale (spec memory limit 1Gi < status 2Gi) -> returns false (#349 invariant 3)
@@ -2153,7 +2154,7 @@ func TestHasDeferredOrInfeasibleUpsize(t *testing.T) {
 		p.Status.Resize = corev1.PodResizeStatusInfeasible
 		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("1Gi")
 	})
-	if hasDeferredOrInfeasibleUpsize(pDown) {
+	if hasInfeasibleUpsize(pDown) {
 		t.Errorf("expected Infeasible downscale to return false")
 	}
 
@@ -2165,12 +2166,54 @@ func TestHasDeferredOrInfeasibleUpsize(t *testing.T) {
 			{ResourceName: corev1.ResourceMemory, RestartPolicy: corev1.RestartContainer},
 		}
 	})
-	if hasDeferredOrInfeasibleUpsize(pRestart) {
+	if hasInfeasibleUpsize(pRestart) {
 		t.Errorf("expected RestartContainer policy to return false")
 	}
 
-	// 6. Nil pod
-	if hasDeferredOrInfeasibleUpsize(nil) {
+	// 6. No limit in status -> limit added in spec -> returns false (#349 fail closed)
+	pNoLim := podWith(func(p *corev1.Pod) {
+		p.Status.Resize = corev1.PodResizeStatusInfeasible
+		p.Status.ContainerStatuses[0].Resources.Limits = nil
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
+		}
+		p.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("2Gi")
+	})
+	if hasInfeasibleUpsize(pNoLim) {
+		t.Errorf("expected newly added limit to unlimited status to return false")
+	}
+
+	// 7. Init container downscale in spec -> returns false (#349)
+	pInitDown := podWith(func(p *corev1.Pod) {
+		p.Status.Resize = corev1.PodResizeStatusInfeasible
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Gi")
+		p.Spec.InitContainers = []corev1.Container{
+			{
+				Name: "sidecar",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("64Mi"),
+					},
+				},
+			},
+		}
+		p.Status.InitContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: "sidecar",
+				Resources: &corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+			},
+		}
+	})
+	if hasInfeasibleUpsize(pInitDown) {
+		t.Errorf("expected init container downscale to return false")
+	}
+
+	// 8. Nil pod
+	if hasInfeasibleUpsize(nil) {
 		t.Errorf("nil pod should return false")
 	}
 }
@@ -2304,6 +2347,16 @@ func TestEvictionGate_VPAUpdaterCaller_AllowsWarmRelocationForInfeasibleUpsize(t
 		t.Fatalf("Expected 1 PMJ created for warm upsize relocation, got %d", len(pmjList.Items))
 	}
 
+	// Verify MigrationInitiatedVPAResize event was emitted (#349)
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "MigrationInitiatedVPAResize") {
+			t.Errorf("Expected MigrationInitiatedVPAResize event, got: %q", event)
+		}
+	default:
+		t.Errorf("Expected MigrationInitiatedVPAResize event to be emitted on warm VPA eviction")
+	}
+
 	// 2. Contrast: If the resize was a downscale, it MUST be allowed cold (#349 invariant 3)
 	downscaledPod := pod.DeepCopy()
 	downscaledPod.Name = "downscaled-pod"
@@ -2352,5 +2405,137 @@ func TestEvictionGate_VPAUpdaterCaller_AllowsWarmRelocationForInfeasibleUpsize(t
 	})
 	if !respRestart.Allowed {
 		t.Fatalf("Expected RestartContainer VPA eviction to be allowed cold, got rejected: %v", respRestart.Result)
+	}
+
+	// 4. Contrast: Deferred resize MUST be allowed cold (#349)
+	deferredPod := pod.DeepCopy()
+	deferredPod.Name = "deferred-pod"
+	deferredPod.UID = types.UID("deferred-pod-uid")
+	deferredPod.ResourceVersion = ""
+	deferredPod.Status.Resize = corev1.PodResizeStatusDeferred
+	if err := fakeClient.Create(context.Background(), deferredPod); err != nil {
+		t.Fatalf("create deferred pod: %v", err)
+	}
+	respDeferred := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        deferredPod.Name,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if !respDeferred.Allowed {
+		t.Fatalf("Expected Deferred VPA eviction to be allowed cold, got rejected: %v", respDeferred.Result)
+	}
+
+	// 5. Contrast: No limit at origin status -> limit added in spec MUST be allowed cold (#349)
+	noLimPod := pod.DeepCopy()
+	noLimPod.Name = "no-limit-pod"
+	noLimPod.UID = types.UID("no-limit-pod-uid")
+	noLimPod.ResourceVersion = ""
+	noLimPod.Status.ContainerStatuses[0].Resources.Limits = nil
+	if err := fakeClient.Create(context.Background(), noLimPod); err != nil {
+		t.Fatalf("create no-limit pod: %v", err)
+	}
+	respNoLim := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        noLimPod.Name,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if !respNoLim.Allowed {
+		t.Fatalf("Expected no-limit-to-limit VPA eviction to be allowed cold, got rejected: %v", respNoLim.Result)
+	}
+
+	// 6. Contrast: CRIU engine pod with Infeasible upsize MUST be allowed cold (#349 item 4)
+	readyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-criu-ready",
+			Labels:      map[string]string{engine.CRIUNodeLabel: "true"},
+			Annotations: map[string]string{engine.CRIUNodeReadyAnnotation: "true"},
+		},
+	}
+	if err := fakeClient.Create(context.Background(), readyNode); err != nil {
+		t.Fatalf("create ready node: %v", err)
+	}
+	criuPSP := &unstructured.Unstructured{}
+	criuPSP.SetGroupVersionKind(snapshot.PolicyGVK(engine.CRIUAPIGroup))
+	criuPSP.SetNamespace(namespace)
+	criuPSP.SetName("psp-mig-criu-manual")
+	criuPSP.SetLabels(map[string]string{engine.CRIUPolicyLabel: engine.CRIUName})
+	criuPSP.Object["spec"] = map[string]interface{}{
+		"selector":      map[string]interface{}{"matchLabels": map[string]interface{}{"pod-migration.gke.io/enabled": "true"}},
+		"triggerConfig": map[string]interface{}{"type": "manual", "postCheckpoint": "stop"},
+	}
+	criuPSP.Object["status"] = map[string]interface{}{
+		"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True"}},
+	}
+	if err := fakeClient.Create(context.Background(), criuPSP); err != nil {
+		t.Fatalf("create criu psp: %v", err)
+	}
+
+	criuRuntime := "criu"
+	criuPod := pod.DeepCopy()
+	criuPod.Name = "criu-infeasible-pod"
+	criuPod.UID = types.UID("criu-pod-uid")
+	criuPod.ResourceVersion = ""
+	criuPod.Spec.RuntimeClassName = &criuRuntime
+	criuPod.Spec.NodeName = readyNode.Name
+	criuPod.Spec.Containers[0].Command = []string{"/app"}
+	if err := fakeClient.Create(context.Background(), criuPod); err != nil {
+		t.Fatalf("create criu pod: %v", err)
+	}
+	criuEngine, err := engine.NewCRIU(fakeClient, scheme, engine.CRIUAPIGroup)
+	if err != nil {
+		t.Fatalf("NewCRIU: %v", err)
+	}
+	reg := engine.NewRegistry(engine.GKEPodSnapshotsName)
+	if err := reg.Register(&engine.GKEPodSnapshots{}); err != nil {
+		t.Fatalf("Register GKE: %v", err)
+	}
+	if err := reg.Register(criuEngine); err != nil {
+		t.Fatalf("Register CRIU: %v", err)
+	}
+	routes, err := engine.ParseRoutes("criu=criu")
+	if err != nil {
+		t.Fatalf("ParseRoutes: %v", err)
+	}
+	if err := reg.SetRoutes(routes); err != nil {
+		t.Fatalf("SetRoutes: %v", err)
+	}
+	policy, err := eligibility.ParseRuntimeClassPolicy("criu,gvisor")
+	if err != nil {
+		t.Fatalf("ParseRuntimeClassPolicy: %v", err)
+	}
+	handlerWithEngines := &EvictionGate{
+		Client:            fakeClient,
+		APIReader:         fakeClient,
+		Recorder:          recorder,
+		Engines:           reg,
+		Eligibility:       policy,
+		VPAUpdaterCallers: []string{"system:serviceaccount:kube-system:vpa-updater"},
+		decoder:           admission.NewDecoder(scheme),
+	}
+	respCRIU := handlerWithEngines.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        criuPod.Name,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if !respCRIU.Allowed {
+		t.Fatalf("Expected CRIU engine VPA eviction to be allowed cold even with Infeasible upsize, got rejected: %v", respCRIU.Result)
+	}
+	if respCRIU.Result.Message != "skipping migration: eviction requested by VPA updater" {
+		t.Errorf("Expected reason 'skipping migration: eviction requested by VPA updater', got %q", respCRIU.Result.Message)
 	}
 }
