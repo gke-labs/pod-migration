@@ -421,13 +421,19 @@ func CheckPublishable(rows []BenchRow, req PublishRequirements) error {
 		if fails := r.ContN - r.ContPass; fails > r.ColdStart {
 			errs = append(errs, fmt.Sprintf("%s: %d failed write-continuity check(s) but %d cold start(s): a restored trial lost writes", cell, fails, r.ColdStart))
 		}
+		// Pause and end-to-end exist for every completed trial; a cold
+		// start may have no Ready snapshot, so checkpoint is only required
+		// for as many trials as were restored.
 		for _, col := range []struct {
 			name string
 			n    int
-		}{{"checkpoint + upload", r.Checkpoint.N}, {"app pause", r.AppPause.N}, {"end-to-end", r.E2E.N}} {
+		}{{"app pause", r.AppPause.N}, {"end-to-end", r.E2E.N}} {
 			if col.n != r.Completed {
 				errs = append(errs, fmt.Sprintf("%s: %s recorded for %d of %d completed trials", cell, col.name, col.n, r.Completed))
 			}
+		}
+		if r.Checkpoint.N < r.Restored {
+			errs = append(errs, fmt.Sprintf("%s: checkpoint + upload recorded for %d trials, fewer than the %d restored", cell, r.Checkpoint.N, r.Restored))
 		}
 		if len(req.Engines) > 0 && r.Engine != UnknownEngine && !contains(req.Engines, r.Engine) {
 			errs = append(errs, fmt.Sprintf("%s: engine not in the required engines (%s)", cell, strings.Join(req.Engines, ",")))

@@ -190,7 +190,7 @@ func TestCheckPublishable(t *testing.T) {
 		"missing checkpoint": {func(rs []*analyze.Run) []*analyze.Run {
 			rs[1].Migrations[0].CheckpointS = nil
 			return rs
-		}, "checkpoint + upload recorded for 9 of 10 completed trials"},
+		}, "checkpoint + upload recorded for 9 trials, fewer than the 10 restored"},
 		"engine not required": {func(rs []*analyze.Run) []*analyze.Run {
 			return append(rs, benchRun("other", "B1 busybox counter", 10, false))
 		}, "other / B1 busybox counter: engine not in the required engines"},
@@ -232,6 +232,8 @@ func TestCheckPublishable(t *testing.T) {
 	rs := goodRuns(10)
 	rs[0].Checks[0].Pass = false
 	rs[0].Migrations[0].Outcome = analyze.OutcomeColdStart
+	rs[0].Migrations[0].Restored = false
+	rs[0].Migrations[0].CheckpointS = nil // the snapshot never went Ready
 	if err := CheckPublishable(BenchmarkRows(rs), bothEngines); err != nil {
 		t.Errorf("cold start with a failed state check refused: %v", err)
 	}

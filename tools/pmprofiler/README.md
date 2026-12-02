@@ -102,8 +102,9 @@ criu,gke-pod-snapshots` and `--require-continuity B2`), writes nothing unless:
   prefix;
 - no row has more failed state-survival or write-continuity checks than cold
   starts (a trial reported as restored must keep its state);
-- checkpoint + upload, app pause and end-to-end are recorded for every
-  completed trial;
+- app pause and end-to-end are recorded for every completed trial, and
+  checkpoint + upload for at least every restored one (a cold start may have
+  no Ready snapshot);
 - every row has a controller `/metrics` scrape and zero invariant violations;
 - with `--require-engines`, every scenario has a row for each listed engine
   and no other engine has a row.

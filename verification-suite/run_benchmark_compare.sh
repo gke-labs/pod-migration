@@ -60,7 +60,7 @@ TRIALS="${TRIALS:-10}"
 WARMUP="${WARMUP:-1}"
 ENGINES="${ENGINES:-criu,gvisor}"
 SCENARIOS="${SCENARIOS:-B1,B2}"
-OUT_DIR="${OUT_DIR:-/tmp/pm-benchmark}"
+OUT_DIR="${OUT_DIR:-}" # default: a fresh mktemp -d directory (resolve_out_dir)
 NS_PREFIX="${NS_PREFIX:-pm-bench}"
 CONTROLLER_NS="${CONTROLLER_NS:-pod-migration-system}"
 CRIU_NS="${CRIU_NS:-pod-migration-criu-system}"
@@ -91,6 +91,7 @@ OWNER_VALUE="run_benchmark_compare"
 
 # ---- runtime state ---------------------------------------------------------------
 CORDONED=""
+PINNED_KUBECONFIG=""
 COLLECT_PID=""
 PROBE_PID=""
 LEDGER=""
@@ -140,7 +141,10 @@ Run:
   --trials <n>              measured trials per engine x scenario (default 10)
   --warmup <n>              unmeasured warmup trials first (default 1)
   --timeout <s>             per-wait timeout in seconds (default 600)
-  --out-dir <dir>           runs, ledger and reports (default /tmp/pm-benchmark)
+  --out-dir <dir>           runs, ledger and reports (default: a new private
+                            mktemp -d directory; an existing one must be yours,
+                            not a symlink, and not group- or world-writable;
+                            required by --report-only)
   --ns-prefix <p>           namespace prefix (default pm-bench); namespaces are
                             <prefix>-<engine>-<scenario>, e.g. pm-bench-gvisor-b1
   --keep-namespaces         don't delete the benchmark namespaces after each cell
@@ -403,6 +407,38 @@ EOF
   fi
 }
 
+# ---- output directory and kubeconfig -----------------------------------------------
+# resolve_out_dir: OUT_DIR is a directory this user owns and nobody else can
+# write. Unset means a fresh private mktemp -d directory; an existing one must
+# be ours, not a symlink, and not group- or world-writable; a missing one is
+# created mode 700.
+resolve_out_dir() {
+  if [[ -z "${OUT_DIR}" ]]; then
+    OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark.XXXXXX")" || fail "could not create an output directory"
+    log "output directory ${OUT_DIR}"
+    return
+  fi
+  if [[ -L "${OUT_DIR}" ]]; then
+    fail "--out-dir ${OUT_DIR} is a symlink; pass a real directory"
+  elif [[ -e "${OUT_DIR}" ]]; then
+    [[ -d "${OUT_DIR}" ]] || fail "--out-dir ${OUT_DIR} is not a directory"
+    [[ -O "${OUT_DIR}" ]] || fail "--out-dir ${OUT_DIR} is not owned by you; pass a directory you own"
+    [[ -z "$(find "${OUT_DIR}" -maxdepth 0 \( -perm -0020 -o -perm -0002 \))" ]] ||
+      fail "--out-dir ${OUT_DIR} is writable by others; chmod go-w it or pass another"
+  else
+    (umask 077 && mkdir -p "${OUT_DIR}") || fail "could not create --out-dir ${OUT_DIR}"
+  fi
+}
+
+# pin_kubeconfig <file>: a single-context, flattened (credentials inlined)
+# kubeconfig for KUBE_CONTEXT, created mode 600 from the start.
+pin_kubeconfig() {
+  rm -f "$1"
+  (umask 077 && kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" >"$1") ||
+    fail "could not write a kubeconfig for context ${KUBE_CONTEXT}"
+  PINNED_KUBECONFIG="$1"
+}
+
 # ---- pmprofiler --------------------------------------------------------------------
 ensure_pmprofiler() {
   if [[ -n "${PMPROFILER_BIN}" ]]; then
@@ -447,6 +483,11 @@ cleanup() {
   if [[ -n "${CORDONED}" ]]; then
     kubectl --context "${KUBE_CONTEXT}" uncordon "${CORDONED}" >/dev/null 2>&1 || warn "could not uncordon ${CORDONED}: uncordon it by hand"
     CORDONED=""
+  fi
+  # The pinned kubeconfig holds inlined credentials: never leave it behind.
+  if [[ -n "${PINNED_KUBECONFIG}" ]]; then
+    rm -f "${PINNED_KUBECONFIG}"
+    PINNED_KUBECONFIG=""
   fi
 }
 
@@ -637,8 +678,9 @@ run_trial() {
     wait_until "the replacement to be Ready" replacement_ready "${ns}" "${pod}" "${src_uid}" || ok=false
   fi
   if ! k uncordon "${src_node}" >/dev/null; then
-    warn "could not uncordon ${src_node}; stopping (cleanup retries it)"
-    return 1
+    # Stop the run: the next drain would overwrite CORDONED. exit runs the
+    # EXIT trap, whose cleanup retries the uncordon.
+    fail "could not uncordon ${src_node}; stopping (cleanup retries it)"
   fi
   CORDONED=""
   job="$(job_for "${ns}" "${src_uid}")"
@@ -961,10 +1003,42 @@ run_self_test() {
     fail "self-test: CRIU B2 manifest:"$'\n'"${y}"
   st_ok "manifests: gVisor runtime class vs CRIU node opt-in, explicit routes and commands, per-namespace locations"
 
-  # 4. Report generation against fixture runs, then the publish checks.
-  OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark-selftest.XXXXXX")"
-  # shellcheck disable=SC2064 # expand now: OUT_DIR is the self-test's
-  trap "rm -rf '${OUT_DIR}'" EXIT
+  # 4. Output directory and pinned kubeconfig.
+  local st_root
+  st_root="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark-selftest.XXXXXX")"
+  # shellcheck disable=SC2064 # expand now: the self-test's own directory
+  trap "rm -rf '${st_root}'" EXIT
+  local got
+  # shellcheck disable=SC2030,SC2031
+  got="$(OUT_DIR="" && TMPDIR="${st_root}" && resolve_out_dir 2>/dev/null && echo "${OUT_DIR}")"
+  [[ "${got}" == "${st_root}"/pm-benchmark.* && -d "${got}" && -n "$(find "${got}" -maxdepth 0 -perm 0700)" ]] ||
+    fail "self-test: default out-dir '${got}' is not a fresh private mktemp directory"
+  # shellcheck disable=SC2030,SC2031
+  got="$(OUT_DIR="${st_root}/new/out" && resolve_out_dir && echo ok)"
+  [[ "${got}" == ok && -n "$(find "${st_root}/new/out" -maxdepth 0 -perm 0700)" ]] || fail "self-test: new --out-dir not created mode 700"
+  ln -s "${st_root}/new/out" "${st_root}/link"
+  st_expect_fail "a symlinked --out-dir" env OUT_DIR="${st_root}/link" bash -c "$(declare -f log fail resolve_out_dir); resolve_out_dir"
+  mkdir -p "${st_root}/open" && chmod 777 "${st_root}/open"
+  st_expect_fail "a world-writable --out-dir" env OUT_DIR="${st_root}/open" bash -c "$(declare -f log fail resolve_out_dir); resolve_out_dir"
+  if [[ -O /etc ]]; then warn "running as the owner of /etc: skipping the foreign --out-dir check"; else
+    st_expect_fail "an --out-dir owned by someone else" env OUT_DIR=/etc bash -c "$(declare -f log fail resolve_out_dir); resolve_out_dir"
+  fi
+  st_ok "output directory: fresh private default, owner and permission checks"
+  # A stub kubectl that writes credentials: the file must be 600 at once and
+  # gone after cleanup.
+  mkdir -p "${st_root}/stub"
+  printf '#!/bin/sh\necho "users: [{name: u, user: {token: secret}}]"\n' >"${st_root}/stub/kubectl"
+  chmod +x "${st_root}/stub/kubectl"
+  local kc="${st_root}/new/out/kubeconfig"
+  # shellcheck disable=SC2030,SC2031
+  got="$(PATH="${st_root}/stub:${PATH}" KUBE_CONTEXT=c bash -c "umask 022; $(declare -f log fail warn stop_bg cleanup pin_kubeconfig)
+    pin_kubeconfig '${kc}'; find '${kc}' -perm 0600; grep -c secret '${kc}'; cleanup; [ -e '${kc}' ] && echo left || echo gone")"
+  [[ "${got}" == "${kc}"$'\n1\ngone' ]] || fail "self-test: pinned kubeconfig: ${got}"
+  st_ok "pinned kubeconfig: created mode 600 under a permissive umask, deleted by the cleanup trap"
+
+  # 5. Report generation against fixture runs, then the publish checks.
+  OUT_DIR="${st_root}/run"
+  mkdir -p "${OUT_DIR}"
   ensure_pmprofiler
   local n=2
   st_cell "${OUT_DIR}/runs/criu-b1" criu "B1 busybox counter" criu.podmigration.gke.io "${n}" 0
@@ -1059,6 +1133,10 @@ main() {
     run_self_test
     return
   fi
+  if [[ "${MODE}" == report && -z "${OUT_DIR}" ]]; then
+    fail "--report-only needs --out-dir (the directory of an earlier run)"
+  fi
+  resolve_out_dir
   LEDGER="${OUT_DIR}/ledger.tsv"
   if [[ "${MODE}" == report ]]; then
     ensure_pmprofiler
@@ -1068,12 +1146,11 @@ main() {
   fi
   trap cleanup EXIT
   preflight
+  [[ "${MODE}" == preflight ]] && return
   # Pin the context for every kubectl and pmprofiler call from here on, so a
   # `kubectl config use-context` elsewhere can't redirect the run.
-  kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" >"${OUT_DIR}/kubeconfig"
-  chmod 600 "${OUT_DIR}/kubeconfig"
-  export KUBECONFIG="${OUT_DIR}/kubeconfig"
-  [[ "${MODE}" == preflight ]] && return
+  pin_kubeconfig "${OUT_DIR}/kubeconfig"
+  export KUBECONFIG="${PINNED_KUBECONFIG}"
   ensure_pmprofiler
   mkdir -p "${OUT_DIR}/runs"
   : >"${LEDGER}"

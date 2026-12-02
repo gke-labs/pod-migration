@@ -112,7 +112,7 @@ the cell ends, and its own storage location (`<location>/<namespace>`).
 Requirements checked by the preflight (`--preflight-only` runs only that):
 
 - `--context`: the script refuses any other current kubectl context, then pins
-  it in a minified kubeconfig for the rest of the run.
+  it in a single-context kubeconfig in `--out-dir` (created mode 600, deleted on exit) for the rest of the run.
 - `kubectl`, `jq` and `gcloud` (the collector samples archive sizes with
   `gcloud storage du`).
 - The controller, GKE Pod Snapshots (`podsnapshot.gke.io`) and the CRIU engine
@@ -120,7 +120,7 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   must evaluate invariants (`--invariant-mode=observe` or `strict`), migrate
   both runtime classes (`--migratable-runtime-classes=gvisor,@default`) and
   register CRIU (`--runtime-class-engines` with a route to `criu`, e.g.
-  `gvisor=gke-pod-snapshots,@default=criu`). Each benchmark `PodMigration`
+  `gvisor=gke-pod-snapshots,@default=criu`, or a set `--criu-api-group`). Each benchmark `PodMigration`
   also routes its namespace explicitly with the
   `pod-migration.gke.io/runtime-class-engines` annotation, and each trial
   checks the job's `pod-migration.gke.io/engine`.
@@ -153,7 +153,9 @@ delete an existing namespace without that label.
   --trials 10 --publish
 ```
 
-Output under `--out-dir` (default `/tmp/pm-benchmark`): one `pmprofiler` run per
+Output under `--out-dir` (default: a new private `mktemp -d` directory, logged
+at the start; an existing `--out-dir` must be owned by you, not a symlink, and
+not group- or world-writable): one `pmprofiler` run per
 cell in `runs/`, the trial ledger `ledger.tsv`, `report.html` and
 `benchmark.md`, plus `environment.json` (server version, controller flags,
 image digests), which the table lists under Environment. Only this
