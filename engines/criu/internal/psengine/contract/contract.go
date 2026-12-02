@@ -76,10 +76,12 @@ const (
 	LabelEngine = "pod-migrate.io/engine"
 	EngineCRIU  = "criu"
 	// LabelCRIUNode opts a Node into running the CRIU node agent DaemonSet and
-	// serving CRIU migrations. It lives under pod-migrate.io/ rather than
-	// criu.pod-migrate.io/ or missing-cpu.criu.pod-migrate.io/ because the agent
-	// deletes labels it does not publish under those placement-fact prefixes.
-	LabelCRIUNode = "pod-migrate.io/criu-node"
+	// serving CRIU migrations. It is under node-restriction.kubernetes.io, so a
+	// node's own kubelet can't set it (NodeRestriction), and not under
+	// criu.pod-migrate.io/ or missing-cpu.criu.pod-migrate.io/, because the
+	// agent deletes labels it does not publish under those placement-fact
+	// prefixes.
+	LabelCRIUNode = "pod-migrate.io.node-restriction.kubernetes.io/criu-node"
 	// LabelTriggeredBy is the label GKE Pod Snapshots puts on the PodSnapshots
 	// it creates for a manual trigger, valued with the trigger's name. The
 	// orchestrator's CheckpointState finds a job's snapshots by it once the
@@ -165,12 +167,12 @@ const (
 	// new code needs no policy change.
 	RestoreReasonIncompatibleNode = "RestoreIncompatibleNode"
 	// RestoreReasonArchiveRejected: the archive exceeded a download, unpack or
-	// rootfs-diff byte or entry limit, contained a disallowed entry (unsafe
-	// path, non-directory/regular entry in checkpoint.tar, block/char device in
-	// rootfs-diff.tar, or sparse entry), or checkpoint.tar was unreadable or
-	// missing required files (C10 R6). Truncated or corrupt rootfs-diff.tar
-	// streams and other malformed-archive errors still report
-	// RestoreReasonFailed.
+	// rootfs-diff byte, entry, name-length or header-metadata limit, contained
+	// a disallowed entry (unsafe path, non-directory/regular entry in
+	// checkpoint.tar, block/char device in rootfs-diff.tar, or sparse entry),
+	// or checkpoint.tar was unreadable or missing required files (C10 R6).
+	// Truncated or corrupt rootfs-diff.tar streams and other malformed-archive
+	// errors still report RestoreReasonFailed.
 	RestoreReasonArchiveRejected = "ArchiveRejected"
 	// RestoreReasonFailed: any other failure.
 	RestoreReasonFailed = "RestoreFailed"
@@ -195,9 +197,10 @@ const (
 )
 
 // ErrArchiveRejected marks an archive refused by R6 size, entry-count,
-// path-safety, entry-type, or checkpoint.tar validation checks (C10 R6).
-// Truncated or corrupt rootfs-diff.tar streams and other malformed-archive
-// errors do not wrap it and still classify as RestoreReasonFailed.
+// name-length, header-metadata, path-safety, entry-type, or checkpoint.tar
+// validation checks (C10 R6). Truncated or corrupt rootfs-diff.tar streams and
+// other malformed-archive errors do not wrap it and still classify as
+// RestoreReasonFailed.
 var ErrArchiveRejected = errors.New("archive rejected")
 
 // The engine's API group and what follows from it. They hold DefaultGroup

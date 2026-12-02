@@ -79,7 +79,7 @@ func newCRIUWith(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *
 // criuNodeOptIn is the constraint on the CRIU opt-in label, as the agent's
 // DaemonSet requires it of a node: true, and no unknown value.
 func criuNodeOptIn() corev1.NodeSelectorRequirement {
-	return corev1.NodeSelectorRequirement{Key: "pod-migrate.io/criu-node", Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}}
+	return corev1.NodeSelectorRequirement{Key: "pod-migrate.io.node-restriction.kubernetes.io/criu-node", Operator: corev1.NodeSelectorOpIn, Values: []string{"true"}}
 }
 
 func TestCRIU_Placement(t *testing.T) {

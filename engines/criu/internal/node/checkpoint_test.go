@@ -26,9 +26,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
@@ -695,5 +698,360 @@ func TestKubeletCheckpoint_DetectsContainerdCachedCRIUFailure(t *testing.T) {
 	}
 	if errors.Is(errOther, ErrContainerdCachedCRIU) {
 		t.Fatalf("did not expect ErrContainerdCachedCRIU for generic error, got: %v", errOther)
+	}
+}
+
+// headerMetaTotal sums count over the entries of the plain tar at path, as
+// tar.Reader returns them.
+func headerMetaTotal(t *testing.T, path string, count func(*tar.Header) int64) int64 {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return total
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += count(hdr)
+	}
+}
+
+func TestTarHeaderMetaBytes(t *testing.T) {
+	hdr := &tar.Header{
+		Name:       "abc",                                   // 3
+		Linkname:   "de",                                    // 2
+		PAXRecords: map[string]string{"k1": "vvv", "k": ""}, // 2+3 and 1+0
+	}
+	if got, want := tarHeaderMetaBytes(hdr), int64(11); got != want {
+		t.Fatalf("tarHeaderMetaBytes = %d, want %d", got, want)
+	}
+}
+
+func TestCheckTarHeaderNames(t *testing.T) {
+	const limit = 8
+	atCap := strings.Repeat("n", limit)
+	over := strings.Repeat("x", limit+1)
+	cases := []struct {
+		name    string
+		hdr     tar.Header
+		wantErr string // empty when the header is accepted
+	}{
+		{
+			name: "everything at the cap",
+			hdr:  tar.Header{Name: atCap, Linkname: atCap, PAXRecords: map[string]string{"path": atCap, "linkpath": atCap}},
+		},
+		{name: "name", hdr: tar.Header{Name: over}, wantErr: "9-byte name, exceeding 8 bytes"},
+		{name: "link name", hdr: tar.Header{Name: "a", Linkname: over}, wantErr: "9-byte link name, exceeding 8 bytes"},
+		{name: "PAX path", hdr: tar.Header{Name: "a", PAXRecords: map[string]string{"path": over}}, wantErr: "9-byte PAX path, exceeding 8 bytes"},
+		{name: "PAX linkpath", hdr: tar.Header{Name: "a", PAXRecords: map[string]string{"linkpath": over}}, wantErr: "9-byte PAX linkpath, exceeding 8 bytes"},
+		{name: "other PAX records", hdr: tar.Header{Name: "a", PAXRecords: map[string]string{"comment": over}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkTarHeaderNames(&tc.hdr, limit, "test archive")
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkTarHeaderNames rejected %+v: %v", tc.hdr, err)
+				}
+				return
+			}
+			if !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkTarHeaderNames err = %v, want ErrArchiveRejected with %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("error quotes only the start of the name", func(t *testing.T) {
+		err := checkTarHeaderNames(&tar.Header{Name: strings.Repeat("a", 1<<20)}, limit, "test archive")
+		if err == nil {
+			t.Fatal("checkTarHeaderNames accepted a 1 MiB name")
+		}
+		if len(err.Error()) > 200 {
+			t.Fatalf("error is %d bytes, want it short: %.200s", len(err.Error()), err)
+		}
+	})
+}
+
+// Entry and link names in checkpoint.tar are capped (C10 R6): names at the
+// cap pass, and one byte over is refused by validation and by extraction,
+// before the entry is written.
+func TestCheckpointTar_RejectsLongNames(t *testing.T) {
+	orig := checkpointMaxNameBytes
+	checkpointMaxNameBytes = 32
+	t.Cleanup(func() { checkpointMaxNameBytes = orig })
+
+	atCap := "checkpoint/" + strings.Repeat("a", 32-len("checkpoint/"))
+	atCapPath := createTestTar(t, append(baseCheckpointHeaders(), tar.Header{
+		Name: atCap, Mode: 0o644, Typeflag: tar.TypeReg, Size: 5, Linkname: strings.Repeat("l", 32),
+	}))
+	if err := validateCheckpointTarFile(atCapPath); err != nil {
+		t.Fatalf("validateCheckpointTarFile rejected names at the cap: %v", err)
+	}
+	if _, err := extractCheckpoint(atCapPath, t.TempDir()); err != nil {
+		t.Fatalf("extractCheckpoint rejected names at the cap: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		hdr        tar.Header
+		wantErrSub string
+	}{
+		{
+			name:       "name over the cap",
+			hdr:        tar.Header{Name: atCap + "b", Mode: 0o644, Typeflag: tar.TypeReg, Size: 5},
+			wantErrSub: "33-byte name, exceeding 32 bytes",
+		},
+		{
+			name:       "link name over the cap",
+			hdr:        tar.Header{Name: "checkpoint/core-1.img", Mode: 0o644, Typeflag: tar.TypeReg, Size: 5, Linkname: strings.Repeat("l", 33)},
+			wantErrSub: "33-byte link name, exceeding 32 bytes",
+		},
+		{
+			// The length check runs before the checks whose errors quote the name.
+			name:       "long absolute name",
+			hdr:        tar.Header{Name: "/" + strings.Repeat("a", 32), Mode: 0o644, Typeflag: tar.TypeReg, Size: 5},
+			wantErrSub: "33-byte name, exceeding 32 bytes",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tarPath := createTestTar(t, append(baseCheckpointHeaders(), tc.hdr))
+			if err := validateCheckpointTarFile(tarPath); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("validateCheckpointTarFile err = %v, want ErrArchiveRejected with %q", err, tc.wantErrSub)
+			}
+			dst := t.TempDir()
+			if _, err := extractCheckpoint(tarPath, dst); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("extractCheckpoint err = %v, want ErrArchiveRejected with %q", err, tc.wantErrSub)
+			}
+			if _, err := os.Stat(filepath.Join(dst, tc.hdr.Name)); !os.IsNotExist(err) {
+				t.Fatalf("rejected entry %s was written to disk", tc.hdr.Name)
+			}
+		})
+	}
+
+	t.Run("default cap", func(t *testing.T) {
+		if orig != DefaultCheckpointMaxNameBytes {
+			t.Fatalf("checkpointMaxNameBytes starts at %d, want DefaultCheckpointMaxNameBytes (%d)", orig, DefaultCheckpointMaxNameBytes)
+		}
+		checkpointMaxNameBytes = orig
+		long := "checkpoint/" + strings.Repeat("a", DefaultCheckpointMaxNameBytes+1-len("checkpoint/"))
+		tarPath := createTestTar(t, append(baseCheckpointHeaders(), tar.Header{Name: long, Mode: 0o644, Typeflag: tar.TypeReg, Size: 5}))
+		want := fmt.Sprintf("%d-byte name, exceeding %d bytes", DefaultCheckpointMaxNameBytes+1, DefaultCheckpointMaxNameBytes)
+		if err := validateCheckpointTarFile(tarPath); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("validateCheckpointTarFile err = %v, want ErrArchiveRejected with %q", err, want)
+		}
+		if _, err := extractCheckpoint(tarPath, t.TempDir()); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("extractCheckpoint err = %v, want ErrArchiveRejected with %q", err, want)
+		}
+	})
+}
+
+// Header metadata in checkpoint.tar (names, link names, PAX record keys and
+// values) is capped summed over entries (C10 R6): exactly the budget passes,
+// one byte less is refused before the entry that crosses it is written.
+func TestCheckpointTar_RejectsHeaderMetadataOverBudget(t *testing.T) {
+	orig := checkpointMaxHeaderMetaBytes
+	t.Cleanup(func() { checkpointMaxHeaderMetaBytes = orig })
+
+	// The last entry carries a link name and a PAX record, and crosses the
+	// budget.
+	tarPath := createTestTar(t, append(baseCheckpointHeaders(), tar.Header{
+		Name: "checkpoint/core-1.img", Mode: 0o644, Typeflag: tar.TypeReg, Size: 5,
+		Linkname:   "core",
+		PAXRecords: map[string]string{"comment": strings.Repeat("c", 200)},
+	}))
+	total := headerMetaTotal(t, tarPath, tarHeaderMetaBytes)
+
+	checkpointMaxHeaderMetaBytes = total
+	if err := validateCheckpointTarFile(tarPath); err != nil {
+		t.Fatalf("validateCheckpointTarFile rejected header metadata at the budget (%d bytes): %v", total, err)
+	}
+	if _, err := extractCheckpoint(tarPath, t.TempDir()); err != nil {
+		t.Fatalf("extractCheckpoint rejected header metadata at the budget (%d bytes): %v", total, err)
+	}
+
+	checkpointMaxHeaderMetaBytes = total - 1
+	want := fmt.Sprintf("checkpoint archive header metadata exceeds %d bytes", total-1)
+	if err := validateCheckpointTarFile(tarPath); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("validateCheckpointTarFile err = %v, want ErrArchiveRejected with %q", err, want)
+	}
+	dst := t.TempDir()
+	if _, err := extractCheckpoint(tarPath, dst); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("extractCheckpoint err = %v, want ErrArchiveRejected with %q", err, want)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "checkpoint/core-1.img")); !os.IsNotExist(err) {
+		t.Fatal("the entry that crossed the budget was written to disk")
+	}
+
+	t.Run("default budget", func(t *testing.T) {
+		if orig != DefaultCheckpointMaxHeaderMetaBytes {
+			t.Fatalf("checkpointMaxHeaderMetaBytes starts at %d, want DefaultCheckpointMaxHeaderMetaBytes (%d)", orig, DefaultCheckpointMaxHeaderMetaBytes)
+		}
+		checkpointMaxHeaderMetaBytes = orig
+		// Two 600 KiB PAX records with short names: within the raw stream
+		// limit, over the 1 MiB metadata budget.
+		headers := baseCheckpointHeaders()
+		for i := range headers[:2] {
+			headers[i].PAXRecords = map[string]string{"comment": strings.Repeat("x", 600<<10)}
+		}
+		tarPath := createTestTar(t, headers)
+		want := fmt.Sprintf("checkpoint archive header metadata exceeds %d bytes", DefaultCheckpointMaxHeaderMetaBytes)
+		if err := validateCheckpointTarFile(tarPath); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("validateCheckpointTarFile err = %v, want ErrArchiveRejected with %q", err, want)
+		}
+		if _, err := extractCheckpoint(tarPath, t.TempDir()); !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("extractCheckpoint err = %v, want ErrArchiveRejected with %q", err, want)
+		}
+	})
+}
+
+// paxRecord formats one PAX extended header record: "<len> <key>=<value>\n",
+// where <len> counts the whole record, itself included.
+func paxRecord(key, value string) string {
+	body := " " + key + "=" + value + "\n"
+	n := len(body) + 1
+	for {
+		s := strconv.Itoa(n) + body
+		if len(s) == n {
+			return s
+		}
+		n = len(s)
+	}
+}
+
+// repeatedPAXRecords returns PAX records that set path (unless empty), then
+// repeat one short record until they fill about 1 MiB. tar.Reader keeps only
+// the last value of a repeated key, so the parsed header counts a few bytes,
+// but its strings point into the whole extended header.
+func repeatedPAXRecords(path string) string {
+	var b strings.Builder
+	if path != "" {
+		b.WriteString(paxRecord("path", path))
+	}
+	rec := paxRecord("comment", "x")
+	for b.Len()+len(rec) <= 1<<20-64 {
+		b.WriteString(rec)
+	}
+	return b.String()
+}
+
+// writeRawPAXEntry writes a PAX extended header holding records, then the
+// header of an empty entry owned by the caller. tar.Writer can't repeat a PAX
+// key, so the blocks are built by hand.
+func writeRawPAXEntry(t *testing.T, w io.Writer, records, name string, typeflag byte, mode int64) {
+	t.Helper()
+	header := func(name string, typeflag byte, size int64) []byte {
+		var blk [512]byte
+		copy(blk[0:100], name)
+		copy(blk[100:108], fmt.Sprintf("%07o\x00", mode))
+		copy(blk[108:116], fmt.Sprintf("%07o\x00", os.Getuid()))
+		copy(blk[116:124], fmt.Sprintf("%07o\x00", os.Getgid()))
+		copy(blk[124:136], fmt.Sprintf("%011o\x00", size))
+		copy(blk[136:148], fmt.Sprintf("%011o\x00", 0))
+		for i := 148; i < 156; i++ {
+			blk[i] = ' '
+		}
+		blk[156] = typeflag
+		copy(blk[257:263], "ustar\x00")
+		copy(blk[263:265], "00")
+		var sum int64
+		for _, b := range blk {
+			sum += int64(b)
+		}
+		copy(blk[148:156], fmt.Sprintf("%06o\x00 ", sum))
+		return blk[:]
+	}
+	data := []byte(records)
+	if r := len(data) % 512; r != 0 {
+		data = append(data, make([]byte, 512-r)...)
+	}
+	for _, b := range [][]byte{header("PaxHeaders/x", tar.TypeXHeader, int64(len(records))), data, header(name, typeflag, 0)} {
+		if _, err := w.Write(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func heapAllocAfterGC() int64 {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return int64(ms.HeapAlloc)
+}
+
+// The entry list keeps copies of the names, not slices of the extended
+// headers they were read from: each entry here counts a few bytes against
+// the header metadata budget but arrives in a 1 MiB extended header.
+func TestCheckpointTar_KeptNamesDoNotHoldExtendedHeaders(t *testing.T) {
+	const n = 12
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range baseCheckpointHeaders() {
+		h := h
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(make([]byte, h.Size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("checkpoint/f%02d.img", i)
+		writeRawPAXEntry(t, &buf, repeatedPAXRecords(name), name, tar.TypeReg, 0o644)
+	}
+	buf.Write(make([]byte, 1024))
+	tarPath := filepath.Join(t.TempDir(), "checkpoint.tar")
+	if err := os.WriteFile(tarPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf = bytes.Buffer{}
+
+	if err := validateCheckpointTarFile(tarPath); err != nil {
+		t.Fatalf("validateCheckpointTarFile: %v", err)
+	}
+	before := heapAllocAfterGC()
+	entries, err := extractCheckpoint(tarPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("extractCheckpoint: %v", err)
+	}
+	held := heapAllocAfterGC() - before
+	runtime.KeepAlive(entries)
+	if len(entries) != len(baseCheckpointHeaders())+n {
+		t.Fatalf("extractCheckpoint returned %d entries, want %d", len(entries), len(baseCheckpointHeaders())+n)
+	}
+	if held > 4<<20 {
+		t.Fatalf("the returned entry names hold %d bytes, want well under the %d MiB of extended headers they came from", held, n)
+	}
+}
+
+// truncate cuts at a rune boundary, so a quoted name never ends in half a
+// character.
+func TestTruncateKeepsUTF8(t *testing.T) {
+	if got := truncate("abcdef", 4); got != "abcd…" {
+		t.Errorf("truncate(abcdef, 4) = %q, want %q", got, "abcd…")
+	}
+	if got := truncate("abc", 4); got != "abc" {
+		t.Errorf("truncate(abc, 4) = %q, want %q", got, "abc")
+	}
+	if got := truncate("aéb", 2); got != "a…" { // é is two bytes
+		t.Errorf("truncate(aéb, 2) = %q, want %q", got, "a…")
+	}
+	s := strings.Repeat("名", 30) // three bytes each
+	for n := 0; n <= len(s); n++ {
+		if got := truncate(s, n); !utf8.ValidString(got) {
+			t.Fatalf("truncate(_, %d) = %q, not valid UTF-8", n, got)
+		}
 	}
 }

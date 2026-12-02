@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,8 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/errdefs"
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
+	"github.com/go-logr/logr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type fakeGlueTask struct {
@@ -371,5 +375,262 @@ func TestPSEngineExtract_MissingRequiredFileReturnsArchiveRejected(t *testing.T)
 	}
 	if !strings.Contains(err.Error(), "checkpoint/pstree.img") {
 		t.Fatalf("PSEngineExtract err = %v, want error naming missing checkpoint/pstree.img", err)
+	}
+}
+
+// A checkpoint tar that fails validation is removed when it is directly in
+// the kubelet checkpoints directory. PSEngineCheckpoint then returns no path,
+// and the pipeline removes only a path it gets back, so otherwise the
+// kubelet's tar would stay on the node.
+func TestPSEngineCheckpoint_RemovesRejectedTar(t *testing.T) {
+	// checkpoint runs PSEngineCheckpoint against a fake kubelet that writes
+	// into checkpointDir and reports tarPath, and counts the errors it logs.
+	checkpoint := func(t *testing.T, checkpointDir, tarPath string) (string, int32, error) {
+		t.Helper()
+		k := testKubelet(t, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string][]string{"items": {tarPath}})
+		}, 10*time.Second)
+		k.CheckpointDir = checkpointDir
+		sink := &errSink{}
+		ctx := logf.IntoContext(context.Background(), logr.New(sink))
+		got, err := (&Node{Kubelet: k}).PSEngineCheckpoint(ctx, "default", "web-0", "app")
+		return got, sink.errCalls.Load(), err
+	}
+	// tarIn writes a checkpoint tar of headers into dir, named as the kubelet
+	// names it.
+	tarIn := func(t *testing.T, dir string, headers []tar.Header) string {
+		t.Helper()
+		p := filepath.Join(dir, "checkpoint-web-0_default-app-2026-11-30T22:14:09Z.tar")
+		if err := os.Rename(createTestTar(t, headers), p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	rejected := append(baseCheckpointHeaders(), tar.Header{
+		Name: "checkpoint/link", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "pstree.img",
+	})
+
+	t.Run("rejected tar is removed", func(t *testing.T) {
+		dir := t.TempDir()
+		tarPath := tarIn(t, dir, rejected)
+		got, errLogs, err := checkpoint(t, dir, tarPath)
+		if got != "" || !errors.Is(err, contract.ErrArchiveRejected) {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and ErrArchiveRejected", got, err)
+		}
+		if _, statErr := os.Stat(tarPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("rejected tar is still on disk (stat err = %v)", statErr)
+		}
+		if errLogs != 0 {
+			t.Fatalf("logged %d errors, want 0", errLogs)
+		}
+	})
+
+	t.Run("valid tar is kept for the pipeline", func(t *testing.T) {
+		dir := t.TempDir()
+		tarPath := tarIn(t, dir, baseCheckpointHeaders())
+		got, _, err := checkpoint(t, dir, tarPath)
+		if err != nil || got != tarPath {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want %q, nil", got, err, tarPath)
+		}
+		if _, statErr := os.Stat(tarPath); statErr != nil {
+			t.Fatalf("valid tar was removed: %v", statErr)
+		}
+	})
+
+	t.Run("tar already gone is not logged", func(t *testing.T) {
+		dir := t.TempDir()
+		got, errLogs, err := checkpoint(t, dir, filepath.Join(dir, "gone.tar"))
+		if got != "" || err == nil {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and an error", got, err)
+		}
+		if errLogs != 0 {
+			t.Fatalf("logged %d errors for a tar that was already gone, want 0", errLogs)
+		}
+	})
+
+	t.Run("failed removal is logged and the validation error returned", func(t *testing.T) {
+		// A non-empty directory fails validation, and os.Remove can't remove it.
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "sub")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "keep"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, errLogs, err := checkpoint(t, dir, sub)
+		if got != "" || !errors.Is(err, contract.ErrArchiveRejected) || !strings.Contains(err.Error(), "tar invalid") {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and the validation error", got, err)
+		}
+		if errLogs != 1 {
+			t.Fatalf("logged %d errors, want 1 for the failed removal", errLogs)
+		}
+	})
+
+	t.Run("rejected tar outside the checkpoints directory is kept", func(t *testing.T) {
+		tarPath := tarIn(t, t.TempDir(), rejected)
+		got, errLogs, err := checkpoint(t, t.TempDir(), tarPath)
+		if got != "" || !errors.Is(err, contract.ErrArchiveRejected) {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and ErrArchiveRejected", got, err)
+		}
+		if _, statErr := os.Stat(tarPath); statErr != nil {
+			t.Fatalf("a rejected tar outside the checkpoints directory was removed: %v", statErr)
+		}
+		if errLogs != 0 {
+			t.Fatalf("logged %d errors, want 0", errLogs)
+		}
+	})
+
+	t.Run("a path that climbs out of the checkpoints directory is kept", func(t *testing.T) {
+		parent := t.TempDir()
+		dir := filepath.Join(parent, "checkpoints")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tarPath := tarIn(t, parent, rejected)
+		got, _, err := checkpoint(t, dir, dir+"/../"+filepath.Base(tarPath))
+		if got != "" || !errors.Is(err, contract.ErrArchiveRejected) {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want \"\" and ErrArchiveRejected", got, err)
+		}
+		if _, statErr := os.Stat(tarPath); statErr != nil {
+			t.Fatalf("a rejected tar reached through .. was removed: %v", statErr)
+		}
+	})
+}
+
+// The request is recorded before the kubelet call, and the record is kept
+// only when the call may still leave a tar behind, for SweepCheckpointTars.
+func TestPSEngineCheckpoint_RecordsRequestsThatMayLeaveATar(t *testing.T) {
+	validTar := createTestTar(t, baseCheckpointHeaders())
+	returnsTar := func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string][]string{"items": {validTar}})
+	}
+	cases := []struct {
+		name       string
+		handler    http.HandlerFunc
+		timeout    time.Duration
+		wantRecord bool
+	}{
+		{name: "tar returned", handler: returnsTar, timeout: 10 * time.Second},
+		{
+			name: "refused before the runtime ran",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+			},
+			timeout: 10 * time.Second,
+		},
+		{
+			// containerd writes the archive in place, and leaves a partial
+			// one when writing fails (for example on a full disk).
+			name: "runtime failed",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "checkpointing of default/web-0/app failed (rpc error: code = Unknown desc = write: no space left on device)", http.StatusInternalServerError)
+			},
+			timeout:    10 * time.Second,
+			wantRecord: true,
+		},
+		{
+			name: "client timeout",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done()
+			},
+			timeout:    20 * time.Millisecond,
+			wantRecord: true,
+		},
+		{
+			name: "kubelet CRI deadline",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "checkpointing of default/web-0/app failed (rpc error: code = DeadlineExceeded desc = context deadline exceeded)", http.StatusInternalServerError)
+			},
+			timeout:    10 * time.Second,
+			wantRecord: true,
+		},
+		{
+			name: "unparseable reply",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("not json"))
+			},
+			timeout:    10 * time.Second,
+			wantRecord: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			nd := &Node{Kubelet: testKubelet(t, tc.handler, tc.timeout), CheckpointRequestsDir: dir}
+			before := time.Now()
+			_, _ = nd.PSEngineCheckpoint(context.Background(), "default", "web-0", "app")
+			wantOneRecord(t, dir, tc.wantRecord, before)
+		})
+	}
+
+	t.Run("no reply", func(t *testing.T) {
+		// A kubelet that isn't listening: the call fails without a timeout
+		// and without a reply, and whether a tar comes is unknown.
+		srv := httptest.NewServer(http.NotFoundHandler())
+		k := testKubelet(t, http.NotFound, 10*time.Second)
+		k.Endpoint = srv.URL
+		srv.Close()
+		dir := t.TempDir()
+		before := time.Now()
+		if _, err := (&Node{Kubelet: k, CheckpointRequestsDir: dir}).PSEngineCheckpoint(context.Background(), "default", "web-0", "app"); err == nil || isTimeout(err) {
+			t.Fatalf("PSEngineCheckpoint err = %v, want a failure that isn't a timeout", err)
+		}
+		wantOneRecord(t, dir, true, before)
+	})
+
+	t.Run("the returned tar is left to the pipeline", func(t *testing.T) {
+		dir := t.TempDir()
+		nd := &Node{Kubelet: testKubelet(t, returnsTar, 10*time.Second), CheckpointRequestsDir: dir}
+		got, err := nd.PSEngineCheckpoint(context.Background(), "default", "web-0", "app")
+		if err != nil || got != validTar {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want %q, nil", got, err, validTar)
+		}
+		if _, ok := nd.checkpointTarsStillInUse()[filepath.Clean(got)]; !ok {
+			t.Fatal("the tar handed to the pipeline isn't marked in use, so a sweep could remove it mid-upload")
+		}
+	})
+
+	t.Run("a record that can't be written doesn't stop the checkpoint", func(t *testing.T) {
+		notADir := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sink := &errSink{}
+		ctx := logf.IntoContext(context.Background(), logr.New(sink))
+		nd := &Node{Kubelet: testKubelet(t, returnsTar, 10*time.Second), CheckpointRequestsDir: filepath.Join(notADir, "records")}
+		got, err := nd.PSEngineCheckpoint(ctx, "default", "web-0", "app")
+		if err != nil || got != validTar {
+			t.Fatalf("PSEngineCheckpoint = %q, %v; want %q, nil", got, err, validTar)
+		}
+		if n := sink.errCalls.Load(); n != 1 {
+			t.Fatalf("logged %d errors, want 1 for the record that couldn't be written", n)
+		}
+	})
+}
+
+// wantOneRecord checks that dir holds one record, of a request for
+// default/web-0/app started after before, or no record when want is false.
+func wantOneRecord(t *testing.T, dir string, want bool, before time.Time) {
+	t.Helper()
+	records, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !want {
+		if len(records) != 0 {
+			t.Fatalf("left %d records, want none", len(records))
+		}
+		return
+	}
+	if len(records) != 1 {
+		t.Fatalf("left %d records, want 1", len(records))
+	}
+	req, err := readCheckpointRequest(filepath.Join(dir, records[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Namespace != "default" || req.Pod != "web-0" || req.Container != "app" || req.Started.Before(before) || req.Started.After(time.Now()) {
+		t.Fatalf("record = %+v, want default/web-0/app started during the call", req)
 	}
 }
