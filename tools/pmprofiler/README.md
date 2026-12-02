@@ -64,8 +64,9 @@ the same way for both engines (#354):
   says which). Absent when neither is recorded: the controller's default
   engine is configurable, so it is never assumed.
 - `snapshotGroup`: the API group of the PodSnapshot that served it.
-- `checkpointS`: the job's `status.snapshottingStartTime` to the PodSnapshot's
-  `Ready` condition (trigger, checkpoint and upload).
+- `checkpointS`: the job's `status.snapshottingStartTime` to the PodSnapshot
+  becoming ready (`Ready`, `Uploaded` or `Finalized` True): trigger, checkpoint
+  and upload.
 - `appPauseS`: the job's `status.applicationPauseDuration`, as the controller
   recorded it (traffic stopped on the source until the replacement was first
   Ready).
@@ -82,13 +83,31 @@ table view per chart).
 table for `docs/benchmarks`: trials, restored, checkpoint + upload, archive
 size (from GCS sampling), application pause, end-to-end, state survival, write
 continuity, cold-fallback rate and invariant violations. Durations are p50 /
-p95 over completed trials; `n/r` marks a cell the runs didn't record. The
-publish gate, `--require-trials N [--require-engines criu,gke-pod-snapshots]`,
-writes nothing unless every row has exactly N measured trials, none failed
-(failed, wedged, no-replacement, in-flight, refused, or completed without a
-restore verdict), N state-survival checks (and N write-continuity checks when
-any are recorded), a known engine, a controller `/metrics` scrape and zero
-invariant violations, and every scenario has a row for each required engine.
+p95 over completed trials in whole seconds (Kubernetes timestamps have 1 s
+resolution); `n/r` marks a cell the runs didn't record. `--environment
+<file.json>` lists a JSON object (for example the benchmark's image digests and
+controller flags) under Environment. The invariant column is the highest
+cumulative counter each controller pod reported (cluster-wide, since that pod
+started) or the InvariantViolation events seen, so it is only meaningful with
+`--invariant-mode=observe` or `strict`.
+
+The publish gate, `--require-trials N` (with optional `--require-engines
+criu,gke-pod-snapshots` and `--require-continuity B2`), writes nothing unless:
+
+- every row has exactly N measured trials from a recorded engine, none failed
+  (failed, wedged, no-replacement, in-flight, refused, or completed without a
+  restore verdict), and no run mixes engines;
+- every row has N state-survival checks, and N write-continuity checks when
+  any are recorded or its scenario name starts with a `--require-continuity`
+  prefix;
+- no row has more failed state-survival or write-continuity checks than cold
+  starts (a trial reported as restored must keep its state);
+- checkpoint + upload, app pause and end-to-end are recorded for every
+  completed trial;
+- every row has a controller `/metrics` scrape and zero invariant violations;
+- with `--require-engines`, every scenario has a row for each listed engine
+  and no other engine has a row.
+
 A cold start is a measurement, not a failure: it shows in the cold-fallback
 column. `--out ""` skips the HTML report.
 

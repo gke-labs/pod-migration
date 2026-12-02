@@ -32,8 +32,11 @@
 # turn them into run.json files, an HTML report and the markdown table.
 #
 # --publish writes docs/benchmarks/v0.1.0-alpha.md only when every trial
-# completed and every engine x scenario has exactly N trials and N state
-# checks, with zero invariant violations.
+# completed (a cold start counts as completed and shows in the table), every
+# engine x scenario has exactly N trials and N state checks (and N continuity
+# checks for B2), no trial reported as restored failed a check, the controller
+# evaluated invariants and found none, and the release image digests are
+# recorded. See verification-suite/README.md.
 #
 # Usage:
 #   verification-suite/run_benchmark_compare.sh --self-test
@@ -82,6 +85,9 @@ CRIU_NODE_LABEL="pod-migrate.io.node-restriction.kubernetes.io/criu-node"
 CRIU_READY_ANNOTATION="pod-migrate.io/criu-ready"
 ENGINE_ANNOTATION="pod-migration.gke.io/engine"
 GATE="gke.io/pod-migration-gate"
+ROUTES_ANNOTATION="pod-migration.gke.io/runtime-class-engines"
+OWNER_LABEL="pod-migration.gke.io/benchmark-owner"
+OWNER_VALUE="run_benchmark_compare"
 
 # ---- runtime state ---------------------------------------------------------------
 CORDONED=""
@@ -140,7 +146,9 @@ Run:
   --keep-namespaces         don't delete the benchmark namespaces after each cell
   --pmprofiler-bin <path>   use this pmprofiler instead of building it
   --publish                 after the run, publish the markdown table if the
-                            publish check passes
+                            publish check passes (needs --controller-image and
+                            --criu-engine-image; --report-only uses the run's
+                            environment.json)
   --publish-path <path>     where --publish writes (default
                             docs/benchmarks/v0.1.0-alpha.md)
 EOF
@@ -273,13 +281,55 @@ image_running() {
     | map(select(. == $ref or endswith($d))) | length' <<<"$2")" -gt 0 ]]
 }
 
+# controller_flag <flag> <deployments-json>: the value of --<flag> on the
+# controller Deployments' containers (--flag=value or --flag value), empty
+# when no container sets it.
+controller_flag() {
+  jq -r --arg f "--$1" '
+    [.items[].spec.template.spec.containers[] | ((.command // []) + (.args // []))
+     | to_entries as $a | $a[]
+     | if (.value | startswith($f + "=")) then (.value | ltrimstr($f + "="))
+       elif .value == $f then ($a[.key + 1].value // "")
+       else empty end] | first // ""' <<<"$2"
+}
+
+# has_item <list> <item>: the comma-separated list holds item.
+has_item() { [[ ",$1," == *",$2,"* ]]; }
+
+# controller_problems <deployments-json>: one line per controller setting
+# the benchmark can't run with. Invariants must be evaluated (the table
+# reports their count), and the engines under test must be migrated and
+# registered.
+controller_problems() {
+  local mode classes routes group e
+  mode="$(controller_flag invariant-mode "$1")"
+  classes="$(controller_flag migratable-runtime-classes "$1")"
+  routes="$(controller_flag runtime-class-engines "$1")"
+  group="$(controller_flag criu-api-group "$1")"
+  case "${mode}" in
+    observe | strict) ;;
+    *) echo "controller --invariant-mode is '${mode:-disabled}': run it with observe or strict, or the invariant column has no evidence" ;;
+  esac
+  for e in $(list_items "${ENGINES}"); do
+    if [[ "${e}" == gvisor ]] && ! has_item "${classes:-gvisor}" gvisor; then
+      echo "controller --migratable-runtime-classes '${classes:-gvisor}' doesn't migrate gvisor pods"
+    fi
+    if [[ "${e}" == criu ]]; then
+      has_item "${classes:-gvisor}" @default || echo "controller --migratable-runtime-classes '${classes:-gvisor}' doesn't migrate @default (runc) pods, which the CRIU trials use"
+      [[ "${routes}" == *=criu* || -n "${group}" ]] || echo "controller doesn't register the CRIU engine: set --runtime-class-engines with a route to criu (e.g. gvisor=gke-pod-snapshots,@default=criu)"
+    fi
+  done
+}
+
 # ---- manifests -----------------------------------------------------------------------
 # render_workload <engine> <scenario> <namespace>: the namespace's PodMigration
 # and the workload StatefulSet (one replica, explicit command: CRIU requires
 # one; the gVisor engine doesn't mind).
 render_workload() {
-  local engine=$1 scenario=$2 ns=$3 app image placement token=""
+  local engine=$1 scenario=$2 ns=$3 app image placement token="" route
   app="$(cell_app "${engine}" "${scenario}")"
+  # Route this namespace's pods to the engine under test explicitly.
+  if [[ "${engine}" == gvisor ]]; then route="gvisor=gke-pod-snapshots"; else route="@default=criu"; fi
   if [[ "${engine}" == gvisor && -n "${GVISOR_TOKEN_SOURCE}" ]]; then
     token="    tokenSource: ${GVISOR_TOKEN_SOURCE}"
   fi
@@ -296,6 +346,8 @@ kind: PodMigration
 metadata:
   name: default
   namespace: ${ns}
+  annotations:
+    ${ROUTES_ANNOTATION}: "${route}"
 spec:
   storage:
     location: $(location_for "${engine}")/${ns}
@@ -365,7 +417,7 @@ ensure_pmprofiler() {
 }
 
 start_collector() { # <run-dir> <label> <namespace> <location>
-  local args=(collect --run "$1" --scenario "$2" --namespace "$3" --controller-ns "${CONTROLLER_NS}"
+  local args=(collect --run "$1" --context "${KUBE_CONTEXT}" --scenario "$2" --namespace "$3" --controller-ns "${CONTROLLER_NS}"
     --snapshot-groups "podsnapshot.gke.io,${CRIU_API_GROUP}")
   if [[ -n "$4" ]]; then
     args+=(--gcs-bucket "$4" --gcs-interval 5s)
@@ -430,8 +482,11 @@ replacement_ready() { # <ns> <pod> <source uid>
 pod_gone() { ! k -n "$1" get pod "$2" >/dev/null 2>&1; }
 
 clean_namespace() { # <ns>: delete it, after its snapshot descriptors
-  local ns=$1 r
+  local ns=$1 r owner
   if k get namespace "${ns}" >/dev/null 2>&1; then
+    owner="$(k get namespace "${ns}" -o json | jq -r --arg l "${OWNER_LABEL}" '.metadata.labels[$l] // ""')"
+    [[ "${owner}" == "${OWNER_VALUE}" ]] ||
+      fail "namespace ${ns} exists but this script didn't create it (no ${OWNER_LABEL}=${OWNER_VALUE}); delete it yourself or pick another --ns-prefix"
     for r in podmigrationjobs.podmigration.gke.io podsnapshotmanualtriggers.podsnapshot.gke.io \
       podsnapshots.podsnapshot.gke.io "podsnapshotmanualtriggers.${CRIU_API_GROUP}" "podsnapshots.${CRIU_API_GROUP}"; do
       k -n "${ns}" delete "${r}" --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -443,7 +498,8 @@ clean_namespace() { # <ns>: delete it, after its snapshot descriptors
 # ---- preflight ------------------------------------------------------------------------
 preflight() {
   local e problems=() nodes pods
-  for tool in kubectl jq; do command -v "${tool}" >/dev/null || problems+=("${tool} not found"); done
+  # gcloud: the collector samples archive sizes with `gcloud storage du`.
+  for tool in kubectl jq gcloud; do command -v "${tool}" >/dev/null || problems+=("${tool} not found"); done
   ((${#problems[@]} == 0)) || fail "preflight: ${problems[*]}"
   [[ -n "${KUBE_CONTEXT}" ]] || fail "preflight: --context is required (the benchmark drains nodes)"
   [[ "$(kubectl config current-context)" == "${KUBE_CONTEXT}" ]] ||
@@ -462,9 +518,12 @@ preflight() {
   fi
 
   k get crd podmigrationjobs.podmigration.gke.io >/dev/null 2>&1 || problems+=("CRD podmigrationjobs.podmigration.gke.io missing: install the controller")
-  if ! k -n "${CONTROLLER_NS}" get deploy -o json 2>/dev/null | jq -e '[.items[] | select((.status.readyReplicas // 0) > 0)] | length > 0' >/dev/null; then
+  local deploys line
+  deploys="$(k -n "${CONTROLLER_NS}" get deploy -o json 2>/dev/null || echo '{"items":[]}')"
+  if ! jq -e '[.items[] | select((.status.readyReplicas // 0) > 0)] | length > 0' >/dev/null <<<"${deploys}"; then
     problems+=("no ready controller Deployment in ${CONTROLLER_NS}")
   fi
+  while IFS= read -r line; do [[ -z "${line}" ]] || problems+=("${line}"); done < <(controller_problems "${deploys}")
   nodes="$(k get nodes -o json)"
   for e in $(list_items "${ENGINES}"); do
     is_gs_location "$(location_for "${e}")" || problems+=("--${e}-location must be gs://<bucket>[/prefix], got '$(location_for "${e}")'")
@@ -492,10 +551,14 @@ preflight() {
     fail "preflight found ${#problems[@]} problem(s)"
   fi
   mkdir -p "${OUT_DIR}"
-  jq -n --arg ctx "${KUBE_CONTEXT}" --arg busybox "${BUSYBOX_IMAGE}" --arg redis "${REDIS_IMAGE}" \
+  jq -n --arg busybox "${BUSYBOX_IMAGE}" --arg redis "${REDIS_IMAGE}" \
     --arg controller "${CONTROLLER_IMAGE}" --arg criu "${CRIU_ENGINE_IMAGE}" --arg trials "${TRIALS}" \
     --arg server "$(k version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // ""')" \
-    '{context: $ctx, serverVersion: $server, trials: ($trials | tonumber),
+    --arg mode "$(controller_flag invariant-mode "${deploys}")" \
+    --arg classes "$(controller_flag migratable-runtime-classes "${deploys}")" \
+    --arg routes "$(controller_flag runtime-class-engines "${deploys}")" \
+    '{serverVersion: $server, trials: ($trials | tonumber),
+      controller: {invariantMode: $mode, migratableRuntimeClasses: $classes, runtimeClassEngines: $routes},
       images: {busybox: $busybox, redis: $redis, controller: $controller, criuEngine: $criu}}' \
     >"${OUT_DIR}/environment.json"
   log "preflight ok (${OUT_DIR}/environment.json)"
@@ -532,8 +595,10 @@ run_trial() {
   render_workload "${engine}" "${scenario}" "${ns}" | k apply -f - >/dev/null
   k -n "${ns}" rollout status "statefulset/${app}" --timeout="${TIMEOUT}s" >/dev/null || return 1
   k -n "${ns}" wait "pod/${pod}" --for=condition=Ready --timeout="${TIMEOUT}s" >/dev/null || return 1
-  src_node="$(k -n "${ns}" get pod "${pod}" -o jsonpath='{.spec.nodeName}')"
-  src_uid="$(k -n "${ns}" get pod "${pod}" -o jsonpath='{.metadata.uid}')"
+  # run_trial runs under `if`, where errexit is off: check every step.
+  src_node="$(k -n "${ns}" get pod "${pod}" -o jsonpath='{.spec.nodeName}')" || return 1
+  src_uid="$(k -n "${ns}" get pod "${pod}" -o jsonpath='{.metadata.uid}')" || return 1
+  [[ -n "${src_node}" && -n "${src_uid}" ]] || return 1
 
   if [[ "${scenario}" == B1 ]]; then
     sleep 3
@@ -542,7 +607,8 @@ run_trial() {
     nonce="bench-$(date +%s)-${RANDOM}"
     redis "${ns}" "${pod}" EVAL "for i=1,tonumber(ARGV[1]) do redis.call('SET','key:'..i,ARGV[2]..i) end return 1" 0 "${REDIS_KEYS}" "${nonce}" >/dev/null || return 1
     redis "${ns}" "${pod}" SET bench:nonce "${nonce}" >/dev/null || return 1
-    run_id="$(redis "${ns}" "${pod}" INFO server | tr -d '\r' | sed -n 's/^run_id://p')"
+    run_id="$(redis "${ns}" "${pod}" INFO server | tr -d '\r' | sed -n 's/^run_id://p')" || return 1
+    [[ -n "${run_id}" ]] || return 1
     if [[ -n "${run_dir}" ]]; then
       trace="${run_dir}/continuity-${label// /_}.ndjson"
       "${PMPROFILER_BIN}" continuity --probe --trace "${trace}" --workload redis --namespace "${ns}" \
@@ -570,7 +636,10 @@ run_trial() {
   if [[ "${ok}" == true ]]; then
     wait_until "the replacement to be Ready" replacement_ready "${ns}" "${pod}" "${src_uid}" || ok=false
   fi
-  k uncordon "${src_node}" >/dev/null
+  if ! k uncordon "${src_node}" >/dev/null; then
+    warn "could not uncordon ${src_node}; stopping (cleanup retries it)"
+    return 1
+  fi
   CORDONED=""
   job="$(job_for "${ns}" "${src_uid}")"
   phase="$(jq -r '.status.phase // "none"' <<<"${job:-null}")"
@@ -630,7 +699,7 @@ run_cell() {
   log "== ${engine} / ${label}: namespace ${ns}"
   clean_namespace "${ns}"
   k create namespace "${ns}" >/dev/null
-  k label namespace "${ns}" pod-migration.gke.io/managed=true >/dev/null
+  k label namespace "${ns}" pod-migration.gke.io/managed=true "${OWNER_LABEL}=${OWNER_VALUE}" >/dev/null
   render_workload "${engine}" "${scenario}" "${ns}" | sed '/^---$/,$d' | k apply -f - >/dev/null
   k -n "${ns}" wait podmigration/default --for=condition=Ready --timeout="${TIMEOUT}s" >/dev/null ||
     fail "PodMigration in ${ns} never became Ready (storage location ${loc})"
@@ -669,12 +738,46 @@ run_cell() {
   [[ "${KEEP_NAMESPACES}" == true ]] || clean_namespace "${ns}"
 }
 
-# ---- report and publish ---------------------------------------------------------------
+# ---- report and publish -------------------------------------------------------------
+# current_runs: the run.json of each engine x scenario of this invocation, so
+# a leftover cell in --out-dir never reaches the report.
+CURRENT_RUNS=()
+current_runs() {
+  local e s f
+  CURRENT_RUNS=()
+  for s in $(list_items "${SCENARIOS}"); do
+    for e in $(list_items "${ENGINES}"); do
+      f="${OUT_DIR}/runs/$(cell_id "${e}" "${s}")/run.json"
+      [[ -s "${f}" ]] || fail "missing ${f}"
+      CURRENT_RUNS+=("${f}")
+    done
+  done
+}
+
 generate_report() {
-  local runs=("${OUT_DIR}"/runs/*/run.json)
-  [[ -e "${runs[0]}" ]] || fail "no run.json under ${OUT_DIR}/runs"
+  local env=()
+  current_runs
+  [[ ! -s "${OUT_DIR}/environment.json" ]] || env=(--environment "${OUT_DIR}/environment.json")
   "${PMPROFILER_BIN}" report --out "${OUT_DIR}/report.html" --markdown-out "${OUT_DIR}/benchmark.md" \
-    --title "Pod migration engine comparison" "${runs[@]}"
+    --title "Pod migration engine comparison" ${env[@]+"${env[@]}"} "${CURRENT_RUNS[@]}"
+}
+
+# environment_problems <environment.json>: what keeps the recorded
+# environment from backing a published table.
+environment_problems() {
+  [[ -s "$1" ]] || {
+    echo "no $1 (the preflight writes it; --report-only needs the run's out-dir)"
+    return
+  }
+  local controller criu mode
+  controller="$(jq -r '.images.controller // ""' "$1")"
+  criu="$(jq -r '.images.criuEngine // ""' "$1")"
+  mode="$(jq -r '.controller.invariantMode // ""' "$1")"
+  is_digest_ref "${controller}" || echo "$1 has no controller image digest (run with --controller-image)"
+  if has_item "$(list_items "${ENGINES}" | paste -sd, -)" criu; then
+    is_digest_ref "${criu}" || echo "$1 has no CRIU engine image digest (run with --criu-engine-image)"
+  fi
+  [[ "${mode}" == observe || "${mode}" == strict ]] || echo "$1 records invariant mode '${mode:-disabled}', want observe or strict"
 }
 
 # publish_check <ledger> <trials> <engines> <scenarios>: the driver's own
@@ -707,15 +810,19 @@ publish_check() {
 # publish: the ledger check, then pmprofiler's gate on the analyzed runs, then
 # the table goes to PUBLISH_PATH. Nothing is written unless both pass.
 publish() {
-  local engine_names="" e runs tmp
+  local engine_names="" e tmp env_problems continuity=""
   publish_check "${LEDGER}" "${TRIALS}" "${ENGINES}" "${SCENARIOS}" || fail "not publishing ${PUBLISH_PATH}: the trial ledger doesn't match"
+  env_problems="$(environment_problems "${OUT_DIR}/environment.json")"
+  [[ -z "${env_problems}" ]] || fail "not publishing ${PUBLISH_PATH}:"$'\n'"${env_problems}"
   for e in $(list_items "${ENGINES}"); do engine_names+="${engine_names:+,}$(engine_name "${e}")"; done
-  runs=("${OUT_DIR}"/runs/*/run.json)
-  [[ -e "${runs[0]}" ]] || fail "not publishing: no run.json under ${OUT_DIR}/runs"
+  has_item "$(list_items "${SCENARIOS}" | paste -sd, -)" B2 && continuity=B2
+  current_runs
   mkdir -p "$(dirname "${PUBLISH_PATH}")"
-  tmp="$(mktemp "${OUT_DIR}/publish.XXXXXX")"
+  # Same directory as the target, so the final mv is a rename.
+  tmp="$(mktemp "$(dirname "${PUBLISH_PATH}")/.publish.XXXXXX")"
   if ! "${PMPROFILER_BIN}" report --out "" --markdown-out "${tmp}" --title "v0.1.0-alpha engine benchmark" \
-    --require-trials "${TRIALS}" --require-engines "${engine_names}" "${runs[@]}"; then
+    --environment "${OUT_DIR}/environment.json" --require-trials "${TRIALS}" --require-engines "${engine_names}" \
+    --require-continuity "${continuity}" "${CURRENT_RUNS[@]}"; then
     rm -f "${tmp}"
     fail "not publishing ${PUBLISH_PATH}: the analyzed runs don't pass the publish gate"
   fi
@@ -748,6 +855,7 @@ st_cell() {
   printf '{"scenario":"%s","startedAt":"2026-12-01T09:59:00Z","serverVersion":"v1.36.0-gke.100","nodes":[{"name":"n1","machineType":"n2-standard-4","pool":"%s-pool","kubelet":"v1.36.0-gke.100","runtime":"containerd://2.1"}]}\n' \
     "${label}" "${engine}" >"${dir}/meta.json"
   : >"${dir}/records.ndjson"
+  rm -f "${dir}/checks.ndjson" "${dir}/run.json"
   for ((t = 1; t <= n; t++)); do
     m="$(printf '%02d' "${t}")"
     phase=Succeeded
@@ -768,6 +876,15 @@ EOF
   done
   printf '{"ts":"2026-12-01T10:59:00Z","type":"prommetrics","gvr":"metrics.prometheus","obj":{"pod":"ctrl-0","body":"pod_migration_active 0\\n"}}\n' >>"${dir}/records.ndjson"
   "${PMPROFILER_BIN}" analyze --run "${dir}" --assert-zero-invariants=false 2>/dev/null
+}
+
+# st_continuity <run-dir> <n>: n passing write-continuity checks, re-analyzed.
+st_continuity() {
+  local t
+  for ((t = 1; t <= $2; t++)); do
+    "${PMPROFILER_BIN}" check --run "$1" --name "write continuity (self-test)" --group B2 --pass --value 8 --total 8
+  done
+  "${PMPROFILER_BIN}" analyze --run "$1" --assert-zero-invariants=false 2>/dev/null
 }
 
 run_self_test() {
@@ -814,6 +931,20 @@ run_self_test() {
   ! image_running "ctl@sha256:${d64}" '{"items":[{"spec":{"containers":[{"image":"ctl:v1"}]},"status":{}}]}' ||
     fail "self-test: unrelated image matched"
   st_ok "release images are matched by digest"
+  local deploys
+  deploys='{"items":[{"spec":{"template":{"spec":{"containers":[{"command":["/manager"],"args":["--invariant-mode=strict","--migratable-runtime-classes","gvisor,@default","--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu"]}]}}}}]}'
+  [[ "$(controller_flag invariant-mode "${deploys}")" == strict &&
+    "$(controller_flag migratable-runtime-classes "${deploys}")" == "gvisor,@default" ]] || fail "self-test: controller_flag"
+  # shellcheck disable=SC2030,SC2031
+  [[ -z "$(ENGINES=criu,gvisor controller_problems "${deploys}")" ]] || fail "self-test: good controller flagged: $(ENGINES=criu,gvisor controller_problems "${deploys}")"
+  local stock problems
+  stock='{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--leader-elect"]}]}}}}]}'
+  # shellcheck disable=SC2030,SC2031
+  problems="$(ENGINES=criu,gvisor controller_problems "${stock}")"
+  [[ "${problems}" == *"--invariant-mode is 'disabled'"* && "${problems}" == *"doesn't migrate @default"* &&
+    "${problems}" == *"doesn't register the CRIU engine"* && "${problems}" != *"doesn't migrate gvisor"* ]] ||
+    fail "self-test: stock controller problems:"$'\n'"${problems}"
+  st_ok "preflight requires invariant evaluation and a controller that migrates and routes CRIU pods"
 
   # 3. Manifests.
   local y
@@ -821,13 +952,14 @@ run_self_test() {
   y="$(BUSYBOX_IMAGE="busybox:1.36@sha256:${d64}" CRIU_LOCATION=gs://criu-b/x/ GVISOR_LOCATION=gs://gv-b GVISOR_TOKEN_SOURCE=podKSA render_workload gvisor B1 pm-bench-gvisor-b1)"
   [[ "${y}" == *"runtimeClassName: gvisor"* && "${y}" == *"location: gs://gv-b/pm-bench-gvisor-b1"* &&
     "${y}" == *"tokenSource: podKSA"* && "${y}" == *"image: busybox:1.36@sha256:${d64}"* &&
-    "${y}" == *"name: bench-gvisor-b1"* ]] || fail "self-test: gVisor B1 manifest:"$'\n'"${y}"
+    "${y}" == *"name: bench-gvisor-b1"* && "${y}" == *"${ROUTES_ANNOTATION}: \"gvisor=gke-pod-snapshots\""* ]] || fail "self-test: gVisor B1 manifest:"$'\n'"${y}"
   # shellcheck disable=SC2030,SC2031
   y="$(REDIS_IMAGE="redis:7-alpine@sha256:${d64}" CRIU_LOCATION=gs://criu-b/x/ GVISOR_TOKEN_SOURCE=podKSA render_workload criu B2 pm-bench-criu-b2)"
   [[ "${y}" != *runtimeClassName* && "${y}" != *tokenSource* && "${y}" == *"${CRIU_NODE_LABEL}: \"true\""* &&
-    "${y}" == *'command: ["redis-server"]'* && "${y}" == *"location: gs://criu-b/x/pm-bench-criu-b2"* ]] ||
+    "${y}" == *'command: ["redis-server"]'* && "${y}" == *"location: gs://criu-b/x/pm-bench-criu-b2"* &&
+    "${y}" == *"${ROUTES_ANNOTATION}: \"@default=criu\""* ]] ||
     fail "self-test: CRIU B2 manifest:"$'\n'"${y}"
-  st_ok "manifests: gVisor runtime class vs CRIU node opt-in, explicit commands, per-namespace locations"
+  st_ok "manifests: gVisor runtime class vs CRIU node opt-in, explicit routes and commands, per-namespace locations"
 
   # 4. Report generation against fixture runs, then the publish checks.
   OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark-selftest.XXXXXX")"
@@ -839,16 +971,25 @@ run_self_test() {
   st_cell "${OUT_DIR}/runs/gvisor-b1" gke-pod-snapshots "B1 busybox counter" podsnapshot.gke.io "${n}" 0
   st_cell "${OUT_DIR}/runs/criu-b2" criu "B2 redis" criu.podmigration.gke.io "${n}" 0
   st_cell "${OUT_DIR}/runs/gvisor-b2" gke-pod-snapshots "B2 redis" podsnapshot.gke.io "${n}" 0
-  generate_report 2>/dev/null
+  st_continuity "${OUT_DIR}/runs/criu-b2" "${n}"
+  st_continuity "${OUT_DIR}/runs/gvisor-b2" "${n}"
+  # A leftover cell from an earlier run in the same out-dir.
+  st_cell "${OUT_DIR}/runs/stale-b9" other "B9 stale" podsnapshot.gke.io 1 1
+  jq -n --arg d "${d64}" '{serverVersion: "v1.36.0-gke.100", controller: {invariantMode: "observe"},
+    images: {controller: ("ctl@sha256:" + $d), criuEngine: ("criu@sha256:" + $d)}}' >"${OUT_DIR}/environment.json"
+  # shellcheck disable=SC2030,SC2031
+  (ENGINES=criu,gvisor SCENARIOS=B1,B2 generate_report) 2>/dev/null
   local md
   md="$(cat "${OUT_DIR}/benchmark.md")"
   # Trial 1: checkpoint 10:01:11 -> 10:01:11 (Ready LTT ...:11), pause 1.5s;
   # trial 2: 10:02:11 -> 10:02:12 (1s), pause 2.5s.
-  [[ "${md}" == *"| CRIU (runc) | B1 busybox counter | 2 | 2 | 0.00 s / 1.00 s | n/r | 1.50 s / 2.50 s | 15.00 s / 15.00 s | 2/2 | n/r | 0/2 (0%) | 0 |"* &&
-    "${md}" == *"| GKE Pod Snapshots (gVisor) | B2 redis | 2 | 2 |"* ]] ||
+  [[ "${md}" == *"| CRIU (runc) | B1 busybox counter | 2 | 2 | 0 s / 1 s | n/r | 2 s / 2 s | 15 s / 15 s | 2/2 | n/r | 0/2 (0%) | 0 |"* &&
+    "${md}" == *"| GKE Pod Snapshots (gVisor) | B2 redis | 2 | 2 |"* && "${md}" == *"| 2/2 | 2/2 | 0/2 (0%) | 0 |"* &&
+    "${md}" == *"images.controller: \`ctl@sha256:${d64}\`"* && "${md}" == *"controller.invariantMode: \`observe\`"* &&
+    "${md}" != *"B9 stale"* ]] ||
     fail "self-test: markdown table:"$'\n'"${md}"
   [[ -s "${OUT_DIR}/report.html" ]] || fail "self-test: no HTML report"
-  st_ok "report: markdown table per engine x scenario, and the HTML report"
+  st_ok "report: markdown table per engine x scenario with the recorded environment, no leftover cells, and the HTML report"
 
   local target="${OUT_DIR}/docs/v0.1.0-alpha.md"
   LEDGER="${OUT_DIR}/ledger.tsv"
@@ -864,6 +1005,20 @@ run_self_test() {
   st_ok "publish: a clean run is published"
   rm -f "${target}"
 
+  cp "${OUT_DIR}/environment.json" "${OUT_DIR}/environment.good"
+  jq '.controller.invariantMode = "disabled"' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  # shellcheck disable=SC2030,SC2031
+  if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
+    fail "self-test: published with invariants disabled"
+  fi
+  jq '.images.controller = "ctl:latest"' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  # shellcheck disable=SC2030,SC2031
+  if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
+    fail "self-test: published without a controller image digest"
+  fi
+  cp "${OUT_DIR}/environment.good" "${OUT_DIR}/environment.json"
+  st_ok "publish: refused without invariant evaluation or release image digests"
+
   st_expect_fail "publish check with a ledger short one trial" publish_check <(head -n 7 "${LEDGER}") "${n}" criu,gvisor B1,B2
   st_expect_fail "publish check with a failed trial" publish_check <(fail_line 3 "${LEDGER}") "${n}" criu,gvisor B1,B2
   st_expect_fail "publish check with the wrong trial count" publish_check "${LEDGER}" 3 criu,gvisor B1,B2
@@ -871,6 +1026,12 @@ run_self_test() {
   # A run whose analyzed outcomes include a failed job is refused by the
   # pmprofiler gate even when the ledger says ok.
   st_cell "${OUT_DIR}/runs/gvisor-b2" gke-pod-snapshots "B2 redis" podsnapshot.gke.io "${n}" 2
+  st_continuity "${OUT_DIR}/runs/gvisor-b2" "${n}"
+  # shellcheck disable=SC2030,SC2031
+  local why
+  why="$( (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) 2>&1 >/dev/null || true)"
+  [[ "${why}" == *"gke-pod-snapshots / B2 redis: failed trials (1 failed)"* && "${why}" != *continuity* ]] ||
+    fail "self-test: wrong refusal for a failed job:"$'\n'"${why}"
   # shellcheck disable=SC2030,SC2031
   if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1; then
     fail "self-test: a run with a failed job was published"
@@ -880,6 +1041,7 @@ run_self_test() {
   # And a ledger failure stops publish before the gate.
   fail_line 3 "${LEDGER}" >"${LEDGER}.new" && mv "${LEDGER}.new" "${LEDGER}"
   st_cell "${OUT_DIR}/runs/gvisor-b2" gke-pod-snapshots "B2 redis" podsnapshot.gke.io "${n}" 0
+  st_continuity "${OUT_DIR}/runs/gvisor-b2" "${n}"
   # shellcheck disable=SC2030,SC2031
   if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1; then
     fail "self-test: a ledger with a failed trial was published"
@@ -906,6 +1068,11 @@ main() {
   fi
   trap cleanup EXIT
   preflight
+  # Pin the context for every kubectl and pmprofiler call from here on, so a
+  # `kubectl config use-context` elsewhere can't redirect the run.
+  kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" >"${OUT_DIR}/kubeconfig"
+  chmod 600 "${OUT_DIR}/kubeconfig"
+  export KUBECONFIG="${OUT_DIR}/kubeconfig"
   [[ "${MODE}" == preflight ]] && return
   ensure_pmprofiler
   mkdir -p "${OUT_DIR}/runs"

@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -303,8 +304,10 @@ func cmdReport(args []string) error {
 	title := fs.String("title", "Pod migration benchmark report", "report title")
 	findings := fs.String("findings", "", "markdown file rendered as an Engineering-findings section")
 	mdOut := fs.String("markdown-out", "", "also write the engine x scenario comparison table as markdown to this path")
-	requireTrials := fs.Int("require-trials", 0, "publish gate: every engine x scenario row must have exactly N measured trials, none failed, N state checks, and zero invariant violations backed by a /metrics scrape; nothing is written otherwise (0 = off)")
-	requireEngines := fs.String("require-engines", "", "publish gate: comma-separated engines (e.g. criu,gke-pod-snapshots) that must each have a row for every scenario")
+	requireTrials := fs.Int("require-trials", 0, "publish gate: every engine x scenario row must have exactly N measured trials from a recorded engine, none failed, N state checks (N write-continuity checks when any are recorded), no more failed checks than cold starts, checkpoint/pause/end-to-end for every completed trial, no mixed-engine run, and zero invariant violations backed by a /metrics scrape; nothing is written otherwise (0 = off)")
+	requireEngines := fs.String("require-engines", "", "publish gate (needs --require-trials): comma-separated engines (e.g. criu,gke-pod-snapshots) that must each have a row for every scenario, and the only engines allowed")
+	requireContinuity := fs.String("require-continuity", "", "publish gate (needs --require-trials): comma-separated scenario name prefixes (e.g. B2) whose rows must have N write-continuity checks")
+	envFile := fs.String("environment", "", "JSON object of strings or nested objects (e.g. the benchmark's environment.json) listed under Environment in the markdown table")
 	_ = fs.Parse(args) // ExitOnError: never returns an error
 	if fs.NArg() == 0 {
 		return fmt.Errorf("usage: pmprofiler report --out report.html [--markdown-out table.md] <run.json> [more run.json]")
@@ -316,8 +319,21 @@ func cmdReport(args []string) error {
 	if (*requireTrials > 0 || len(engines) > 0) && *mdOut == "" {
 		return fmt.Errorf("--require-trials and --require-engines gate --markdown-out, which is not set")
 	}
-	if len(engines) > 0 && *requireTrials <= 0 {
-		return fmt.Errorf("--require-engines needs --require-trials")
+	continuity := splitList(*requireContinuity)
+	if (len(engines) > 0 || len(continuity) > 0) && *requireTrials <= 0 {
+		return fmt.Errorf("--require-engines and --require-continuity need --require-trials")
+	}
+	var extraEnv []string
+	if *envFile != "" {
+		raw, err := os.ReadFile(*envFile)
+		if err != nil {
+			return err
+		}
+		var env map[string]any
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return fmt.Errorf("%s: %w", *envFile, err)
+		}
+		extraEnv = flattenEnv("", env)
 	}
 	var runs []*analyze.Run
 	for _, path := range fs.Args() {
@@ -333,7 +349,7 @@ func cmdReport(args []string) error {
 	}
 	rows := report.BenchmarkRows(runs)
 	if *requireTrials > 0 {
-		if err := report.CheckPublishable(rows, report.PublishRequirements{Trials: *requireTrials, Engines: engines}); err != nil {
+		if err := report.CheckPublishable(rows, report.PublishRequirements{Trials: *requireTrials, Engines: engines, ContinuityScenarios: continuity}); err != nil {
 			return err
 		}
 	}
@@ -352,12 +368,39 @@ func cmdReport(args []string) error {
 		fmt.Fprintf(os.Stderr, "wrote %s (%d scenarios)\n", *out, len(runs))
 	}
 	if *mdOut != "" {
-		if err := report.WriteBenchmarkFile(*mdOut, *title, runs, rows); err != nil {
+		if err := report.WriteBenchmarkFile(*mdOut, *title, runs, rows, extraEnv); err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "wrote %s (%d engine x scenario rows)\n", *mdOut, len(rows))
 	}
 	return nil
+}
+
+// flattenEnv renders a JSON object as sorted "key.path: `value`" lines,
+// skipping empty values.
+func flattenEnv(prefix string, m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, k := range keys {
+		name := k
+		if prefix != "" {
+			name = prefix + "." + k
+		}
+		switch v := m[k].(type) {
+		case map[string]any:
+			out = append(out, flattenEnv(name, v)...)
+		case nil:
+		default:
+			if s := fmt.Sprint(v); s != "" {
+				out = append(out, fmt.Sprintf("%s: `%s`", name, s))
+			}
+		}
+	}
+	return out
 }
 
 // splitList splits a comma-separated flag value, dropping empty items.

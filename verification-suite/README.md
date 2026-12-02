@@ -109,12 +109,21 @@ uncordons the node, and records the app checks. Each cell has its own namespace,
 `<prefix>-<engine>-<scenario>` (for example `pm-bench-gvisor-b1`), deleted when
 the cell ends, and its own storage location (`<location>/<namespace>`).
 
-Requirements, checked by the preflight (`--preflight-only` runs only that):
+Requirements checked by the preflight (`--preflight-only` runs only that):
 
-- `--context`: the script refuses any other current kubectl context.
+- `--context`: the script refuses any other current kubectl context, then pins
+  it in a minified kubeconfig for the rest of the run.
+- `kubectl`, `jq` and `gcloud` (the collector samples archive sizes with
+  `gcloud storage du`).
 - The controller, GKE Pod Snapshots (`podsnapshot.gke.io`) and the CRIU engine
-  (`criu.podmigration.gke.io`) installed, with the controller serving both
-  engines (each trial checks the job's `pod-migration.gke.io/engine`).
+  (`criu.podmigration.gke.io`) installed. The controller Deployment's flags
+  must evaluate invariants (`--invariant-mode=observe` or `strict`), migrate
+  both runtime classes (`--migratable-runtime-classes=gvisor,@default`) and
+  register CRIU (`--runtime-class-engines` with a route to `criu`, e.g.
+  `gvisor=gke-pod-snapshots,@default=criu`). Each benchmark `PodMigration`
+  also routes its namespace explicitly with the
+  `pod-migration.gke.io/runtime-class-engines` annotation, and each trial
+  checks the job's `pod-migration.gke.io/engine`.
 - A gVisor pool with Pod Snapshots enabled and a CRIU pool labeled
   `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` (and
   `pod-migrate.io/criu-ready=true` from the node agent), with 2+ Ready nodes
@@ -122,9 +131,13 @@ Requirements, checked by the preflight (`--preflight-only` runs only that):
 - Workload images pinned by digest (`--busybox-image`, `--redis-image`);
   `--publish` also needs `--controller-image` and `--criu-engine-image`,
   which must be running.
-- `--gvisor-location` and `--criu-location` (`gs://`): use a bucket only the
-  CRIU engine uses for CRIU. With `podKSA`, grant the gVisor bucket to the
-  benchmark namespaces as `patches/setup-storage.sh` does for `default`.
+- `--gvisor-location` and `--criu-location` are `gs://` locations.
+
+Not checked, set these up yourself: use a bucket only the CRIU engine uses for
+CRIU, and with `podKSA` grant the gVisor bucket to the benchmark namespaces as
+`patches/setup-storage.sh` does for `default`. The script labels the
+namespaces it creates (`pod-migration.gke.io/benchmark-owner`) and refuses to
+delete an existing namespace without that label.
 
 ```bash
 # offline: argument parsing, manifests, report generation and the publish check
@@ -142,7 +155,17 @@ Requirements, checked by the preflight (`--preflight-only` runs only that):
 
 Output under `--out-dir` (default `/tmp/pm-benchmark`): one `pmprofiler` run per
 cell in `runs/`, the trial ledger `ledger.tsv`, `report.html` and
-`benchmark.md`. `--publish` writes `docs/benchmarks/v0.1.0-alpha.md` only when
-the ledger shows exactly N completed trials and no failed one for every cell,
-and `pmprofiler report --require-trials` accepts the analyzed runs.
-`--report-only [--publish]` re-runs the report from an existing `--out-dir`.
+`benchmark.md`, plus `environment.json` (server version, controller flags,
+image digests), which the table lists under Environment. Only this
+invocation's engine x scenario cells are reported, never leftovers in
+`--out-dir`.
+
+`--publish` writes `docs/benchmarks/v0.1.0-alpha.md` only when the ledger shows
+exactly N completed trials and no failed one for every cell, `environment.json`
+records the controller and CRIU engine image digests and an invariant mode of
+`observe` or `strict`, and `pmprofiler report --require-trials` (with
+`--require-continuity B2`) accepts the analyzed runs. Cold starts and failed
+app checks of cold-started trials are published as measurements; a failed
+check on a trial reported as restored blocks publishing.
+`--report-only [--publish]` re-runs the report from an existing `--out-dir`,
+using the `environment.json` its preflight wrote.

@@ -91,18 +91,19 @@ func TestBenchmarkMarkdownTable(t *testing.T) {
 	}}
 	runs = append(runs, sparse)
 	var b bytes.Buffer
-	if err := WriteBenchmarkMarkdown(&b, "v0.1.0-alpha benchmark", runs, BenchmarkRows(runs)); err != nil {
+	if err := WriteBenchmarkMarkdown(&b, "v0.1.0-alpha benchmark", runs, BenchmarkRows(runs), []string{"images.controller: `ctl@sha256:abc`"}); err != nil {
 		t.Fatal(err)
 	}
 	md := b.String()
 	for _, want := range []string{
 		"# v0.1.0-alpha benchmark",
 		"| Engine | Scenario | Trials | Restored | Checkpoint + upload | Archive size (p50) | App pause | End-to-end | State survival | Write continuity | Cold fallback | Invariant violations |",
-		"| CRIU (runc) | B1 busybox counter | 10 | 10 | 5.00 s / 10.00 s | 5.0 MiB | 2.50 s / 5.00 s | 50.00 s / 100.00 s | 10/10 | n/r | 0/10 (0%) | 0 |",
+		"| CRIU (runc) | B1 busybox counter | 10 | 10 | 5 s / 10 s | 5.0 MiB | 2 s / 5 s | 50 s / 100 s | 10/10 | n/r | 0/10 (0%) | 0 |",
 		"| GKE Pod Snapshots (gVisor) | B2 redis 50k keys, live writes | 10 | 10 |",
 		"| 10/10 | 10/10 | 0/10 (0%) | 0 |",
-		"| CRIU (runc) | B3 sparse | 2 (1 wedged) | 0 | n/r | n/r | n/r | 30.00 s / 30.00 s | n/r | n/r | 1/1 (100%) | n/r (no /metrics scrape) |",
+		"| CRIU (runc) | B3 sparse | 2 (1 wedged) | 0 | n/r | n/r | n/r | 30 s / 30 s | n/r | n/r | 1/1 (100%) | n/r (no /metrics scrape) |",
 		"## How each column is measured",
+		"- images.controller: `ctl@sha256:abc`",
 		"status.applicationPauseDuration",
 	} {
 		if !strings.Contains(md, want) {
@@ -174,6 +175,25 @@ func TestCheckPublishable(t *testing.T) {
 			rs[0].TotalInvariantViolations = 1
 			return rs
 		}, "1 invariant violation(s)"},
+		"restored trial lost its state": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[0].Checks[4].Pass = false
+			return rs
+		}, "1 failed state-survival check(s) but 0 cold start(s)"},
+		"restored trial lost writes": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[2].Checks[1].Pass = false
+			return rs
+		}, "1 failed write-continuity check(s) but 0 cold start(s)"},
+		"missing app pause": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[1].Migrations[0].AppPauseS = nil
+			return rs
+		}, "app pause recorded for 9 of 10 completed trials"},
+		"missing checkpoint": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[1].Migrations[0].CheckpointS = nil
+			return rs
+		}, "checkpoint + upload recorded for 9 of 10 completed trials"},
+		"engine not required": {func(rs []*analyze.Run) []*analyze.Run {
+			return append(rs, benchRun("other", "B1 busybox counter", 10, false))
+		}, "other / B1 busybox counter: engine not in the required engines"},
 		"no metrics scrape": {func(rs []*analyze.Run) []*analyze.Run {
 			rs[1].InvariantMetricsSamples = 0
 			return rs
@@ -187,6 +207,26 @@ func TestCheckPublishable(t *testing.T) {
 			}
 		})
 	}
+	// A scenario that requires write continuity can't publish without it.
+	rs0 := goodRuns(10)
+	for _, r := range rs0[2:] {
+		var keep []analyze.Check
+		for _, c := range r.Checks {
+			if !strings.Contains(c.Name, "continuity") {
+				keep = append(keep, c)
+			}
+		}
+		r.Checks = keep
+	}
+	withCont := bothEngines
+	withCont.ContinuityScenarios = []string{"B2"}
+	if err := CheckPublishable(BenchmarkRows(rs0), withCont); err == nil || !strings.Contains(err.Error(), "0 write-continuity checks, want 10") {
+		t.Errorf("B2 without continuity checks must not publish, got %v", err)
+	}
+	if err := CheckPublishable(BenchmarkRows(goodRuns(10)), withCont); err != nil {
+		t.Errorf("good runs refused with continuity required: %v", err)
+	}
+
 	// A failed state check is a measurement, not a failed trial: a cold
 	// start shows in the table instead of blocking it.
 	rs := goodRuns(10)
@@ -200,7 +240,7 @@ func TestCheckPublishable(t *testing.T) {
 func TestWriteBenchmarkFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bench.md")
 	runs := goodRuns(2)
-	if err := WriteBenchmarkFile(path, "t", runs, BenchmarkRows(runs)); err != nil {
+	if err := WriteBenchmarkFile(path, "t", runs, BenchmarkRows(runs), nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(path)
