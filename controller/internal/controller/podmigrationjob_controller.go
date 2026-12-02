@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -226,6 +227,15 @@ type PodMigrationJobReconciler struct {
 	// that build the reconciler directly) reads through Client.
 	invariantReader     client.Reader
 	invariantCachedGVKs map[schema.GroupVersionKind]bool
+
+	// statsMu serializes statistics updates per namespace to prevent concurrent
+	// workers from colliding on the singleton PodMigration status.
+	statsMu sync.Map
+}
+
+func (r *PodMigrationJobReconciler) getNamespaceStatsLock(ns string) *sync.Mutex {
+	val, _ := r.statsMu.LoadOrStore(ns, &sync.Mutex{})
+	return val.(*sync.Mutex)
 }
 
 func (r *PodMigrationJobReconciler) getMigrationTimeout(job *pmv1alpha1.PodMigrationJob) time.Duration {
@@ -2965,16 +2975,23 @@ func (r *PodMigrationJobReconciler) mapSnapshotToPMJ(ctx context.Context, obj cl
 // falling back to Update if orig is nil.
 func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1alpha1.PodMigrationJob, orig *pmv1alpha1.PodMigrationJob, opts ...client.MergeFromOption) error {
 	isEnteringTerminal := invariants.IsTerminalPhase(job.Status.Phase) && (orig == nil || !invariants.IsTerminalPhase(orig.Status.Phase))
-	if isEnteringTerminal && !meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
-		if err := r.recordTerminalStatistics(ctx, job); err != nil {
-			return err
-		}
-	}
+	var err error
 	if orig != nil {
 		patch := client.MergeFromWithOptions(orig, opts...)
-		return r.Status().Patch(ctx, job, patch)
+		err = r.Status().Patch(ctx, job, patch)
+	} else {
+		err = r.Status().Update(ctx, job)
 	}
-	return r.Status().Update(ctx, job)
+	if err != nil {
+		return err
+	}
+	if isEnteringTerminal && !meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
+		// Observability is best-effort and must not block the job's terminal transition.
+		if statsErr := r.recordTerminalStatistics(ctx, job); statsErr != nil {
+			log.FromContext(ctx).Error(statsErr, "Failed to record terminal statistics on PodMigration (best effort)", "job", job.Name, "namespace", job.Namespace)
+		}
+	}
+	return nil
 }
 
 // handleStatusError logs an error or gracefully requeues on optimistic lock conflicts.
@@ -2990,8 +3007,8 @@ func (r *PodMigrationJobReconciler) handleStatusError(ctx context.Context, err e
 }
 
 // recordTerminalStatistics updates the active PodMigration's status.statistics
-// with the terminal outcome of this job, guarded by RetryOnConflict and idempotent
-// via ConditionStatsRecorded.
+// with the terminal outcome of this job, guarded by per-namespace synchronization,
+// live API reader to avoid stale-cache conflicts, and merge patch without resourceVersion.
 func (r *PodMigrationJobReconciler) recordTerminalStatistics(
 	ctx context.Context,
 	job *pmv1alpha1.PodMigrationJob,
@@ -3024,13 +3041,22 @@ func (r *PodMigrationJobReconciler) recordTerminalStatistics(
 		completionTime = &now
 	}
 
+	// Synchronize updates per namespace to prevent concurrent workers from colliding
+	// on the singleton PodMigration status subresource.
+	mu := r.getNamespaceStatsLock(job.Namespace)
+	mu.Lock()
+	defer mu.Unlock()
+
 	pmKey := client.ObjectKeyFromObject(activePM)
+	reader := r.liveReader()
+
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latestPM := &pmv1alpha1.PodMigration{}
-		if getErr := r.Get(ctx, pmKey, latestPM); getErr != nil {
+		if getErr := reader.Get(ctx, pmKey, latestPM); getErr != nil {
 			return getErr
 		}
 
+		origPM := latestPM.DeepCopy()
 		if latestPM.Status.Statistics == nil {
 			latestPM.Status.Statistics = &pmv1alpha1.PodMigrationStatistics{}
 		}
@@ -3057,12 +3083,14 @@ func (r *PodMigrationJobReconciler) recordTerminalStatistics(
 		updateSourceStatistics(stats, source, job.Status.Phase)
 		updateTriggerStatistics(stats, trigger, job.Status.Phase)
 
-		return r.Status().Update(ctx, latestPM)
+		patch := client.MergeFrom(origPM)
+		return r.Status().Patch(ctx, latestPM, patch)
 	})
 	if err != nil {
-		return fmt.Errorf("failed to update PodMigration statistics: %w", err)
+		return fmt.Errorf("failed to patch PodMigration statistics: %w", err)
 	}
 
+	origJob := job.DeepCopy()
 	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
 		Type:               ConditionStatsRecorded,
 		Status:             metav1.ConditionTrue,
@@ -3070,6 +3098,7 @@ func (r *PodMigrationJobReconciler) recordTerminalStatistics(
 		Message:            "Migration statistics recorded on PodMigration",
 		ObservedGeneration: job.Generation,
 	})
+	_ = r.Status().Patch(ctx, job, client.MergeFrom(origJob))
 	return nil
 }
 
@@ -3077,8 +3106,19 @@ func determineOutcome(job *pmv1alpha1.PodMigrationJob) string {
 	reason := ""
 	if cond := meta.FindStatusCondition(job.Status.Conditions, "Restored"); cond != nil && cond.Reason != "" {
 		reason = cond.Reason
-	} else if cond := meta.FindStatusCondition(job.Status.Conditions, "Ready"); cond != nil && cond.Reason != "" {
-		reason = cond.Reason
+	}
+	if reason == "" {
+		if cond := meta.FindStatusCondition(job.Status.Conditions, "Ready"); cond != nil && cond.Reason != "" {
+			reason = cond.Reason
+		}
+	}
+	if readyCond := meta.FindStatusCondition(job.Status.Conditions, "Ready"); readyCond != nil {
+		if readyCond.Reason == ReasonRestoreCrashFallback ||
+			readyCond.Reason == "Deleted" ||
+			readyCond.Reason == ReasonEngineNotRegistered ||
+			strings.Contains(strings.ToLower(readyCond.Reason), "fallback") {
+			reason = readyCond.Reason
+		}
 	}
 	return metrics.OutcomeFor(job.Status.Phase, reason)
 }
@@ -3156,6 +3196,9 @@ func updateSourceStatistics(stats *pmv1alpha1.PodMigrationStatistics, source str
 		Total:     1,
 		Succeeded: succeeded,
 	})
+	sort.Slice(stats.BySource, func(i, j int) bool {
+		return stats.BySource[i].Source < stats.BySource[j].Source
+	})
 }
 
 func updateTriggerStatistics(stats *pmv1alpha1.PodMigrationStatistics, trigger string, phase pmv1alpha1.PodMigrationJobPhase) {
@@ -3176,5 +3219,8 @@ func updateTriggerStatistics(stats *pmv1alpha1.PodMigrationStatistics, trigger s
 		Trigger:   trigger,
 		Total:     1,
 		Succeeded: succeeded,
+	})
+	sort.Slice(stats.ByTrigger, func(i, j int) bool {
+		return stats.ByTrigger[i].Trigger < stats.ByTrigger[j].Trigger
 	})
 }

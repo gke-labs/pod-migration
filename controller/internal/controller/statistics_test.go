@@ -18,6 +18,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -394,6 +395,15 @@ func (w *conflictStatusWriter) Update(ctx context.Context, obj client.Object, op
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
 
+func (w *conflictStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if _, ok := obj.(*pmv1alpha1.PodMigration); ok {
+		if atomic.AddInt32(&w.parent.conflictCount, 1) <= w.parent.maxConflicts {
+			return apierrors.NewConflict(schema.GroupResource{Group: "podmigration.gke.io", Resource: "podmigrations"}, obj.GetName(), fmt.Errorf("simulated conflict"))
+		}
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
 func TestStatistics_ConflictRetry(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = pmv1alpha1.AddToScheme(scheme)
@@ -439,5 +449,197 @@ func TestStatistics_ConflictRetry(t *testing.T) {
 	}
 	if gotPM.Status.Statistics == nil || gotPM.Status.Statistics.MigrationsTotal != 1 {
 		t.Errorf("expected MigrationsTotal=1 after retried update, got %+v", gotPM.Status.Statistics)
+	}
+}
+
+func TestStatistics_NonTerminalPhases_Skipped(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = pmv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	nonTerminalPhases := []pmv1alpha1.PodMigrationJobPhase{
+		pmv1alpha1.PodMigrationJobPhasePending,
+		pmv1alpha1.PodMigrationJobPhaseSnapshotting,
+		pmv1alpha1.PodMigrationJobPhaseEvicting,
+		pmv1alpha1.PodMigrationJobPhaseRestoring,
+	}
+
+	for _, phase := range nonTerminalPhases {
+		t.Run(string(phase), func(t *testing.T) {
+			ns := "test-ns-" + strings.ToLower(string(phase))
+			pm := newTestPodMigration(ns, "test-pm")
+			job := newTestPMJ(ns, "job-1", phase)
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&pmv1alpha1.PodMigrationJob{}, &pmv1alpha1.PodMigration{}).
+				WithObjects(pm, job).
+				Build()
+
+			r := &PodMigrationJobReconciler{
+				Client:   c,
+				Scheme:   scheme,
+				Recorder: record.NewFakeRecorder(10),
+			}
+
+			ctx := context.Background()
+			if err := r.recordTerminalStatistics(ctx, job); err != nil {
+				t.Fatalf("unexpected error for non-terminal phase %s: %v", phase, err)
+			}
+
+			if meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
+				t.Errorf("ConditionStatsRecorded should not be set for non-terminal phase %s", phase)
+			}
+
+			gotPM := &pmv1alpha1.PodMigration{}
+			if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
+				t.Fatalf("get PodMigration: %v", err)
+			}
+			if gotPM.Status.Statistics != nil {
+				t.Errorf("expected Statistics to remain nil for non-terminal phase %s, got %+v", phase, gotPM.Status.Statistics)
+			}
+		})
+	}
+}
+
+func TestStatistics_RestoreCrashFallback(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = pmv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	ns := "test-ns-restore-crash"
+	pm := newTestPodMigration(ns, "test-pm")
+	job := newTestPMJ(ns, "job-crash", pmv1alpha1.PodMigrationJobPhaseRestoring)
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&pmv1alpha1.PodMigrationJob{}, &pmv1alpha1.PodMigration{}).
+		WithObjects(pm, job).
+		Build()
+
+	r := &PodMigrationJobReconciler{
+		Client:   c,
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+
+	ctx := context.Background()
+	orig := job.DeepCopy()
+	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
+	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
+		Type:               "Restored",
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonRestoreCrashFallback,
+		Message:            "Restore failed with known crash signature",
+		ObservedGeneration: job.Generation,
+	})
+	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
+		Type:               "Ready",
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonRestoreCrashFallback,
+		Message:            "Restore failed with known crash signature",
+		ObservedGeneration: job.Generation,
+	})
+
+	if err := r.patchStatus(ctx, job, orig); err != nil {
+		t.Fatalf("patchStatus failed: %v", err)
+	}
+
+	gotPM := &pmv1alpha1.PodMigration{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
+		t.Fatalf("get PodMigration: %v", err)
+	}
+	if gotPM.Status.Statistics == nil {
+		t.Fatalf("expected Statistics to be populated")
+	}
+	if gotPM.Status.Statistics.MigrationsTotal != 1 {
+		t.Errorf("expected MigrationsTotal=1, got %d", gotPM.Status.Statistics.MigrationsTotal)
+	}
+	if gotPM.Status.Statistics.MigrationsFailed != 1 {
+		t.Errorf("expected MigrationsFailed=1, got %d", gotPM.Status.Statistics.MigrationsFailed)
+	}
+	if gotPM.Status.Statistics.MigrationsFallback != 1 {
+		t.Errorf("expected MigrationsFallback=1 for restore crash fallback, got %d", gotPM.Status.Statistics.MigrationsFallback)
+	}
+}
+
+type jobConflictClient struct {
+	client.Client
+	failJobPatch bool
+}
+
+func (c *jobConflictClient) Status() client.SubResourceWriter {
+	return &jobConflictStatusWriter{SubResourceWriter: c.Client.Status(), parent: c}
+}
+
+type jobConflictStatusWriter struct {
+	client.SubResourceWriter
+	parent *jobConflictClient
+}
+
+func (w *jobConflictStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if _, ok := obj.(*pmv1alpha1.PodMigrationJob); ok && w.parent.failJobPatch {
+		return apierrors.NewConflict(schema.GroupResource{Group: "podmigration.gke.io", Resource: "podmigrationjobs"}, obj.GetName(), fmt.Errorf("job patch conflict"))
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+func TestStatistics_FailedJobWrite_NoDoubleCount(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = pmv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	ns := "test-ns-fail-job"
+	pm := newTestPodMigration(ns, "test-pm")
+	job := newTestPMJ(ns, "job-fail-patch", pmv1alpha1.PodMigrationJobPhasePending)
+
+	baseClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&pmv1alpha1.PodMigrationJob{}, &pmv1alpha1.PodMigration{}).
+		WithObjects(pm, job).
+		Build()
+
+	cClient := &jobConflictClient{
+		Client:       baseClient,
+		failJobPatch: true,
+	}
+
+	r := &PodMigrationJobReconciler{
+		Client:   cClient,
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(10),
+	}
+
+	ctx := context.Background()
+	orig := job.DeepCopy()
+	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseSucceeded
+
+	// First attempt fails with Conflict on the PMJ write
+	err := r.patchStatus(ctx, job, orig)
+	if err == nil || !apierrors.IsConflict(err) {
+		t.Fatalf("expected conflict on job status patch, got: %v", err)
+	}
+
+	// Verify that statistics were NOT updated on PodMigration
+	gotPM := &pmv1alpha1.PodMigration{}
+	if err := cClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
+		t.Fatalf("get PodMigration: %v", err)
+	}
+	if gotPM.Status.Statistics != nil && gotPM.Status.Statistics.MigrationsTotal > 0 {
+		t.Fatalf("statistics must NOT be updated when job status write fails, got MigrationsTotal=%d", gotPM.Status.Statistics.MigrationsTotal)
+	}
+
+	// Next attempt succeeds
+	cClient.failJobPatch = false
+	if err := r.patchStatus(ctx, job, orig); err != nil {
+		t.Fatalf("patchStatus failed on retry: %v", err)
+	}
+
+	// Verify stats count is exactly 1 (not double counted)
+	if err := cClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
+		t.Fatalf("get PodMigration: %v", err)
+	}
+	if gotPM.Status.Statistics == nil || gotPM.Status.Statistics.MigrationsTotal != 1 {
+		t.Fatalf("expected MigrationsTotal=1 after successful write, got %+v", gotPM.Status.Statistics)
 	}
 }

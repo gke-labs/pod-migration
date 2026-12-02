@@ -90,10 +90,14 @@ type PodMigrationStatistics struct {
 	LastMigrationTime *metav1.Time `json:"lastMigrationTime,omitempty"`
 
 	// BySource is a bounded low-cardinality breakdown by workload source (direct, kubeflow-workspaces).
+	// +listType=map
+	// +listMapKey=source
 	// +optional
 	BySource []MigrationSourceStatistics `json:"bySource,omitempty"`
 
 	// ByTrigger is a bounded low-cardinality breakdown by trigger (spotPreemption, eviction, manual).
+	// +listType=map
+	// +listMapKey=trigger
 	// +optional
 	ByTrigger []MigrationTriggerStatistics `json:"byTrigger,omitempty"`
 }

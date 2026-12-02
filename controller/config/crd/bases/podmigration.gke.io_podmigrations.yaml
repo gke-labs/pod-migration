@@ -172,6 +172,9 @@ spec:
                       - total
                       type: object
                     type: array
+                    x-kubernetes-list-map-keys:
+                    - source
+                    x-kubernetes-list-type: map
                   byTrigger:
                     description: ByTrigger is a bounded low-cardinality breakdown
                       by trigger (spotPreemption, eviction, manual).
@@ -199,6 +202,9 @@ spec:
                       - trigger
                       type: object
                     type: array
+                    x-kubernetes-list-map-keys:
+                    - trigger
+                    x-kubernetes-list-type: map
                   lastMigrationTime:
                     description: LastMigrationTime is the completion timestamp of
                       the most recent terminal job.
