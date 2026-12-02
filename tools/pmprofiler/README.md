@@ -1,7 +1,9 @@
 # pmprofiler
 
 > Profiler, invariant analyzer, and HTML report generator for `gke-labs/pod-migration`.
-> Watches the `podmigration.gke.io` and `podsnapshot.gke.io` API groups (plus
+> Watches the `podmigration.gke.io` API group and the snapshot groups of both
+> engines, `podsnapshot.gke.io` (GKE Pod Snapshots) and
+> `criu.podmigration.gke.io` (CRIU) (plus
 > optional `pod-migrate.io` for cross-system comparisons), scrapes controller
 > Prometheus `/metrics` (`pod_migration_invariant_violations_total`), and
 > reconstructs per-pod migration timelines and invariant verification checks.
@@ -20,7 +22,11 @@ enabled.
 `collect` opens list+watch streams (with automatic re-list on expiry) against:
 
 - `podmigrationjobs.podmigration.gke.io` and every other resource in that group
-- `podsnapshots.podsnapshot.gke.io` and the rest of the snapshot group
+- every resource in each snapshot engine group: `podsnapshot.gke.io` (GKE Pod
+  Snapshots) and `criu.podmigration.gke.io` (CRIU) by default; a cluster that
+  serves CRIU under another group passes `--snapshot-groups
+  podsnapshot.gke.io,<CRIU_GROUP>`. A group the cluster doesn't serve is
+  skipped and logged.
 - workload pods (label selector, default `pod-migration.gke.io/enabled=true`)
 - controller pods, events, and nodes
 - controller `:8080/metrics` via the Kubernetes API server pod proxy (capturing `pod_migration_invariant_violations_total` across all controller replicas)
@@ -50,9 +56,41 @@ latency SLO thresholds (`T`) across the measured migration population:
 - `--slo-downtime-p95` (default `60s`): `I4` serving blackout window (`downtimeS = tDstReady - tSrcDeleted`)
 - `--slo-e2e-p95` (default `180s`): `I4` end-to-end migration duration (`e2eS = tDstReady - t0`)
 
+Each migration also records which engine served it and two timings measured
+the same way for both engines (#354):
+
+- `engine`: the job's `pod-migration.gke.io/engine` annotation (falling back
+  to the CRIU PodSnapshot's `pod-migrate.io/engine` label; `engineSource`
+  says which). Absent when neither is recorded: the controller's default
+  engine is configurable, so it is never assumed.
+- `snapshotGroup`: the API group of the PodSnapshot that served it.
+- `checkpointS`: the job's `status.snapshottingStartTime` to the PodSnapshot's
+  `Ready` condition (trigger, checkpoint and upload).
+- `appPauseS`: the job's `status.applicationPauseDuration`, as the controller
+  recorded it (traffic stopped on the source until the replacement was first
+  Ready).
+
+Unrecorded values stay absent (`null`), and `run.json` carries
+`invariantMetricsSamples`, the number of controller `/metrics` payloads read,
+so a zero violation count without a scrape isn't mistaken for a clean run.
+
 `report` renders one or more `run.json` files into a single offline HTML file
 (inline SVG, no external assets, light and dark themes, hover tooltips, and a
 table view per chart).
+
+`report --markdown-out <file>` also writes an engine x scenario comparison
+table for `docs/benchmarks`: trials, restored, checkpoint + upload, archive
+size (from GCS sampling), application pause, end-to-end, state survival, write
+continuity, cold-fallback rate and invariant violations. Durations are p50 /
+p95 over completed trials; `n/r` marks a cell the runs didn't record. The
+publish gate, `--require-trials N [--require-engines criu,gke-pod-snapshots]`,
+writes nothing unless every row has exactly N measured trials, none failed
+(failed, wedged, no-replacement, in-flight, refused, or completed without a
+restore verdict), N state-survival checks (and N write-continuity checks when
+any are recorded), a known engine, a controller `/metrics` scrape and zero
+invariant violations, and every scenario has a row for each required engine.
+A cold start is a measurement, not a failure: it shows in the cold-fallback
+column. `--out ""` skips the HTML report.
 
 ## Usage
 
@@ -75,6 +113,10 @@ pmprofiler check --run runs/s1 --name "p99 latency" --unit ms \
 # after the scenario (asserts 0 invariant violations, clean outcomes, and wall-clock SLOs)
 pmprofiler analyze --run runs/s1 --assert-zero-invariants --assert-clean-outcomes --enforce-slo
 pmprofiler report --out report.html --title "Guardrail T2/T3 Suite" runs/*/run.json
+
+# engine comparison table, gated for publishing (see verification-suite/run_benchmark_compare.sh)
+pmprofiler report --out "" --markdown-out benchmark.md \
+    --require-trials 10 --require-engines criu,gke-pod-snapshots runs/*/run.json
 ```
 
 ## Files in a run directory

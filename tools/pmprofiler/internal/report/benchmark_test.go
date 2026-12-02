@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package report
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gke-labs/pod-migration/tools/pmprofiler/internal/analyze"
+)
+
+func f64(v float64) *float64 { return &v }
+
+// benchRun is one analyzed engine x scenario run with n restored trials:
+// checkpoint 1..n s, pause 0.5 s per trial index, and one state check and
+// (optionally) one write-continuity check per trial.
+func benchRun(engine, scenario string, n int, continuity bool) *analyze.Run {
+	r := &analyze.Run{Scenario: scenario, InvariantMetricsSamples: 3, Populations: map[string]int{"measured": n}}
+	for i := 1; i <= n; i++ {
+		r.Migrations = append(r.Migrations, analyze.Migration{
+			PMJ: "pmj", Pod: "p", Engine: engine, EngineSource: analyze.EngineFromJob,
+			Outcome: analyze.OutcomeRestored, Restored: true,
+			CheckpointS: f64(float64(i)), AppPauseS: f64(0.5 * float64(i)), E2ES: 10 * float64(i),
+			SnapshotBytes: int64(i) << 20,
+		})
+		r.Checks = append(r.Checks, analyze.Check{Name: "state survived (token-verified)", Pass: true, Value: 1, Total: 1})
+		if continuity {
+			r.Checks = append(r.Checks, analyze.Check{Name: "write continuity (no lost acks, empty-source, or rollback)", Pass: true, Value: 40, Total: 40})
+		}
+	}
+	return r
+}
+
+func goodRuns(n int) []*analyze.Run {
+	return []*analyze.Run{
+		benchRun("criu", "B1 busybox counter", n, false),
+		benchRun("gke-pod-snapshots", "B1 busybox counter", n, false),
+		benchRun("criu", "B2 redis 50k keys, live writes", n, true),
+		benchRun("gke-pod-snapshots", "B2 redis 50k keys, live writes", n, true),
+	}
+}
+
+var bothEngines = PublishRequirements{Trials: 10, Engines: []string{"criu", "gke-pod-snapshots"}}
+
+func TestBenchmarkRowsPerEngineAndScenario(t *testing.T) {
+	rows := BenchmarkRows(goodRuns(10))
+	if len(rows) != 4 {
+		t.Fatalf("got %d rows, want 4", len(rows))
+	}
+	r := rows[0]
+	if r.Engine != "criu" || r.Scenario != "B1 busybox counter" {
+		t.Fatalf("first row = %s / %s, want criu / B1 (sorted by scenario, then engine)", r.Engine, r.Scenario)
+	}
+	if r.Measured != 10 || r.Restored != 10 || r.Failed != 0 || r.StatePass != 10 || r.StateN != 10 || r.ContN != 0 {
+		t.Errorf("row counts wrong: %+v", r)
+	}
+	if r.Checkpoint.N != 10 || r.Checkpoint.P50 != 5 || r.Checkpoint.P95 != 10 {
+		t.Errorf("checkpoint stats = %+v, want n=10 p50=5 p95=10", r.Checkpoint)
+	}
+	if r.AppPause.P50 != 2.5 {
+		t.Errorf("app pause p50 = %v, want 2.5", r.AppPause.P50)
+	}
+	if b2 := rows[2]; b2.ContPass != 10 || b2.ContN != 10 {
+		t.Errorf("B2 continuity = %d/%d, want 10/10", b2.ContPass, b2.ContN)
+	}
+}
+
+func TestBenchmarkMarkdownTable(t *testing.T) {
+	runs := goodRuns(10)
+	// A row with no checkpoint, size, pause or checks recorded, one cold
+	// start and one wedged trial.
+	sparse := &analyze.Run{Scenario: "B3 sparse", Migrations: []analyze.Migration{
+		{Engine: "criu", Outcome: analyze.OutcomeColdStart, E2ES: 30},
+		{Engine: "criu", Outcome: analyze.OutcomeWedged, E2ES: -1},
+	}}
+	runs = append(runs, sparse)
+	var b bytes.Buffer
+	if err := WriteBenchmarkMarkdown(&b, "v0.1.0-alpha benchmark", runs, BenchmarkRows(runs)); err != nil {
+		t.Fatal(err)
+	}
+	md := b.String()
+	for _, want := range []string{
+		"# v0.1.0-alpha benchmark",
+		"| Engine | Scenario | Trials | Restored | Checkpoint + upload | Archive size (p50) | App pause | End-to-end | State survival | Write continuity | Cold fallback | Invariant violations |",
+		"| CRIU (runc) | B1 busybox counter | 10 | 10 | 5.00 s / 10.00 s | 5.0 MiB | 2.50 s / 5.00 s | 50.00 s / 100.00 s | 10/10 | n/r | 0/10 (0%) | 0 |",
+		"| GKE Pod Snapshots (gVisor) | B2 redis 50k keys, live writes | 10 | 10 |",
+		"| 10/10 | 10/10 | 0/10 (0%) | 0 |",
+		"| CRIU (runc) | B3 sparse | 2 (1 wedged) | 0 | n/r | n/r | n/r | 30.00 s / 30.00 s | n/r | n/r | 1/1 (100%) | n/r (no /metrics scrape) |",
+		"## How each column is measured",
+		"status.applicationPauseDuration",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown missing %q\n---\n%s", want, md)
+		}
+	}
+	// Every table line has the header's 12 columns.
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(line, "| ") || strings.HasPrefix(line, "|---") {
+			if got := strings.Count(strings.ReplaceAll(line, `\|`, ""), "|"); got != 13 {
+				t.Errorf("table line has %d separators, want 13: %s", got, line)
+			}
+		}
+	}
+}
+
+func TestBenchmarkMixedEngineRunChecksNotAttributed(t *testing.T) {
+	r := benchRun("criu", "B1", 2, false)
+	r.Migrations[1].Engine = "gke-pod-snapshots"
+	rows := BenchmarkRows([]*analyze.Run{r})
+	for _, row := range rows {
+		if !row.MixedChecks || row.StateN != 0 {
+			t.Errorf("%s: mixed run checks attributed: %+v", row.Engine, row)
+		}
+	}
+	if err := CheckPublishable(rows, PublishRequirements{Trials: 1}); err == nil || !strings.Contains(err.Error(), "more than one engine") {
+		t.Errorf("mixed run must not publish, got %v", err)
+	}
+}
+
+func TestCheckPublishable(t *testing.T) {
+	if err := CheckPublishable(BenchmarkRows(goodRuns(10)), bothEngines); err != nil {
+		t.Fatalf("good runs refused: %v", err)
+	}
+	cases := map[string]struct {
+		mutate func([]*analyze.Run) []*analyze.Run
+		want   string
+	}{
+		"failed trial": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[1].Migrations[3].Outcome = analyze.OutcomeFailed
+			return rs
+		}, "failed trials (1 failed)"},
+		"restore unproven": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[0].Migrations[0].Outcome = analyze.OutcomeReplaced
+			return rs
+		}, "failed trials (1 replaced)"},
+		"too few trials": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[2].Migrations = rs[2].Migrations[:9]
+			return rs
+		}, "9 measured trials, want 10"},
+		"state check count": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[3].Checks = rs[3].Checks[2:]
+			return rs
+		}, "9 state-survival checks, want 10"},
+		"continuity check count": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[3].Checks = append(rs[3].Checks, analyze.Check{Name: "write continuity", Pass: true})
+			return rs
+		}, "11 write-continuity checks, want 10"},
+		"missing engine": {func(rs []*analyze.Run) []*analyze.Run {
+			return rs[:3]
+		}, "gke-pod-snapshots / B2 redis 50k keys, live writes: no trials"},
+		"unknown engine": {func(rs []*analyze.Run) []*analyze.Run {
+			for i := range rs[0].Migrations {
+				rs[0].Migrations[i].Engine = ""
+			}
+			return rs
+		}, "without a recorded engine"},
+		"invariant violation": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[0].TotalInvariantViolations = 1
+			return rs
+		}, "1 invariant violation(s)"},
+		"no metrics scrape": {func(rs []*analyze.Run) []*analyze.Run {
+			rs[1].InvariantMetricsSamples = 0
+			return rs
+		}, "no controller /metrics scrape"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := CheckPublishable(BenchmarkRows(tc.mutate(goodRuns(10))), bothEngines)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+	// A failed state check is a measurement, not a failed trial: a cold
+	// start shows in the table instead of blocking it.
+	rs := goodRuns(10)
+	rs[0].Checks[0].Pass = false
+	rs[0].Migrations[0].Outcome = analyze.OutcomeColdStart
+	if err := CheckPublishable(BenchmarkRows(rs), bothEngines); err != nil {
+		t.Errorf("cold start with a failed state check refused: %v", err)
+	}
+}
+
+func TestWriteBenchmarkFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bench.md")
+	runs := goodRuns(2)
+	if err := WriteBenchmarkFile(path, "t", runs, BenchmarkRows(runs)); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "| CRIU (runc) | B1 busybox counter | 2 | 2 |") {
+		t.Errorf("file content wrong:\n%s", raw)
+	}
+	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".pmprofiler-*"))
+	if len(matches) != 0 {
+		t.Errorf("temporary files left behind: %v", matches)
+	}
+}
