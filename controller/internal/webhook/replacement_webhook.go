@@ -578,18 +578,23 @@ func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alph
 		applyToContainer(&pod.Spec.InitContainers[i])
 	}
 
-	if podRec, ok := byName[""]; ok && pod.Spec.Resources != nil {
-		mutated := false
-		if len(podRec.Requests) > 0 && !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
-			pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
-			mutated = true
+	if podRec, ok := byName[""]; ok {
+		if pod.Spec.Resources == nil && (len(podRec.Requests) > 0 || len(podRec.Limits) > 0) {
+			pod.Spec.Resources = &corev1.ResourceRequirements{}
 		}
-		if len(podRec.Limits) > 0 && !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
-			pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
-			mutated = true
-		}
-		if mutated {
-			restored++
+		if pod.Spec.Resources != nil {
+			mutated := false
+			if len(podRec.Requests) > 0 && !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
+				pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
+				mutated = true
+			}
+			if len(podRec.Limits) > 0 && !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
+				pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
+				mutated = true
+			}
+			if mutated {
+				restored++
+			}
 		}
 	}
 

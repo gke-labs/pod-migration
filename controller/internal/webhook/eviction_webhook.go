@@ -302,20 +302,17 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 	}
 
 	// Allow evictions from VPA updater callers to proceed cold without creating a
-	// PodMigrationJob (#332), UNLESS the pod is on GKE Pod Snapshots and has a deferred
-	// or infeasible in-place upsize that can be relocated warm to a larger node (#349).
+	// PodMigrationJob (#332), UNLESS the pod is on GKE Pod Snapshots and has an
+	// infeasible in-place upsize that can be relocated warm to a larger node (#349).
 	// Placed after the existing-job and restoring-job checks so a VPA eviction cannot
 	// cut into an active migration or gate a replacement mid-flight.
+	isVPAResizeMigration := false
 	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
 		_, isGKE := eng.(*engine.GKEPodSnapshots)
 		if isGKE && hasInfeasibleUpsize(pod) {
 			logger.Info("Eviction requested by VPA updater with infeasible upsize on GKE Pod Snapshots; allowing live migration to larger node",
 				"caller", req.UserInfo.Username, "pod", req.Name)
-			metrics.RecordVPAResizeTriggered()
-			if a.Recorder != nil {
-				a.Recorder.Eventf(pod, corev1.EventTypeNormal, "MigrationInitiatedVPAResize",
-					"Eviction requested by VPA updater caller %s with infeasible in-place upsize; initiating warm live migration to a larger node", req.UserInfo.Username)
-			}
+			isVPAResizeMigration = true
 		} else {
 			logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
 				"caller", req.UserInfo.Username, "pod", req.Name)
@@ -480,6 +477,14 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		}
 		logger.Error(err, "Failed to create PodMigrationJob due to transient error")
 		return denied429("failed to create migration job, retrying")
+	}
+
+	if isVPAResizeMigration {
+		metrics.RecordVPAResizeTriggered()
+		if a.Recorder != nil {
+			a.Recorder.Eventf(pod, corev1.EventTypeNormal, "MigrationInitiatedVPAResize",
+				"Eviction requested by VPA updater caller %s with infeasible in-place upsize; initiating warm live migration to a larger node", req.UserInfo.Username)
+		}
 	}
 
 	if restartedAfterBudgetWait && a.Recorder != nil {

@@ -1865,6 +1865,37 @@ func TestRestoreOriginContainerResources(t *testing.T) {
 	if restoreOriginContainerResources(pod, nil) != 0 {
 		t.Errorf("nil originRecs should return 0")
 	}
+
+	// Pod-level resources restored when replacement has Spec.Resources == nil
+	podNoLevel := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+	podLevelRecs := []pmv1alpha1.ContainerResourceRecord{
+		{
+			Name: "",
+			Limits: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("4Gi"),
+			},
+		},
+	}
+	if n := restoreOriginContainerResources(podNoLevel, podLevelRecs); n != 1 {
+		t.Errorf("restoreOriginContainerResources returned %d, want 1 for pod-level resources", n)
+	}
+	if podNoLevel.Spec.Resources == nil || podNoLevel.Spec.Resources.Limits[corev1.ResourceMemory] != resource.MustParse("4Gi") {
+		t.Errorf("pod-level limit not re-added when Spec.Resources was nil: %v", podNoLevel.Spec.Resources)
+	}
 }
 
 // TestPodGateInjector_Handle_RestoresOriginContainerResources tests the Handle wiring (#332 item 5):

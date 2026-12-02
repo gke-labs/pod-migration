@@ -2320,6 +2320,7 @@ func TestEvictionGate_VPAUpdaterCaller_AllowsWarmRelocationForInfeasibleUpsize(t
 
 	// 1. Caller is VPA updater, pod is on GKE Pod Snapshots with an Infeasible upsize:
 	// MUST NOT skip live migration; must deny with 429 and spawn PMJ to relocate to a larger node (#349).
+	beforeVPAResizeMetric := testutil.ToFloat64(metrics.VPAResizeTriggeredTotal)
 	resp := handler.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace:   namespace,
@@ -2355,6 +2356,10 @@ func TestEvictionGate_VPAUpdaterCaller_AllowsWarmRelocationForInfeasibleUpsize(t
 		}
 	default:
 		t.Errorf("Expected MigrationInitiatedVPAResize event to be emitted on warm VPA eviction")
+	}
+
+	if got := testutil.ToFloat64(metrics.VPAResizeTriggeredTotal) - beforeVPAResizeMetric; got != 1 {
+		t.Errorf("VPAResizeTriggeredTotal diff = %v, want 1 after warm VPA job creation", got)
 	}
 
 	// 2. Contrast: If the resize was a downscale, it MUST be allowed cold (#349 invariant 3)
@@ -2537,5 +2542,45 @@ func TestEvictionGate_VPAUpdaterCaller_AllowsWarmRelocationForInfeasibleUpsize(t
 	}
 	if respCRIU.Result.Message != "skipping migration: eviction requested by VPA updater" {
 		t.Errorf("Expected reason 'skipping migration: eviction requested by VPA updater', got %q", respCRIU.Result.Message)
+	}
+
+	// 7. Contrast: Ineligible pod (no ready manual+stop policy) with Infeasible upsize
+	// MUST NOT emit MigrationInitiatedVPAResize or increment VPAResizeTriggeredTotal (#349 review finding)
+	ineligiblePod := pod.DeepCopy()
+	ineligiblePod.Name = "ineligible-vpa-pod"
+	ineligiblePod.UID = types.UID("ineligible-vpa-pod-uid")
+	ineligiblePod.ResourceVersion = ""
+	ineligiblePod.Labels = map[string]string{"unmatched-label": "true"}
+	if err := fakeClient.Create(context.Background(), ineligiblePod); err != nil {
+		t.Fatalf("create ineligible pod: %v", err)
+	}
+	// Drain any existing events in recorder
+	for len(recorder.Events) > 0 {
+		<-recorder.Events
+	}
+	respIneligible := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        ineligiblePod.Name,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if !respIneligible.Allowed {
+		t.Fatalf("Expected ineligible pod to be allowed cold, got rejected: %v", respIneligible.Result)
+	}
+	select {
+	case event := <-recorder.Events:
+		if strings.Contains(event, "MigrationInitiatedVPAResize") {
+			t.Errorf("Unexpected MigrationInitiatedVPAResize event on ineligible pod: %q", event)
+		}
+	default:
+	}
+
+	// Counter must strictly remain at beforeVPAResizeMetric+1 across all cold / ineligible paths
+	if got := testutil.ToFloat64(metrics.VPAResizeTriggeredTotal) - beforeVPAResizeMetric; got != 1 {
+		t.Errorf("VPAResizeTriggeredTotal diff = %v across cold/ineligible checks, want 1", got)
 	}
 }
