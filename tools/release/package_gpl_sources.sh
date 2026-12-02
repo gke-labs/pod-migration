@@ -14,16 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Packages corresponding GPL/LGPL source archives for third-party components
-# bundled in published container images (specifically CRIU and bundled libraries
-# from Debian forky in build/agent/Dockerfile, plus Ubuntu runtime base utilities).
+# Packages verifiable, version-matched GPL/LGPL corresponding-source archives
+# for third-party components shipped in pod-migration release container images
+# (CRIU and bundled libraries from Debian forky in build/agent/Dockerfile, plus
+# Ubuntu 24.04 runtime utilities).
 #
-# Produces:
-#   <output-dir>/criu-gpl-source-<version>.tar.gz
-#   <output-dir>/criu-gpl-source-<version>.tar.gz.sha256
+# Produces in --output-dir:
+#   pod-migration-gpl-sources-<version>.tar.gz
+#   pod-migration-gpl-sources-<version>.manifest.txt
+#   pod-migration-gpl-sources-<version>.sha256
 #
 # Usage:
-#   tools/release/package_gpl_sources.sh [--output-dir <dir>] [--version <ver>]
+#   tools/release/package_gpl_sources.sh --version <tag> --output-dir <dir>
+#                                        [--images-file <file>]
 #                                        [--package-versions <file>]
 #                                        [--runtime-package-versions <file>]
 #                                        [--dry-run]
@@ -34,6 +37,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUTPUT_DIR="${REPO_ROOT}/dist"
 VERSION=""
+IMAGES_FILE=""
+IMAGES_FILE_EXPLICIT=0
 DRY_RUN=0
 PACKAGE_VERSIONS_FILE=""
 RUNTIME_VERSIONS_FILE=""
@@ -47,17 +52,50 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Packages matching GPL/LGPL source archives for published container images.
+Packages verifiable, version-matched GPL/LGPL corresponding-source archives for
+pod-migration release container images.
 
 Options:
-  --output-dir DIR                Output directory for source archives (default: ./dist)
-  --version VER                   Release version (default: from git tag or v0.1.0-alpha)
-  --package-versions FILE         Path to bundle packages manifest (dpkg-query output from build)
-  --runtime-package-versions FILE Path to runtime packages manifest (dpkg-query output from build)
-  --dry-run                       Validate configuration and inventory without downloading
+  --version TAG                   Release version tag (e.g. v0.1.0-alpha)
+  --output-dir DIR                Output directory for release artifacts (default: ./dist)
+  --images-file FILE              Path to release images env file (default: tools/release/images.env)
+  --package-versions FILE         Path to CRIU bundle packages manifest (package-versions.txt)
+  --runtime-package-versions FILE Path to runtime packages manifest (runtime-package-versions.txt)
+  --dry-run                       Validate configuration and write manifest without fetching or archiving
   -h, --help                      Show this help message
 EOF
   exit "${code}"
+}
+
+strip_epoch() {
+  local ver="$1"
+  echo "${ver#*:}"
+}
+
+verify_fetched_package() {
+  local pkg="$1"
+  local ver="$2"
+  local out_dir="$3"
+  local pattern=""
+
+  if [[ -n "${ver}" ]]; then
+    local ver_no_epoch
+    ver_no_epoch="$(strip_epoch "${ver}")"
+    pattern="${pkg}_${ver_no_epoch}*"
+  else
+    pattern="${pkg}_*"
+  fi
+
+  local matches=()
+  while IFS= read -r -d '' f; do
+    matches+=("$f")
+  done < <(find "${out_dir}" -maxdepth 1 -type f -name "${pattern}" -print0 2>/dev/null || true)
+
+  if [[ ${#matches[@]} -eq 0 ]]; then
+    echo "ERROR: missing or mismatched source files for ${pkg}${ver:+=${ver}} in ${out_dir} (expected ${pattern})" >&2
+    return 1
+  fi
+  return 0
 }
 
 fetch_debian_snapshot() {
@@ -182,7 +220,7 @@ fetch_manifest_sources() {
   mkdir -p "${out_dir}"
   cd "${out_dir}"
 
-  while read -r pkg ver extra || [[ -n "${pkg}" ]]; do
+  while read -r pkg ver _ || [[ -n "${pkg}" ]]; do
     [[ -z "${pkg}" || "${pkg}" =~ ^# ]] && continue
     local target="${pkg}"
     if [[ -n "${ver}" ]]; then
@@ -209,7 +247,12 @@ fetch_manifest_sources() {
       if [[ "${fetched}" -eq 0 ]]; then
         echo "ERROR: failed to obtain corresponding source for ${target}" >&2
         missing+=("${target}")
+        continue
       fi
+    fi
+
+    if ! verify_fetched_package "${pkg}" "${ver}" "${out_dir}"; then
+      missing+=("${target}")
     fi
   done < "${manifest}"
 
@@ -223,21 +266,38 @@ fetch_manifest_sources() {
   return 0
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    echo "ERROR: option $1 requires a value" >&2
+    usage 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --output-dir)
+      require_arg "$1" "${2:-}"
       OUTPUT_DIR="$2"
       shift 2
       ;;
     --version)
+      require_arg "$1" "${2:-}"
       VERSION="$2"
       shift 2
       ;;
+    --images-file)
+      require_arg "$1" "${2:-}"
+      IMAGES_FILE="$2"
+      IMAGES_FILE_EXPLICIT=1
+      shift 2
+      ;;
     --package-versions)
+      require_arg "$1" "${2:-}"
       PACKAGE_VERSIONS_FILE="$2"
       shift 2
       ;;
     --runtime-package-versions)
+      require_arg "$1" "${2:-}"
       RUNTIME_VERSIONS_FILE="$2"
       shift 2
       ;;
@@ -246,14 +306,17 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --internal-fetch-distro)
+      require_arg "$1" "${2:-}"
       INTERNAL_FETCH_DISTRO="$2"
       shift 2
       ;;
     --manifest)
+      require_arg "$1" "${2:-}"
       INTERNAL_MANIFEST="$2"
       shift 2
       ;;
     --out-dir)
+      require_arg "$1" "${2:-}"
       INTERNAL_OUT_DIR="$2"
       shift 2
       ;;
@@ -276,16 +339,45 @@ if [[ -n "${INTERNAL_FETCH_DISTRO}" ]]; then
   exit $?
 fi
 
+if [[ -z "${IMAGES_FILE}" ]]; then
+  if [[ -f "${SCRIPT_DIR}/images.env" ]]; then
+    IMAGES_FILE="${SCRIPT_DIR}/images.env"
+  fi
+elif [[ ! -f "${IMAGES_FILE}" ]]; then
+  echo "ERROR: images file not found: ${IMAGES_FILE}" >&2
+  exit 1
+fi
+
+if [[ -n "${IMAGES_FILE}" ]]; then
+  if [[ -n "${VERSION}" ]]; then
+    export IMAGE_TAG="${VERSION}"
+  fi
+  # shellcheck source=/dev/null
+  source "${IMAGES_FILE}"
+fi
+
 if [[ -z "${VERSION}" ]]; then
-  if git -C "${REPO_ROOT}" describe --tags --match 'v*' --exact-match >/dev/null 2>&1; then
+  if [[ -n "${IMAGE_TAG:-}" ]]; then
+    VERSION="${IMAGE_TAG}"
+  elif git -C "${REPO_ROOT}" describe --tags --match 'v*' --exact-match >/dev/null 2>&1; then
     VERSION="$(git -C "${REPO_ROOT}" describe --tags --match 'v*')"
   else
     VERSION="v0.1.0-alpha"
   fi
 fi
 
-# Fallback default Debian GPL/LGPL packages if no build-time manifest is supplied.
+# Extract pinned Debian snapshot timestamp from agent Dockerfile if available.
+AGENT_DOCKERFILE="${REPO_ROOT}/engines/criu/build/agent/Dockerfile"
+DEBIAN_SNAPSHOT=""
+if [[ -f "${AGENT_DOCKERFILE}" ]]; then
+  DEBIAN_SNAPSHOT="$(grep -m1 '^ARG DEBIAN_SNAPSHOT=' "${AGENT_DOCKERFILE}" | cut -d= -f2 || true)"
+fi
+: "${DEBIAN_SNAPSHOT:=20261123T000000Z}"
+
+# Load Debian CRIU bundle GPL/LGPL packages from --package-versions, local agent image,
+# or the pinned package-versions.lock file.
 DEBIAN_PACKAGES=()
+DEFAULT_LOCK_FILE="${REPO_ROOT}/engines/criu/build/agent/package-versions.lock"
 if [[ -n "${PACKAGE_VERSIONS_FILE}" ]]; then
   if [[ ! -f "${PACKAGE_VERSIONS_FILE}" ]]; then
     echo "ERROR: package versions file not found: ${PACKAGE_VERSIONS_FILE}" >&2
@@ -295,27 +387,22 @@ if [[ -n "${PACKAGE_VERSIONS_FILE}" ]]; then
     [[ -z "$line" || "$line" =~ ^# ]] && continue
     DEBIAN_PACKAGES+=("$line")
   done < "${PACKAGE_VERSIONS_FILE}"
+elif [[ -f "${DEFAULT_LOCK_FILE}" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" =~ ^# ]] && continue
+    DEBIAN_PACKAGES+=("$line")
+  done < "${DEFAULT_LOCK_FILE}"
 else
-  DEBIAN_PACKAGES=(
-    "criu"
-    "glibc"
-    "libnet"
-    "libnl3"
-    "nftables"
-    "libnftnl"
-    "gnutls28"
-    "libcap2"
-    "libbsd"
-    "gmp"
-    "nettle"
-    "libtasn1-6"
-    "libunistring"
-    "libidn2-0"
-    "libmnl0"
-  )
+  echo "ERROR: no package-versions file provided and default lock not found: ${DEFAULT_LOCK_FILE}" >&2
+  exit 1
 fi
 
-# Fallback default Ubuntu 24.04 runtime base GPL packages
+if [[ ${#DEBIAN_PACKAGES[@]} -eq 0 ]]; then
+  echo "ERROR: Debian package inventory is empty" >&2
+  exit 1
+fi
+
+# Load Ubuntu 24.04 runtime base GPL/LGPL packages from --runtime-package-versions or default list.
 UBUNTU_PACKAGES=()
 if [[ -n "${RUNTIME_VERSIONS_FILE}" ]]; then
   if [[ ! -f "${RUNTIME_VERSIONS_FILE}" ]]; then
@@ -329,34 +416,76 @@ if [[ -n "${RUNTIME_VERSIONS_FILE}" ]]; then
 else
   UBUNTU_PACKAGES=(
     "util-linux"
+    "iptables"
     "bash"
     "coreutils"
   )
 fi
 
+if [[ ${#UBUNTU_PACKAGES[@]} -eq 0 ]]; then
+  echo "ERROR: Ubuntu runtime package inventory is empty" >&2
+  exit 1
+fi
+
+ARCHIVE_NAME="pod-migration-gpl-sources-${VERSION}.tar.gz"
+MANIFEST_NAME="pod-migration-gpl-sources-${VERSION}.manifest.txt"
+CHECKSUM_NAME="pod-migration-gpl-sources-${VERSION}.sha256"
+
+TARGET_ARCHIVE="${OUTPUT_DIR}/${ARCHIVE_NAME}"
+TARGET_MANIFEST="${OUTPUT_DIR}/${MANIFEST_NAME}"
+TARGET_CHECKSUM="${OUTPUT_DIR}/${CHECKSUM_NAME}"
+
 echo "==> Packaging GPL/LGPL sources for pod-migration release: ${VERSION}"
 echo "    Output directory: ${OUTPUT_DIR}"
+if [[ -n "${IMAGES_FILE}" ]]; then
+  echo "    Images file:      ${IMAGES_FILE}"
+elif [[ "${IMAGES_FILE_EXPLICIT}" -eq 1 ]]; then
+  echo "ERROR: images file missing" >&2
+  exit 1
+fi
+echo "    Debian snapshot:  ${DEBIAN_SNAPSHOT}"
 echo "    Debian bundle packages (${#DEBIAN_PACKAGES[@]}):  ${DEBIAN_PACKAGES[*]}"
 echo "    Ubuntu runtime packages (${#UBUNTU_PACKAGES[@]}): ${UBUNTU_PACKAGES[*]}"
 
 generate_manifest() {
   local out_file="$1"
+  local release_image_lines=""
+  if [[ ${#RELEASE_IMAGES[@]} -gt 0 ]]; then
+    local entry img_name
+    for entry in "${RELEASE_IMAGES[@]}"; do
+      img_name="${entry%%:*}"
+      release_image_lines+=" - ${REGISTRY:-ghcr.io/gke-labs}/${img_name}:${VERSION}"$'\n'
+    done
+  else
+    release_image_lines+=" - pod-migration-controller:${VERSION}"$'\n'
+    release_image_lines+=" - pod-migration-criu-engine:${VERSION}"$'\n'
+    release_image_lines+=" - pod-migration-criu-agent:${VERSION}"$'\n'
+    release_image_lines+=" - pod-migration-criu-holder:${VERSION}"$'\n'
+  fi
+
   cat <<NOTICES > "${out_file}"
 GPL / LGPL SOURCE CODE DISTRIBUTION MANIFEST
 Project: pod-migration (${VERSION})
-Source Repository: https://github.com/gke-labs/pod-migration
+Source Repository: ${OCI_IMAGE_SOURCE:-https://github.com/gke-labs/pod-migration}
 
 This archive contains corresponding source code and distribution patches for all
 software licensed under the GNU General Public License (GPL) and GNU Lesser
 General Public License (LGPL) that is redistributed in pod-migration container images.
 
-1. BUNDLED CRIU STAGE (Debian forky):
+RELEASE IMAGES COVERED:
+${release_image_lines%$'\n'}
+
+Note: pod-migration-controller, pod-migration-criu-engine, and pod-migration-criu-holder
+are static Go binaries on distroless/scratch with no OS GPL/LGPL packages; any Go module
+notices are embedded in /THIRD_PARTY_NOTICES inside each image.
+
+1. BUNDLED CRIU STAGE (Debian forky, snapshot ${DEBIAN_SNAPSHOT}):
 $(printf ' - %s\n' "${DEBIAN_PACKAGES[@]}")
 
-Primary source archives: http://deb.debian.org/debian/pool/
+Primary source archives: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/pool/
 Superseded package snapshot archive: https://snapshot.debian.org/
 
-2. RUNTIME BASE STAGE (Ubuntu 24.04):
+2. RUNTIME BASE STAGE (Ubuntu 24.04, pod-migration-criu-agent):
 $(printf ' - %s\n' "${UBUNTU_PACKAGES[@]}")
 
 Primary source archives: http://archive.ubuntu.com/ubuntu/pool/
@@ -374,19 +503,16 @@ or contact the maintainers.
 NOTICES
 }
 
+mkdir -p "${OUTPUT_DIR}"
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-  mkdir -p "${OUTPUT_DIR}"
-  generate_manifest "${OUTPUT_DIR}/GPL_SOURCE_MANIFEST_${VERSION}.txt"
-  echo "==> [DRY-RUN] Verified package inventory and generated manifest at ${OUTPUT_DIR}/GPL_SOURCE_MANIFEST_${VERSION}.txt"
+  generate_manifest "${TARGET_MANIFEST}"
+  echo "==> [DRY-RUN] Verified package inventory and generated manifest at ${TARGET_MANIFEST}"
   exit 0
 fi
 
-mkdir -p "${OUTPUT_DIR}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gpl-source-build.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
-
-ARCHIVE_NAME="criu-gpl-source-${VERSION}.tar.gz"
-TARGET_ARCHIVE="${OUTPUT_DIR}/${ARCHIVE_NAME}"
 
 # Detect docker or podman
 DOCKER_BIN=""
@@ -403,17 +529,17 @@ echo "==> Fetching source packages using container images..."
 mkdir -p "${TMP_DIR}/sources/debian" "${TMP_DIR}/sources/ubuntu"
 
 # Use sudo if necessary for docker access
-SUDO_PREFIX=""
+SUDO_PREFIX=()
 if [[ "${DOCKER_BIN}" == "docker" ]] && ! docker info >/dev/null 2>&1; then
-  if sudo docker info >/dev/null 2>&1; then
-    SUDO_PREFIX="sudo"
+  if sudo -n docker info >/dev/null 2>&1; then
+    SUDO_PREFIX=("sudo")
   fi
 fi
 
 # Fetch Debian sources (with snapshot.debian.org fallback if unversioned or superseded)
 printf '%s\n' "${DEBIAN_PACKAGES[@]}" > "${TMP_DIR}/sources/debian/packages.txt"
 
-${SUDO_PREFIX} "${DOCKER_BIN}" run --rm \
+"${SUDO_PREFIX[@]+"${SUDO_PREFIX[@]}"}" "${DOCKER_BIN}" run --rm \
   -v "${TMP_DIR}/sources/debian:/out" \
   -v "${SCRIPT_DIR}:/scripts:ro" \
   debian:forky bash -c "
@@ -428,7 +554,7 @@ rm -f "${TMP_DIR}/sources/debian/packages.txt"
 # Fetch Ubuntu runtime sources
 printf '%s\n' "${UBUNTU_PACKAGES[@]}" > "${TMP_DIR}/sources/ubuntu/packages.txt"
 
-${SUDO_PREFIX} "${DOCKER_BIN}" run --rm \
+"${SUDO_PREFIX[@]+"${SUDO_PREFIX[@]}"}" "${DOCKER_BIN}" run --rm \
   -v "${TMP_DIR}/sources/ubuntu:/out" \
   -v "${SCRIPT_DIR}:/scripts:ro" \
   ubuntu:24.04 bash -c "
@@ -441,18 +567,88 @@ ${SUDO_PREFIX} "${DOCKER_BIN}" run --rm \
   "
 rm -f "${TMP_DIR}/sources/ubuntu/packages.txt"
 
-generate_manifest "${TMP_DIR}/sources/GPL_SOURCE_MANIFEST.txt"
+# Verify every requested package has matching fetched source files before archiving.
+for line in "${DEBIAN_PACKAGES[@]}"; do
+  read -r pkg ver _ <<< "${line}"
+  verify_fetched_package "${pkg}" "${ver:-}" "${TMP_DIR}/sources/debian"
+done
+for line in "${UBUNTU_PACKAGES[@]}"; do
+  read -r pkg ver _ <<< "${line}"
+  verify_fetched_package "${pkg}" "${ver:-}" "${TMP_DIR}/sources/ubuntu"
+done
 
-echo "==> Creating compressed archive: ${TARGET_ARCHIVE}"
-tar -czf "${TARGET_ARCHIVE}" -C "${TMP_DIR}" sources/
+generate_manifest "${TARGET_MANIFEST}"
+cp "${TARGET_MANIFEST}" "${TMP_DIR}/sources/GPL_SOURCE_MANIFEST.txt"
+
+# Normalize mtime for reproducible tarballs.
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  SOURCE_DATE_EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || echo 0)"
+fi
+
+echo "==> Creating reproducible compressed archive: ${TARGET_ARCHIVE}"
+tar \
+  --sort=name \
+  --mtime="@${SOURCE_DATE_EPOCH}" \
+  --owner=0 \
+  --group=0 \
+  --numeric-owner \
+  -cf - -C "${TMP_DIR}" sources/ | gzip -n > "${TARGET_ARCHIVE}"
 
 echo "==> Generating SHA-256 checksum..."
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "${OUTPUT_DIR}" && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+  (cd "${OUTPUT_DIR}" && sha256sum "${ARCHIVE_NAME}" "${MANIFEST_NAME}" > "${CHECKSUM_NAME}")
 elif command -v shasum >/dev/null 2>&1; then
-  (cd "${OUTPUT_DIR}" && shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+  (cd "${OUTPUT_DIR}" && shasum -a 256 "${ARCHIVE_NAME}" "${MANIFEST_NAME}" > "${CHECKSUM_NAME}")
+else
+  echo "ERROR: sha256sum or shasum is required to generate checksums." >&2
+  exit 1
 fi
 
-echo "==> Successfully packaged GPL/LGPL sources:"
+echo "==> Validating archive readability, component coverage, and checksums..."
+if [[ ! -s "${TARGET_ARCHIVE}" ]]; then
+  echo "ERROR: generated archive is missing or empty: ${TARGET_ARCHIVE}" >&2
+  exit 1
+fi
+if [[ ! -s "${TARGET_MANIFEST}" ]]; then
+  echo "ERROR: generated manifest is missing or empty: ${TARGET_MANIFEST}" >&2
+  exit 1
+fi
+
+ARCHIVE_LISTING="$(tar -tzf "${TARGET_ARCHIVE}")"
+if [[ -z "${ARCHIVE_LISTING}" ]]; then
+  echo "ERROR: archive listing is empty: ${TARGET_ARCHIVE}" >&2
+  exit 1
+fi
+if ! grep -q '^sources/GPL_SOURCE_MANIFEST\.txt$' <<< "${ARCHIVE_LISTING}"; then
+  echo "ERROR: archive missing sources/GPL_SOURCE_MANIFEST.txt" >&2
+  exit 1
+fi
+if ! grep -q '^sources/debian/' <<< "${ARCHIVE_LISTING}" || ! grep -q '^sources/ubuntu/' <<< "${ARCHIVE_LISTING}"; then
+  echo "ERROR: archive missing expected debian or ubuntu source directories" >&2
+  exit 1
+fi
+for line in "${DEBIAN_PACKAGES[@]}"; do
+  read -r pkg ver _ <<< "${line}"
+  if ! grep -q "^sources/debian/${pkg}_" <<< "${ARCHIVE_LISTING}"; then
+    echo "ERROR: archive missing source entry for Debian package ${pkg}${ver:+ (${ver})}" >&2
+    exit 1
+  fi
+done
+for line in "${UBUNTU_PACKAGES[@]}"; do
+  read -r pkg ver _ <<< "${line}"
+  if ! grep -q "^sources/ubuntu/${pkg}_" <<< "${ARCHIVE_LISTING}"; then
+    echo "ERROR: archive missing source entry for Ubuntu package ${pkg}${ver:+ (${ver})}" >&2
+    exit 1
+  fi
+done
+
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "${OUTPUT_DIR}" && sha256sum -c "${CHECKSUM_NAME}")
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "${OUTPUT_DIR}" && shasum -a 256 -c "${CHECKSUM_NAME}")
+fi
+
+echo "==> Successfully packaged and verified GPL/LGPL sources:"
 echo "    Archive:  ${TARGET_ARCHIVE} ($(du -h "${TARGET_ARCHIVE}" | cut -f1))"
-echo "    Checksum: ${TARGET_ARCHIVE}.sha256"
+echo "    Manifest: ${TARGET_MANIFEST}"
+echo "    Checksum: ${TARGET_CHECKSUM}"
