@@ -43,15 +43,80 @@ type PodMigrationSpec struct {
 	Storage StorageSpec `json:"storage"`
 }
 
+// MigrationSourceStatistics records migration totals by workload source.
+type MigrationSourceStatistics struct {
+	// Source is the workload source (direct, kubeflow-workspaces).
+	Source string `json:"source"`
+	// Total is the total number of migrations for this source.
+	Total int64 `json:"total"`
+	// Succeeded is the number of successful migrations for this source.
+	Succeeded int64 `json:"succeeded"`
+}
+
+// MigrationTriggerStatistics records migration totals by trigger.
+type MigrationTriggerStatistics struct {
+	// Trigger is the trigger type (spotPreemption, eviction, manual).
+	Trigger string `json:"trigger"`
+	// Total is the total number of migrations for this trigger.
+	Total int64 `json:"total"`
+	// Succeeded is the number of successful migrations for this trigger.
+	Succeeded int64 `json:"succeeded"`
+}
+
+// PodMigrationStatistics tracks cumulative migration usage statistics.
+type PodMigrationStatistics struct {
+	// MigrationsTotal is the total terminal jobs recorded under this PodMigration.
+	// +optional
+	MigrationsTotal int64 `json:"migrationsTotal"`
+
+	// MigrationsSucceeded is the number of jobs completing in phase Succeeded.
+	// +optional
+	MigrationsSucceeded int64 `json:"migrationsSucceeded"`
+
+	// MigrationsSucceededWithoutRestore is the number of jobs completing in phase SucceededWithoutRestore.
+	// +optional
+	MigrationsSucceededWithoutRestore int64 `json:"migrationsSucceededWithoutRestore"`
+
+	// MigrationsFailed is the number of jobs completing in phase Failed.
+	// +optional
+	MigrationsFailed int64 `json:"migrationsFailed"`
+
+	// MigrationsFallback is the number of jobs classified as cold-start fallback (matching metrics.OutcomeFor).
+	// +optional
+	MigrationsFallback int64 `json:"migrationsFallback"`
+
+	// LastMigrationTime is the completion timestamp of the most recent terminal job.
+	// +optional
+	LastMigrationTime *metav1.Time `json:"lastMigrationTime,omitempty"`
+
+	// BySource is a bounded low-cardinality breakdown by workload source (direct, kubeflow-workspaces).
+	// +optional
+	BySource []MigrationSourceStatistics `json:"bySource,omitempty"`
+
+	// ByTrigger is a bounded low-cardinality breakdown by trigger (spotPreemption, eviction, manual).
+	// +optional
+	ByTrigger []MigrationTriggerStatistics `json:"byTrigger,omitempty"`
+}
+
 // PodMigrationStatus defines the observed state.
 type PodMigrationStatus struct {
 	// +patchMergeKey=type
 	// +patchStrategy=merge
+	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Statistics tracks cumulative migration usage statistics.
+	// +optional
+	Statistics *PodMigrationStatistics `json:"statistics,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status"
+// +kubebuilder:printcolumn:name="Migrations",type="integer",JSONPath=".status.statistics.migrationsTotal"
+// +kubebuilder:printcolumn:name="Succeeded",type="integer",JSONPath=".status.statistics.migrationsSucceeded"
+// +kubebuilder:printcolumn:name="Failed",type="integer",JSONPath=".status.statistics.migrationsFailed"
+// +kubebuilder:printcolumn:name="Last Migration",type="date",JSONPath=".status.statistics.lastMigrationTime"
 
 // PodMigration is the Schema for the podmigrations configuration API.
 type PodMigration struct {

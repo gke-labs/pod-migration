@@ -14,7 +14,23 @@ spec:
     singular: podmigration
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.statistics.migrationsTotal
+      name: Migrations
+      type: integer
+    - jsonPath: .status.statistics.migrationsSucceeded
+      name: Succeeded
+      type: integer
+    - jsonPath: .status.statistics.migrationsFailed
+      name: Failed
+      type: integer
+    - jsonPath: .status.statistics.lastMigrationTime
+      name: Last Migration
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: PodMigration is the Schema for the podmigrations configuration
@@ -127,6 +143,93 @@ spec:
                   - type
                   type: object
                 type: array
+              statistics:
+                description: Statistics tracks cumulative migration usage statistics.
+                properties:
+                  bySource:
+                    description: BySource is a bounded low-cardinality breakdown by
+                      workload source (direct, kubeflow-workspaces).
+                    items:
+                      description: MigrationSourceStatistics records migration totals
+                        by workload source.
+                      properties:
+                        source:
+                          description: Source is the workload source (direct, kubeflow-workspaces).
+                          type: string
+                        succeeded:
+                          description: Succeeded is the number of successful migrations
+                            for this source.
+                          format: int64
+                          type: integer
+                        total:
+                          description: Total is the total number of migrations for
+                            this source.
+                          format: int64
+                          type: integer
+                      required:
+                      - source
+                      - succeeded
+                      - total
+                      type: object
+                    type: array
+                  byTrigger:
+                    description: ByTrigger is a bounded low-cardinality breakdown
+                      by trigger (spotPreemption, eviction, manual).
+                    items:
+                      description: MigrationTriggerStatistics records migration totals
+                        by trigger.
+                      properties:
+                        succeeded:
+                          description: Succeeded is the number of successful migrations
+                            for this trigger.
+                          format: int64
+                          type: integer
+                        total:
+                          description: Total is the total number of migrations for
+                            this trigger.
+                          format: int64
+                          type: integer
+                        trigger:
+                          description: Trigger is the trigger type (spotPreemption,
+                            eviction, manual).
+                          type: string
+                      required:
+                      - succeeded
+                      - total
+                      - trigger
+                      type: object
+                    type: array
+                  lastMigrationTime:
+                    description: LastMigrationTime is the completion timestamp of
+                      the most recent terminal job.
+                    format: date-time
+                    type: string
+                  migrationsFailed:
+                    description: MigrationsFailed is the number of jobs completing
+                      in phase Failed.
+                    format: int64
+                    type: integer
+                  migrationsFallback:
+                    description: MigrationsFallback is the number of jobs classified
+                      as cold-start fallback (matching metrics.OutcomeFor).
+                    format: int64
+                    type: integer
+                  migrationsSucceeded:
+                    description: MigrationsSucceeded is the number of jobs completing
+                      in phase Succeeded.
+                    format: int64
+                    type: integer
+                  migrationsSucceededWithoutRestore:
+                    description: MigrationsSucceededWithoutRestore is the number of
+                      jobs completing in phase SucceededWithoutRestore.
+                    format: int64
+                    type: integer
+                  migrationsTotal:
+                    description: MigrationsTotal is the total terminal jobs recorded
+                      under this PodMigration.
+                    format: int64
+                    type: integer
+                type: object
             type: object
         type: object
     served: true

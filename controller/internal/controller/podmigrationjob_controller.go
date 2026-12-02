@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -80,6 +81,12 @@ const (
 	// ReasonUnrecognizedRestoreCrash is the reason paired with
 	// ConditionUnrecognizedRestoreCrash.
 	ReasonUnrecognizedRestoreCrash = "UnrecognizedRestoreCrash"
+
+	// ConditionStatsRecorded marks that the terminal outcome of this PodMigrationJob
+	// has been recorded in the active PodMigration's status.statistics.
+	ConditionStatsRecorded = "StatsRecorded"
+	// ReasonStatsRecorded marks the condition set when migration statistics are recorded.
+	ReasonStatsRecorded = "StatsRecorded"
 )
 
 // postCheckpointEvictionGracePeriodSeconds is the grace period the controller
@@ -778,6 +785,8 @@ func (r *PodMigrationJobReconciler) getSnapshotProvider(job *pmv1alpha1.PodMigra
 // +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrationjobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrationjobs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrationjobs/finalizers,verbs=update
+// +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrations,verbs=get;list;watch
+// +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrations/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=podsnapshot.gke.io,resources=podsnapshotmanualtriggers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=podsnapshot.gke.io,resources=podsnapshots,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=podsnapshot.gke.io,resources=podsnapshots/status,verbs=get
@@ -2955,6 +2964,12 @@ func (r *PodMigrationJobReconciler) mapSnapshotToPMJ(ctx context.Context, obj cl
 // patchStatus updates the PodMigrationJob status using a MergeFrom patch,
 // falling back to Update if orig is nil.
 func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1alpha1.PodMigrationJob, orig *pmv1alpha1.PodMigrationJob, opts ...client.MergeFromOption) error {
+	isEnteringTerminal := invariants.IsTerminalPhase(job.Status.Phase) && (orig == nil || !invariants.IsTerminalPhase(orig.Status.Phase))
+	if isEnteringTerminal && !meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
+		if err := r.recordTerminalStatistics(ctx, job); err != nil {
+			return err
+		}
+	}
 	if orig != nil {
 		patch := client.MergeFromWithOptions(orig, opts...)
 		return r.Status().Patch(ctx, job, patch)
@@ -2972,4 +2987,194 @@ func (r *PodMigrationJobReconciler) handleStatusError(ctx context.Context, err e
 	}
 	log.FromContext(ctx).Error(err, msg)
 	return ctrl.Result{}, err
+}
+
+// recordTerminalStatistics updates the active PodMigration's status.statistics
+// with the terminal outcome of this job, guarded by RetryOnConflict and idempotent
+// via ConditionStatsRecorded.
+func (r *PodMigrationJobReconciler) recordTerminalStatistics(
+	ctx context.Context,
+	job *pmv1alpha1.PodMigrationJob,
+) error {
+	if !invariants.IsTerminalPhase(job.Status.Phase) {
+		return nil
+	}
+	if meta.IsStatusConditionTrue(job.Status.Conditions, ConditionStatsRecorded) {
+		return nil
+	}
+
+	logger := log.FromContext(ctx).WithValues("job", job.Name, "namespace", job.Namespace)
+
+	activePM, err := util.ActivePodMigration(ctx, r.Client, job.Namespace)
+	if err != nil {
+		return fmt.Errorf("failed to get active PodMigration: %w", err)
+	}
+	if activePM == nil {
+		logger.Info("No active PodMigration in namespace; skipping statistics recording")
+		return nil
+	}
+
+	outcome := determineOutcome(job)
+	isFallback := (outcome == "fallback")
+	source := r.determineWorkloadSource(ctx, job, activePM)
+	trigger := determineTrigger(job)
+	completionTime := job.Status.CompletionTime
+	if completionTime == nil {
+		now := metav1.Now()
+		completionTime = &now
+	}
+
+	pmKey := client.ObjectKeyFromObject(activePM)
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latestPM := &pmv1alpha1.PodMigration{}
+		if getErr := r.Get(ctx, pmKey, latestPM); getErr != nil {
+			return getErr
+		}
+
+		if latestPM.Status.Statistics == nil {
+			latestPM.Status.Statistics = &pmv1alpha1.PodMigrationStatistics{}
+		}
+		stats := latestPM.Status.Statistics
+
+		stats.MigrationsTotal++
+		switch job.Status.Phase {
+		case pmv1alpha1.PodMigrationJobPhaseSucceeded:
+			stats.MigrationsSucceeded++
+		case pmv1alpha1.PodMigrationJobPhaseSucceededWithoutRestore:
+			stats.MigrationsSucceededWithoutRestore++
+		case pmv1alpha1.PodMigrationJobPhaseFailed:
+			stats.MigrationsFailed++
+		}
+
+		if isFallback {
+			stats.MigrationsFallback++
+		}
+
+		if stats.LastMigrationTime == nil || completionTime.After(stats.LastMigrationTime.Time) {
+			stats.LastMigrationTime = completionTime
+		}
+
+		updateSourceStatistics(stats, source, job.Status.Phase)
+		updateTriggerStatistics(stats, trigger, job.Status.Phase)
+
+		return r.Status().Update(ctx, latestPM)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to update PodMigration statistics: %w", err)
+	}
+
+	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
+		Type:               ConditionStatsRecorded,
+		Status:             metav1.ConditionTrue,
+		Reason:             ReasonStatsRecorded,
+		Message:            "Migration statistics recorded on PodMigration",
+		ObservedGeneration: job.Generation,
+	})
+	return nil
+}
+
+func determineOutcome(job *pmv1alpha1.PodMigrationJob) string {
+	reason := ""
+	if cond := meta.FindStatusCondition(job.Status.Conditions, "Restored"); cond != nil && cond.Reason != "" {
+		reason = cond.Reason
+	} else if cond := meta.FindStatusCondition(job.Status.Conditions, "Ready"); cond != nil && cond.Reason != "" {
+		reason = cond.Reason
+	}
+	return metrics.OutcomeFor(job.Status.Phase, reason)
+}
+
+func (r *PodMigrationJobReconciler) determineWorkloadSource(
+	ctx context.Context,
+	job *pmv1alpha1.PodMigrationJob,
+	pm *pmv1alpha1.PodMigration,
+) string {
+	if pm != nil && pm.Labels != nil && pm.Labels[util.LabelAppManagedBy] == util.ValueGKEWorkspaceSnapshotAddon {
+		return util.WorkloadSourceKubeflowWorkspaces
+	}
+	if job.Labels != nil && job.Labels[util.LabelKubeflowWorkspaceName] != "" {
+		return util.WorkloadSourceKubeflowWorkspaces
+	}
+	if job.Annotations != nil && job.Annotations[util.AnnotationKubeflowWorkspaceName] != "" {
+		return util.WorkloadSourceKubeflowWorkspaces
+	}
+	if job.Spec.PodRef.Name != "" {
+		pod := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Spec.PodRef.Name}, pod); err == nil {
+			if (pod.Labels != nil && pod.Labels[util.LabelKubeflowWorkspaceName] != "") ||
+				(pod.Annotations != nil && pod.Annotations[util.AnnotationKubeflowWorkspaceName] != "") {
+				return util.WorkloadSourceKubeflowWorkspaces
+			}
+		}
+	}
+	if job.Status.RestoredPodName != "" {
+		restoredPod := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Status.RestoredPodName}, restoredPod); err == nil {
+			if (restoredPod.Labels != nil && restoredPod.Labels[util.LabelKubeflowWorkspaceName] != "") ||
+				(restoredPod.Annotations != nil && restoredPod.Annotations[util.AnnotationKubeflowWorkspaceName] != "") {
+				return util.WorkloadSourceKubeflowWorkspaces
+			}
+		}
+	}
+	return util.WorkloadSourceDirect
+}
+
+func determineTrigger(job *pmv1alpha1.PodMigrationJob) string {
+	var triggerSource string
+	if job.Labels != nil {
+		triggerSource = job.Labels[util.LabelTriggerSource]
+	}
+	if triggerSource == "" && job.Annotations != nil {
+		triggerSource = job.Annotations[util.AnnotationTriggerSource]
+	}
+
+	switch triggerSource {
+	case util.TriggerSourceSpotPreemption, util.MigrationTriggerSpotPreemption:
+		return util.MigrationTriggerSpotPreemption
+	case util.TriggerSourceEviction, util.MigrationTriggerEviction:
+		return util.MigrationTriggerEviction
+	default:
+		return util.MigrationTriggerManual
+	}
+}
+
+func updateSourceStatistics(stats *pmv1alpha1.PodMigrationStatistics, source string, phase pmv1alpha1.PodMigrationJobPhase) {
+	for i := range stats.BySource {
+		if stats.BySource[i].Source == source {
+			stats.BySource[i].Total++
+			if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+				stats.BySource[i].Succeeded++
+			}
+			return
+		}
+	}
+	succeeded := int64(0)
+	if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+		succeeded = 1
+	}
+	stats.BySource = append(stats.BySource, pmv1alpha1.MigrationSourceStatistics{
+		Source:    source,
+		Total:     1,
+		Succeeded: succeeded,
+	})
+}
+
+func updateTriggerStatistics(stats *pmv1alpha1.PodMigrationStatistics, trigger string, phase pmv1alpha1.PodMigrationJobPhase) {
+	for i := range stats.ByTrigger {
+		if stats.ByTrigger[i].Trigger == trigger {
+			stats.ByTrigger[i].Total++
+			if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+				stats.ByTrigger[i].Succeeded++
+			}
+			return
+		}
+	}
+	succeeded := int64(0)
+	if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+		succeeded = 1
+	}
+	stats.ByTrigger = append(stats.ByTrigger, pmv1alpha1.MigrationTriggerStatistics{
+		Trigger:   trigger,
+		Total:     1,
+		Succeeded: succeeded,
+	})
 }
