@@ -130,12 +130,16 @@ func main() {
 		os.Exit(1)
 	}
 	keyring, signer := loadArchiveKeys(archiveKeysDir, archiveKeyID)
+	// C10 R4: checkpoints and restores run only once the node agent found no
+	// known unsafe restore path in this node's containerd.
+	nodeState := nodeStateOf(nd)
 
 	if err := (&psengine.NodeSnapshotReconciler{
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), NodeName: nodeName,
 		Ops: ops, Store: store, CPUFamily: cpuFam,
 		SourceNodeFacts: nd.PSEngineSourceNodeFacts,
 		Signer:          signer, ClusterUID: clusterUID,
+		NodeState: nodeState,
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up psengine node snapshot reconciler")
 		os.Exit(1)
@@ -145,6 +149,7 @@ func main() {
 		Ops: ops, Store: store, CPUFamily: cpuFam,
 		Recorder: mgr.GetEventRecorderFor("psengine-node-restore"),
 		Keyring:  keyring, ClusterUID: clusterUID,
+		NodeState: nodeState,
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up psengine node restore reconciler")
 		os.Exit(1)
@@ -169,6 +174,20 @@ func main() {
 // about 31 s of waits between them, each attempt bounded by
 // psengine.ReadClusterUIDAttemptTimeout (5 s), so about a minute at most.
 var clusterUIDBackoff = wait.Backoff{Steps: 6, Duration: time.Second, Factor: 2}
+
+// restoreGate is what nodeStateOf reads: *node.Node.
+type restoreGate interface {
+	RestoreGate() (decided, safe bool, reason string)
+}
+
+// nodeStateOf adapts the node worker's verdict on its containerd (C10 R4) to
+// the reconcilers' NodeState.
+func nodeStateOf(g restoreGate) func() psengine.NodeState {
+	return func() psengine.NodeState {
+		decided, safe, reason := g.RestoreGate()
+		return psengine.NodeState{Decided: decided, Safe: safe, Reason: reason}
+	}
+}
 
 // The values of --gcs-credentials.
 const (

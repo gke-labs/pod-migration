@@ -65,7 +65,8 @@ var (
 )
 
 // ContainerdReadinessInspector encapsulates environment queries needed to check
-// whether containerd can resolve and execute CRIU without poisoning its lookup cache.
+// whether containerd can resolve and execute CRIU without poisoning its lookup
+// cache, and whether it has a known unsafe restore path (CheckRestorePosture).
 type ContainerdReadinessInspector struct {
 	GetPID             func(sockPath string) (int, error)
 	ReadEnviron        func(pid int) ([]string, error)
@@ -73,6 +74,14 @@ type ContainerdReadinessInspector struct {
 	ReadConfig         func(pid int) ([]byte, error)
 	StatContainerdFile func(pid int, path string) (os.FileInfo, error)
 	GetCRIUVersion     func(ctx context.Context, criuPath string) (string, error)
+
+	// GetVersion asks the running containerd for its version, through its
+	// version API ("v2.2.7"), and GetCRIConfig for the CRI configuration it
+	// runs with, as JSON (the "config" that crictl info shows). The node
+	// sets both from its containerd client; NewDefaultContainerdInspector,
+	// which has none, leaves them nil.
+	GetVersion   func(ctx context.Context) (string, error)
+	GetCRIConfig func(ctx context.Context) (string, error)
 
 	// ProcRootFormat specifies the root directory path format for a PID.
 	// If empty, defaults to "/proc/%d/root".

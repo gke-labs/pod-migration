@@ -19,6 +19,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/gke-labs/pod-migration/engines/criu/internal/node"
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine"
 )
 
 func TestAgentManagerOptions_DisablesNodeInformerUnderGetPatchRBAC(t *testing.T) {
@@ -136,6 +140,69 @@ type fakeNodeWorker struct {
 	factsLoop chan [2]time.Duration
 	// tarSweeps, when set, receives a value for each SweepCheckpointTars call.
 	tarSweeps chan struct{}
+}
+
+type fakeRestoreGate struct {
+	decided, safe bool
+	reason        string
+}
+
+func (g *fakeRestoreGate) RestoreGate() (bool, bool, string) { return g.decided, g.safe, g.reason }
+
+// nodeStateOf passes the node worker's current verdict on its containerd
+// (C10 R4) to the reconcilers, each time they ask.
+func TestNodeStateOf(t *testing.T) {
+	g := &fakeRestoreGate{}
+	state := nodeStateOf(g)
+	if got := state(); got != (psengine.NodeState{}) {
+		t.Fatalf("undecided: %+v", got)
+	}
+	g.decided, g.reason = true, "containerd 2.2.5 has a known unsafe restore path"
+	if got := state(); got != (psengine.NodeState{Decided: true, Reason: g.reason}) {
+		t.Fatalf("unsafe: %+v", got)
+	}
+	g.safe, g.reason = true, ""
+	if got := state(); got != (psengine.NodeState{Decided: true, Safe: true}) {
+		t.Fatalf("safe: %+v", got)
+	}
+	var _ restoreGate = (*node.Node)(nil)
+}
+
+// main hands the node's verdict on its containerd to both node pipelines: a
+// reconciler without NodeState would checkpoint and restore on an unsafe node
+// (C10 R4).
+func TestMainWiresNodeStateIntoNodePipelines(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		sel, ok := lit.Type.(*ast.SelectorExpr)
+		if !ok || (sel.Sel.Name != "NodeSnapshotReconciler" && sel.Sel.Name != "NodeRestoreReconciler") {
+			return true
+		}
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "NodeState" {
+					if v, ok := kv.Value.(*ast.Ident); ok && v.Name == "nodeState" {
+						found[sel.Sel.Name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	for _, r := range []string{"NodeSnapshotReconciler", "NodeRestoreReconciler"} {
+		if !found[r] {
+			t.Errorf("main.go builds psengine.%s without NodeState: nodeState", r)
+		}
+	}
 }
 
 // loadArchiveKeys never fails the agent: it returns what it could load, and

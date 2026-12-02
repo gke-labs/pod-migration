@@ -339,7 +339,8 @@ func TestRunProbeLoopSweepsCheckpointTars(t *testing.T) {
 // NewNode turns the records on, and removes tars only from the kubelet's
 // checkpoints directory, which the agent's DaemonSet mounts.
 func TestNewNodeDefaults(t *testing.T) {
-	n := newNode(nil, "node-a", newRestorer(nil))
+	r := newRestorer(nil)
+	n := newNode(nil, "node-a", r, NewDefaultContainerdInspector(r.execHost))
 	if n.CheckpointRequestsDir != "/var/lib/pod-migrate/checkpoint-requests" {
 		t.Errorf("CheckpointRequestsDir = %q, want /var/lib/pod-migrate/checkpoint-requests", n.CheckpointRequestsDir)
 	}
