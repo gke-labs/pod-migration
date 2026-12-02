@@ -278,7 +278,7 @@ spec:
       serviceAccountName: pod-migration-controller
       containers:
         - name: manager
-          image: <YOUR_CONTROLLER_IMAGE>
+          image: ghcr.io/gke-labs/pod-migration-controller:v0.1.0-alpha
           imagePullPolicy: Always
           command:
             - /manager

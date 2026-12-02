@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Unit tests for tools/release/render_manifests.sh.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+TARGET_SCRIPT="${SCRIPT_DIR}/render_manifests.sh"
+
+echo "Running render_manifests unit tests..."
+
+TMP_TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/render-manifests-test.XXXXXX")"
+trap 'rm -rf "${TMP_TEST_DIR}"' EXIT
+
+verify_checksum() {
+  local dir="$1"
+  local name="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "${dir}" && sha256sum -c "${name}.sha256" >/dev/null)
+  else
+    (cd "${dir}" && shasum -a 256 -c "${name}.sha256" >/dev/null)
+  fi
+}
+
+# 1. --help exits 0
+"${TARGET_SCRIPT}" --help >/dev/null
+
+# 2. Tag-only rendering with default registry and determinism check
+TAG_OUT_1="${TMP_TEST_DIR}/tag-out-1"
+TAG_OUT_2="${TMP_TEST_DIR}/tag-out-2"
+"${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_1}" >/dev/null
+"${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_2}" >/dev/null
+
+for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
+  [[ -f "${TAG_OUT_1}/${f}" ]] || { echo "FAIL: missing ${f}" >&2; exit 1; }
+  [[ -f "${TAG_OUT_1}/${f}.sha256" ]] || { echo "FAIL: missing ${f}.sha256" >&2; exit 1; }
+  verify_checksum "${TAG_OUT_1}" "${f}"
+  if ! cmp -s "${TAG_OUT_1}/${f}" "${TAG_OUT_2}/${f}"; then
+    echo "FAIL: non-deterministic output for ${f}" >&2
+    exit 1
+  fi
+  if grep -q '<YOUR_' "${TAG_OUT_1}/${f}"; then
+    echo "FAIL: unexpected <YOUR_ placeholder in ${f}" >&2
+    exit 1
+  fi
+  if grep -q ':latest' "${TAG_OUT_1}/${f}"; then
+    echo "FAIL: unexpected :latest tag in ${f}" >&2
+    exit 1
+  fi
+done
+
+for expected in \
+  "image: ghcr.io/gke-labs/pod-migration-controller:v0.2.0-alpha.1" \
+  "image: ghcr.io/gke-labs/pod-migration-criu-engine:v0.2.0-alpha.1" \
+  "image: ghcr.io/gke-labs/pod-migration-criu-agent:v0.2.0-alpha.1" \
+  "--holder-image=ghcr.io/gke-labs/pod-migration-criu-holder:v0.2.0-alpha.1"; do
+  if ! grep -Fq -- "${expected}" "${TAG_OUT_1}/install.yaml"; then
+    echo "FAIL: install.yaml missing expected ref: ${expected}" >&2
+    exit 1
+  fi
+done
+
+# 3. Digest-pinned rendering with custom registry
+DIGESTS_FILE="${TMP_TEST_DIR}/digests.txt"
+D_CTRL="sha256:1111111111111111111111111111111111111111111111111111111111111111"
+D_ENG="sha256:2222222222222222222222222222222222222222222222222222222222222222"
+D_AGT="sha256:3333333333333333333333333333333333333333333333333333333333333333"
+D_HLD="sha256:4444444444444444444444444444444444444444444444444444444444444444"
+
+cat > "${DIGESTS_FILE}" <<EOF
+# Release image digests
+pod-migration-controller=@${D_CTRL}
+pod-migration-criu-engine ${D_ENG}
+ghcr.io/gke-labs/pod-migration-criu-agent:v1.2.3@${D_AGT}
+pod-migration-criu-holder=${D_HLD}
+EOF
+
+DIGEST_OUT="${TMP_TEST_DIR}/digest-out"
+"${TARGET_SCRIPT}" \
+  --version v1.2.3 \
+  --registry us-docker.pkg.dev/example-proj/pod-migration \
+  --digests-file "${DIGESTS_FILE}" \
+  --output-dir "${DIGEST_OUT}" >/dev/null
+
+for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
+  verify_checksum "${DIGEST_OUT}" "${f}"
+done
+
+for expected in \
+  "image: us-docker.pkg.dev/example-proj/pod-migration/pod-migration-controller:v1.2.3@${D_CTRL}" \
+  "image: us-docker.pkg.dev/example-proj/pod-migration/pod-migration-criu-engine:v1.2.3@${D_ENG}" \
+  "image: us-docker.pkg.dev/example-proj/pod-migration/pod-migration-criu-agent:v1.2.3@${D_AGT}" \
+  "--holder-image=us-docker.pkg.dev/example-proj/pod-migration/pod-migration-criu-holder:v1.2.3@${D_HLD}"; do
+  if ! grep -Fq -- "${expected}" "${DIGEST_OUT}/install.yaml"; then
+    echo "FAIL: digest-pinned install.yaml missing expected ref: ${expected}" >&2
+    exit 1
+  fi
+done
+
+# 4. Failure when any <YOUR_*_IMAGE> placeholder remains in source manifests
+BAD_SRC="${TMP_TEST_DIR}/bad-source"
+mkdir -p "${BAD_SRC}/controller/config/crd/bases" "${BAD_SRC}/engines/criu/deploy"
+cp "${REPO_ROOT}/controller/config/crd/bases/"*.yaml "${BAD_SRC}/controller/config/crd/bases/"
+cp "${REPO_ROOT}/controller/deploy.yaml" "${BAD_SRC}/controller/deploy.yaml"
+cp "${REPO_ROOT}/engines/criu/deploy/crds.yaml" "${BAD_SRC}/engines/criu/deploy/crds.yaml"
+cp "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" "${BAD_SRC}/engines/criu/deploy/deploy.yaml"
+
+sed -i 's|ghcr\.io/gke-labs/pod-migration-controller:[^[:space:]]*|<YOUR_CONTROLLER_IMAGE>|' \
+  "${BAD_SRC}/controller/deploy.yaml"
+
+BAD_OUT="${TMP_TEST_DIR}/bad-out"
+if "${TARGET_SCRIPT}" --version v0.1.0-alpha --source-root "${BAD_SRC}" --output-dir "${BAD_OUT}" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to fail when <YOUR_CONTROLLER_IMAGE> remains" >&2
+  exit 1
+fi
+if [[ -f "${BAD_OUT}/install.yaml" ]]; then
+  echo "FAIL: expected no install.yaml written on failed post-render assertion" >&2
+  exit 1
+fi
+
+# 5. Failure on unpinned :latest version tag
+if "${TARGET_SCRIPT}" --version latest --output-dir "${TMP_TEST_DIR}/latest-out" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to reject --version latest" >&2
+  exit 1
+fi
+
+# 6. Failure when digests file is missing one of the 4 images
+INCOMPLETE_DIGESTS="${TMP_TEST_DIR}/incomplete-digests.txt"
+cat > "${INCOMPLETE_DIGESTS}" <<EOF
+pod-migration-controller=${D_CTRL}
+pod-migration-criu-engine=${D_ENG}
+pod-migration-criu-agent=${D_AGT}
+EOF
+if "${TARGET_SCRIPT}" --version v1.2.3 --digests-file "${INCOMPLETE_DIGESTS}" --output-dir "${TMP_TEST_DIR}/incomplete-out" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to fail when a digest is missing" >&2
+  exit 1
+fi
+
+echo "PASS: all render_manifests tests passed."

@@ -120,7 +120,7 @@ apply_with_retry() {
 deploy_controller() {
   local dir=$1/controller
   mkdir -p "${dir}"
-  sed "s|<YOUR_CONTROLLER_IMAGE>|pm-e2e/controller:e2e|g" \
+  sed -E "s|ghcr\.io/gke-labs/pod-migration-controller:[^[:space:]]+|pm-e2e/controller:e2e|g" \
     "${REPO_ROOT}/controller/deploy.yaml" >"${dir}/deploy.yaml"
   cat >"${dir}/kustomization.yaml" <<'EOF'
 resources: [deploy.yaml]
@@ -142,9 +142,10 @@ EOF
 deploy_criu_engine() {
   local dir=$1/criu gcs_host=$2 key
   mkdir -p "${dir}"
-  sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|pm-e2e/criu-engine:e2e|g" \
-    -e "s|<YOUR_CRIU_AGENT_IMAGE>|pm-e2e/criu-agent:e2e|g" \
-    -e "s|<YOUR_CRIU_HOLDER_IMAGE>|pm-e2e/criu-holder:e2e|g" \
+  sed -E \
+    -e "s|ghcr\.io/gke-labs/pod-migration-criu-engine:[^[:space:]]+|pm-e2e/criu-engine:e2e|g" \
+    -e "s|ghcr\.io/gke-labs/pod-migration-criu-agent:[^[:space:]]+|pm-e2e/criu-agent:e2e|g" \
+    -e "s|ghcr\.io/gke-labs/pod-migration-criu-holder:[^[:space:]]+|pm-e2e/criu-holder:e2e|g" \
     "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" >"${dir}/deploy.yaml"
   # Strategic merge patches: they add the variable to each container's env and
   # keep whatever env the shipped manifest has.
