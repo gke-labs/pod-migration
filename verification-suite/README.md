@@ -112,7 +112,8 @@ the cell ends, and its own storage location (`<location>/<namespace>`).
 Requirements checked by the preflight (`--preflight-only` runs only that):
 
 - `--context`: the script refuses any other current kubectl context, then pins
-  it in a single-context kubeconfig in `--out-dir` (created mode 600, deleted on exit) for the rest of the run.
+  it in a single-context kubeconfig in the run directory (created mode 600,
+  deleted on exit) for the rest of the run.
 - `kubectl`, `jq` and `gcloud` (the collector samples archive sizes with
   `gcloud storage du`).
 - The controller, GKE Pod Snapshots (`podsnapshot.gke.io`) and the CRIU engine
@@ -153,14 +154,15 @@ delete an existing namespace without that label.
   --trials 10 --publish
 ```
 
-Output under `--out-dir` (default: a new private `mktemp -d` directory, logged
-at the start; an existing `--out-dir` must be owned by you, not a symlink, and
-not group- or world-writable): one `pmprofiler` run per
+Each run writes into a fresh private run directory, `mktemp -d
+<out-dir>/run.XXXXXX`, logged at the start. `--out-dir` defaults to a new
+`mktemp -d` directory; a given one must be owned by you, not a symlink, and not
+group- or world-writable, and a missing one is created with `mkdir -m 700`
+(its parent must exist). The run directory holds one `pmprofiler` run per
 cell in `runs/`, the trial ledger `ledger.tsv`, `report.html` and
 `benchmark.md`, plus `environment.json` (server version, controller flags,
 image digests), which the table lists under Environment. Only this
-invocation's engine x scenario cells are reported, never leftovers in
-`--out-dir`.
+invocation's engine x scenario cells are reported, never other cells in the run directory.
 
 `--publish` writes `docs/benchmarks/v0.1.0-alpha.md` only when the ledger shows
 exactly N completed trials and no failed one for every cell, `environment.json`
@@ -169,5 +171,6 @@ records the controller and CRIU engine image digests and an invariant mode of
 `--require-continuity B2`) accepts the analyzed runs. Cold starts and failed
 app checks of cold-started trials are published as measurements; a failed
 check on a trial reported as restored blocks publishing.
-`--report-only [--publish]` re-runs the report from an existing `--out-dir`,
-using the `environment.json` its preflight wrote.
+`--report-only [--publish] --out-dir <run directory>` re-runs the report in the
+`run.XXXXXX` directory of an earlier run, using the `environment.json` its
+preflight wrote.

@@ -141,10 +141,13 @@ Run:
   --trials <n>              measured trials per engine x scenario (default 10)
   --warmup <n>              unmeasured warmup trials first (default 1)
   --timeout <s>             per-wait timeout in seconds (default 600)
-  --out-dir <dir>           runs, ledger and reports (default: a new private
-                            mktemp -d directory; an existing one must be yours,
-                            not a symlink, and not group- or world-writable;
-                            required by --report-only)
+  --out-dir <dir>           each run writes into a fresh private run.XXXXXX
+                            directory inside it (default: inside a new
+                            mktemp -d directory). It must be yours, not a
+                            symlink, and not group- or world-writable; a
+                            missing one is created mode 700 (its parent must
+                            exist). --report-only takes the run.XXXXXX
+                            directory of an earlier run.
   --ns-prefix <p>           namespace prefix (default pm-bench); namespaces are
                             <prefix>-<engine>-<scenario>, e.g. pm-bench-gvisor-b1
   --keep-namespaces         don't delete the benchmark namespaces after each cell
@@ -408,33 +411,49 @@ EOF
 }
 
 # ---- output directory and kubeconfig -----------------------------------------------
-# resolve_out_dir: OUT_DIR is a directory this user owns and nobody else can
-# write. Unset means a fresh private mktemp -d directory; an existing one must
-# be ours, not a symlink, and not group- or world-writable; a missing one is
-# created mode 700.
+# check_private_dir <dir> <what>: dir is a real directory (not a symlink),
+# owned by this user, and not group- or world-writable, so nobody else can
+# add, replace or remove entries in it.
+check_private_dir() {
+  [[ ! -L "$1" ]] || fail "$2 $1 is a symlink; pass a real directory"
+  [[ -d "$1" ]] || fail "$2 $1 is not a directory"
+  [[ -O "$1" ]] || fail "$2 $1 is not owned by you; pass a directory you own"
+  [[ -z "$(find "$1" -maxdepth 0 \( -perm -0020 -o -perm -0002 \))" ]] ||
+    fail "$2 $1 is writable by others; chmod go-w it or pass another"
+}
+
+# resolve_out_dir: points OUT_DIR at a fresh private run directory,
+# mktemp -d "<base>/run.XXXXXX", that everything of this run is written to.
+# The base is --out-dir, or a fresh mktemp -d directory. A missing --out-dir
+# is created with mkdir -m 700 (no -p: it fails if anything appeared at the
+# path meanwhile) and checked like an existing one. mktemp creates the run
+# directory atomically, mode 700, so nothing can be planted in it.
 resolve_out_dir() {
-  if [[ -z "${OUT_DIR}" ]]; then
-    OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark.XXXXXX")" || fail "could not create an output directory"
-    log "output directory ${OUT_DIR}"
-    return
+  local base="${OUT_DIR}"
+  if [[ -z "${base}" ]]; then
+    base="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark.XXXXXX")" || fail "could not create an output directory"
+  elif [[ ! -e "${base}" && ! -L "${base}" ]]; then
+    mkdir -m 700 "${base}" || fail "could not create --out-dir ${base} (its parent must exist)"
   fi
-  if [[ -L "${OUT_DIR}" ]]; then
-    fail "--out-dir ${OUT_DIR} is a symlink; pass a real directory"
-  elif [[ -e "${OUT_DIR}" ]]; then
-    [[ -d "${OUT_DIR}" ]] || fail "--out-dir ${OUT_DIR} is not a directory"
-    [[ -O "${OUT_DIR}" ]] || fail "--out-dir ${OUT_DIR} is not owned by you; pass a directory you own"
-    [[ -z "$(find "${OUT_DIR}" -maxdepth 0 \( -perm -0020 -o -perm -0002 \))" ]] ||
-      fail "--out-dir ${OUT_DIR} is writable by others; chmod go-w it or pass another"
-  else
-    (umask 077 && mkdir -p "${OUT_DIR}") || fail "could not create --out-dir ${OUT_DIR}"
-  fi
+  check_private_dir "${base}" "--out-dir"
+  OUT_DIR="$(mktemp -d "${base}/run.XXXXXX")" || fail "could not create a run directory in ${base}"
+  check_private_dir "${OUT_DIR}" "run directory"
+  log "output directory ${OUT_DIR}"
+}
+
+# use_existing_run_dir: --report-only works in the run directory of an
+# earlier run (its run.XXXXXX), which must be private.
+use_existing_run_dir() {
+  [[ -n "${OUT_DIR}" ]] || fail "--report-only needs --out-dir: the run directory (run.XXXXXX) of an earlier run"
+  check_private_dir "${OUT_DIR}" "--out-dir"
 }
 
 # pin_kubeconfig <file>: a single-context, flattened (credentials inlined)
 # kubeconfig for KUBE_CONTEXT, created mode 600 from the start.
+# The run directory is private and fresh; noclobber (set -C) still refuses
+# to write through anything already at the path.
 pin_kubeconfig() {
-  rm -f "$1"
-  (umask 077 && kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" >"$1") ||
+  (umask 077 && set -C && kubectl config view --minify --flatten --context "${KUBE_CONTEXT}" >"$1") ||
     fail "could not write a kubeconfig for context ${KUBE_CONTEXT}"
   PINNED_KUBECONFIG="$1"
 }
@@ -808,7 +827,7 @@ generate_report() {
 # environment from backing a published table.
 environment_problems() {
   [[ -s "$1" ]] || {
-    echo "no $1 (the preflight writes it; --report-only needs the run's out-dir)"
+    echo "no $1 (the preflight writes it; --report-only needs the earlier run's run.XXXXXX directory)"
     return
   }
   local controller criu mode
@@ -1008,33 +1027,54 @@ run_self_test() {
   st_root="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark-selftest.XXXXXX")"
   # shellcheck disable=SC2064 # expand now: the self-test's own directory
   trap "rm -rf '${st_root}'" EXIT
-  local got
+  local got rd_fns
+  rd_fns="$(declare -f log fail check_private_dir resolve_out_dir use_existing_run_dir)"
+  # Default: a run directory inside a fresh mktemp -d base, both mode 700.
   # shellcheck disable=SC2030,SC2031
   got="$(OUT_DIR="" && TMPDIR="${st_root}" && resolve_out_dir 2>/dev/null && echo "${OUT_DIR}")"
-  [[ "${got}" == "${st_root}"/pm-benchmark.* && -d "${got}" && -n "$(find "${got}" -maxdepth 0 -perm 0700)" ]] ||
-    fail "self-test: default out-dir '${got}' is not a fresh private mktemp directory"
+  [[ "${got}" == "${st_root}"/pm-benchmark.*/run.* && -n "$(find "${got}" "${got%/*}" -maxdepth 0 -perm 0700 | sed -n 2p)" ]] ||
+    fail "self-test: default run directory '${got}' is not a private mktemp directory in a private base"
+  # A missing --out-dir is created mode 700 (one level, no -p); each run gets
+  # its own fresh run directory, even when the base already has entries.
+  local first second
   # shellcheck disable=SC2030,SC2031
-  got="$(OUT_DIR="${st_root}/new/out" && resolve_out_dir && echo ok)"
-  [[ "${got}" == ok && -n "$(find "${st_root}/new/out" -maxdepth 0 -perm 0700)" ]] || fail "self-test: new --out-dir not created mode 700"
-  ln -s "${st_root}/new/out" "${st_root}/link"
-  st_expect_fail "a symlinked --out-dir" env OUT_DIR="${st_root}/link" bash -c "$(declare -f log fail resolve_out_dir); resolve_out_dir"
+  first="$(OUT_DIR="${st_root}/out" && resolve_out_dir 2>/dev/null && echo "${OUT_DIR}")"
+  : >"${st_root}/out/kubeconfig"
+  # shellcheck disable=SC2030,SC2031
+  second="$(OUT_DIR="${st_root}/out" && resolve_out_dir 2>/dev/null && echo "${OUT_DIR}")"
+  [[ -n "$(find "${st_root}/out" -maxdepth 0 -perm 0700)" && "${first}" == "${st_root}/out/run."* &&
+    "${second}" == "${st_root}/out/run."* && "${first}" != "${second}" && -d "${second}" ]] ||
+    fail "self-test: --out-dir runs: '${first}' '${second}'"
+  st_expect_fail "an --out-dir whose parent is missing" env OUT_DIR="${st_root}/no/such" bash -c "${rd_fns}; resolve_out_dir"
+  ln -s "${st_root}/out" "${st_root}/link"
+  st_expect_fail "a symlinked --out-dir" env OUT_DIR="${st_root}/link" bash -c "${rd_fns}; resolve_out_dir"
   mkdir -p "${st_root}/open" && chmod 777 "${st_root}/open"
-  st_expect_fail "a world-writable --out-dir" env OUT_DIR="${st_root}/open" bash -c "$(declare -f log fail resolve_out_dir); resolve_out_dir"
+  st_expect_fail "a world-writable --out-dir" env OUT_DIR="${st_root}/open" bash -c "${rd_fns}; resolve_out_dir"
+  st_expect_fail "a world-writable --report-only directory" env OUT_DIR="${st_root}/open" bash -c "${rd_fns}; use_existing_run_dir"
+  st_expect_fail "--report-only without --out-dir" env OUT_DIR="" bash -c "${rd_fns}; use_existing_run_dir"
   if [[ -O /etc ]]; then warn "running as the owner of /etc: skipping the foreign --out-dir check"; else
-    st_expect_fail "an --out-dir owned by someone else" env OUT_DIR=/etc bash -c "$(declare -f log fail resolve_out_dir); resolve_out_dir"
+    st_expect_fail "an --out-dir owned by someone else" env OUT_DIR=/etc bash -c "${rd_fns}; resolve_out_dir"
   fi
-  st_ok "output directory: fresh private default, owner and permission checks"
+  st_ok "output directory: fresh private run directory per run, owner, symlink and permission checks"
   # A stub kubectl that writes credentials: the file must be 600 at once and
   # gone after cleanup.
   mkdir -p "${st_root}/stub"
   printf '#!/bin/sh\necho "users: [{name: u, user: {token: secret}}]"\n' >"${st_root}/stub/kubectl"
   chmod +x "${st_root}/stub/kubectl"
-  local kc="${st_root}/new/out/kubeconfig"
+  local kc="${second}/kubeconfig"
   # shellcheck disable=SC2030,SC2031
   got="$(PATH="${st_root}/stub:${PATH}" KUBE_CONTEXT=c bash -c "umask 022; $(declare -f log fail warn stop_bg cleanup pin_kubeconfig)
     pin_kubeconfig '${kc}'; find '${kc}' -perm 0600; grep -c secret '${kc}'; cleanup; [ -e '${kc}' ] && echo left || echo gone")"
   [[ "${got}" == "${kc}"$'\n1\ngone' ]] || fail "self-test: pinned kubeconfig: ${got}"
-  st_ok "pinned kubeconfig: created mode 600 under a permissive umask, deleted by the cleanup trap"
+  # Never written through something already at the path.
+  ln -s "${st_root}/target" "${second}/kubeconfig"
+  # shellcheck disable=SC2030,SC2031
+  if PATH="${st_root}/stub:${PATH}" KUBE_CONTEXT=c bash -c "$(declare -f log fail pin_kubeconfig); pin_kubeconfig '${kc}'" >/dev/null 2>&1 ||
+    [[ -e "${st_root}/target" ]]; then
+    fail "self-test: pin_kubeconfig wrote through a planted symlink"
+  fi
+  rm -f "${second}/kubeconfig"
+  st_ok "pinned kubeconfig: created mode 600 under a permissive umask, never through a planted path, deleted by the cleanup trap"
 
   # 5. Report generation against fixture runs, then the publish checks.
   OUT_DIR="${st_root}/run"
@@ -1133,10 +1173,7 @@ main() {
     run_self_test
     return
   fi
-  if [[ "${MODE}" == report && -z "${OUT_DIR}" ]]; then
-    fail "--report-only needs --out-dir (the directory of an earlier run)"
-  fi
-  resolve_out_dir
+  if [[ "${MODE}" == report ]]; then use_existing_run_dir; else resolve_out_dir; fi
   LEDGER="${OUT_DIR}/ledger.tsv"
   if [[ "${MODE}" == report ]]; then
     ensure_pmprofiler
