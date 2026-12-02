@@ -56,13 +56,20 @@
 >   cap on `checkpoint.tar` (shared with unpack via `contract.MaxCheckpointTarBytes`).
 >   `checkpoint.tar` is validated and unpacked as directories and regular files
 >   only (rejecting `..` traversal, absolute paths, symlinks, hardlinks, device
->   nodes, FIFOs and GNU/PAX sparse entries) with explicit caps of 4096 entries
->   and 8 GiB total payload bytes checked before writing. `rootfs-diff.tar` is
->   applied into the mounted containerd snapshot through containerd's
->   `archive.Apply` with a counting reader capping decompressed bytes at 8 GiB
->   and an `archive.WithFilter` capping entries at 100,000 and rejecting block
->   and character device entries and sparse entries. Any violation fails the
->   restore closed with `ArchiveRejected` so the replacement cold-starts.
+>   nodes, FIFOs and GNU/PAX sparse entries) with explicit caps of 4096 entries,
+>   8 GiB total payload bytes, 4096-byte entry and link names, and 1 MiB of
+>   header metadata (names, link names and PAX records, summed over entries),
+>   checked before writing. `rootfs-diff.tar` is applied into the mounted
+>   containerd snapshot through containerd's `archive.Apply` with a counting
+>   reader capping decompressed bytes at 8 GiB and an `archive.WithFilter`
+>   capping entries at 100,000, entry and link names at 4096 bytes and header
+>   metadata at 64 MiB (following what `archive.Apply` keeps: a directory's name
+>   counts twice, each PAX record 128 bytes more, extended attributes twice),
+>   and rejecting block and character device entries and sparse entries. The
+>   `rootfs-diff.tar` limits are checked only at restore: a checkpoint whose
+>   `rootfs-diff.tar` exceeds them is still uploaded, and its restore is
+>   refused. Any violation fails the restore closed with `ArchiveRejected` so
+>   the replacement cold-starts.
 > - **Node posture (`R4`):** the node agent puts its `criu` wrapper on
 >   containerd's `PATH` only once the running containerd has no known unsafe
 >   restore path (restore through `CreateContainer`,
@@ -207,7 +214,23 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      restarts, and eviction waits out the termination grace period since `SIGTERM`
      is not delivered to a paused task. If a kubelet checkpoint times out,
      `CheckpointTimedOut` is recorded and the source is not thawed—it stays frozen until
-     eviction (C9). On any failure or cancel path, the agent thaws
+     eviction (C9). The kubelet can still write the tar after the call timed
+     out, so the agent records each kubelet checkpoint request in
+     `/var/lib/pod-migrate/checkpoint-requests/` before sending it, and keeps
+     the record when the call timed out, got no usable reply, or failed in the
+     runtime (a 5xx, which can leave a partial tar). At startup and
+     every 5 minutes it removes the tar such a request left: a file directly in
+     `/var/lib/kubelet/checkpoints` whose name matches the record's pod,
+     namespace, container and start time (within 10 s), once the request is
+     more than 210 s old (the 150 s client timeout plus a minute) and the tar
+     hasn't changed for a minute. It then drops the record, and drops a record
+     whose tar never appears after an hour. It never removes a tar it handed to
+     an upload that is still running. Other users of the kubelet checkpoint API
+     share that directory, and their tars match no record, with one exception:
+     the kubelet joins namespace and container with a dash, so another
+     container whose names join the same way, checkpointed within those 10 s,
+     matches too. A tar that fails validation is removed at once, again only if
+     it is directly in that directory. On any failure or cancel path, the agent thaws
      (unfreezes) the source container task via containerd using a fresh bounded
      context before reporting terminal `Failed` or `Cancelled`. If thawing
      succeeds, it clears `SourceFrozen` so the workload continues serving. If thawing
@@ -629,6 +652,7 @@ When `pod-migrate-agent` starts on a node, it applies the following modification
 | **CRIU System Wrapper**                | `/usr/local/sbin/criu`                                                                     | Executable wrapper script that launches CRIU via the bundled dynamic linker. On COS it is `/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu`, behind the bind mount below. Deleted where containerd is unsafe or can't be checked (R4).    |
 | **`/usr/local` bind mount (COS only)** | `/usr/local`                                                                               | `/home/kubernetes/bin/pod-migrate/usr-local` bind-mounted over COS's empty, read-only `/usr/local`, until the node reboots (see [Node images](#node-images)).                                                                                  |
 | **Runc Configuration**                 | `/etc/criu/runc.conf`                                                                      | CRIU global configuration specifying `tcp-close`, `skip-in-flight`, `file-validation buildid`, and `file-locks`.                                                                                                                               |
+| **Checkpoint Request Records**         | `/var/lib/pod-migrate/checkpoint-requests/`                                                | One small JSON file per kubelet checkpoint request that timed out, got no usable reply, or failed in the runtime, so the agent can remove the tar the kubelet writes for it later. Each goes with its tar, or after an hour. If the agent is removed from the node first (uninstall, or the opt-in label removed), the records stay, and so does any tar they would have removed from `/var/lib/kubelet/checkpoints`. |
 | **Node Annotations**                   | Kubernetes `Node` metadata                                                                 | Annotated with `pod-migrate.io/criu-ready` (`true` or `false`) and `pod-migrate.io/criu-version`. Stale reason/remediation annotations are cleared on promotion.                                                                               |
 | **Node Placement Facts**               | Kubernetes `Node` metadata                                                                 | Labelled with `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` placement labels, and annotated with `pod-migrate.io/criu-node-facts` and `pod-migrate.io/criu-node-cpu-features` (see [Restore placement](#restore-placement)). |
 | **Socket Watching**                    | `/run/containerd/containerd.sock`                                                          | Monitored for inode changes to detect containerd daemon restarts and check the node again, ready or not, containerd's restore paths first (C10 R4).                                                                                            |
@@ -983,7 +1007,7 @@ agent's log does. The reasons:
 | `ArchiveSignatureInvalid`      | `manifest.json` is malformed, unsigned (for example written by an agent from before archive signing), signed with a key the agent doesn't hold, or its signature doesn't match. |
 | `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                    |
 | `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
-| `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte or entry limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
+| `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte, entry, name-length or header-metadata limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. The `rootfs-diff.tar` limits are checked only here, at restore, not when the checkpoint is taken. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
 | `NodePostureUnsafe`            | The node's containerd has a known unsafe restore path, or wasn't confirmed safe with CRIU installed within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.          |
 | `RestoreFailed`                | Any other failure.                                                                                                                                                              |
 
@@ -1479,7 +1503,10 @@ so remove it last:
 2. Wait until no migration from the node is in progress, that is, no
    `PodMigrationJob` whose source pod was on the node (`ORIGIN`) is still
    `Pending`, `Snapshotting`, `Evicting` or `Restoring`, and give the agent
-   5 minutes, one sweep, to remove anything that a deletion missed:
+   5 minutes, one sweep, to remove anything that a deletion missed (10
+   minutes, two sweeps, if a checkpoint on the node timed out: the agent
+   removes the tar the kubelet writes for it only once the request is more
+   than 210 s old and the tar hasn't changed for a minute):
 
    ```bash
    kubectl get podmigrationjobs -A \
