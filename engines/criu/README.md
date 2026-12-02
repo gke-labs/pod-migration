@@ -1466,7 +1466,10 @@ so remove it last:
 2. Wait until no migration from the node is in progress, that is, no
    `PodMigrationJob` whose source pod was on the node (`ORIGIN`) is still
    `Pending`, `Snapshotting`, `Evicting` or `Restoring`, and give the agent
-   5 minutes, one sweep, to remove anything that a deletion missed:
+   5 minutes, one sweep, to remove anything that a deletion missed (10
+   minutes, two sweeps, if a checkpoint on the node timed out: the agent
+   removes the tar the kubelet writes for it only once the request is more
+   than 210 s old and the tar hasn't changed for a minute):
 
    ```bash
    kubectl get podmigrationjobs -A \
