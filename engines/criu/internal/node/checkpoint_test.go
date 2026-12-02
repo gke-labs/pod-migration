@@ -31,6 +31,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
@@ -1032,5 +1033,25 @@ func TestCheckpointTar_KeptNamesDoNotHoldExtendedHeaders(t *testing.T) {
 	}
 	if held > 4<<20 {
 		t.Fatalf("the returned entry names hold %d bytes, want well under the %d MiB of extended headers they came from", held, n)
+	}
+}
+
+// truncate cuts at a rune boundary, so a quoted name never ends in half a
+// character.
+func TestTruncateKeepsUTF8(t *testing.T) {
+	if got := truncate("abcdef", 4); got != "abcd…" {
+		t.Errorf("truncate(abcdef, 4) = %q, want %q", got, "abcd…")
+	}
+	if got := truncate("abc", 4); got != "abc" {
+		t.Errorf("truncate(abc, 4) = %q, want %q", got, "abc")
+	}
+	if got := truncate("aéb", 2); got != "a…" { // é is two bytes
+		t.Errorf("truncate(aéb, 2) = %q, want %q", got, "a…")
+	}
+	s := strings.Repeat("名", 30) // three bytes each
+	for n := 0; n <= len(s); n++ {
+		if got := truncate(s, n); !utf8.ValidString(got) {
+			t.Fatalf("truncate(_, %d) = %q, not valid UTF-8", n, got)
+		}
 	}
 }

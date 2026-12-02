@@ -60,9 +60,9 @@
 >   containerd snapshot through containerd's `archive.Apply` with a counting
 >   reader capping decompressed bytes at 8 GiB and an `archive.WithFilter`
 >   capping entries at 100,000, entry and link names at 4096 bytes and header
->   metadata at 64 MiB (where each PAX record also counts 128 bytes, for the
->   map entry `archive.Apply` keeps, and extended attributes count twice), and
->   rejecting block and character device entries and sparse entries. The
+>   metadata at 64 MiB (following what `archive.Apply` keeps: a directory's name
+>   counts twice, each PAX record 128 bytes more, extended attributes twice),
+>   and rejecting block and character device entries and sparse entries. The
 >   `rootfs-diff.tar` limits are checked only at restore: a checkpoint whose
 >   `rootfs-diff.tar` exceeds them is still uploaded, and its restore is
 >   refused. Any violation fails the restore closed with `ArchiveRejected` so
@@ -186,7 +186,23 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      restarts, and eviction waits out the termination grace period since `SIGTERM`
      is not delivered to a paused task. If a kubelet checkpoint times out,
      `CheckpointTimedOut` is recorded and the source is not thawed—it stays frozen until
-     eviction (C9). On any failure or cancel path, the agent thaws
+     eviction (C9). The kubelet can still write the tar after the call timed
+     out, so the agent records each kubelet checkpoint request in
+     `/var/lib/pod-migrate/checkpoint-requests/` before sending it, and keeps
+     the record when the call timed out, got no usable reply, or failed in the
+     runtime (a 5xx, which can leave a partial tar). At startup and
+     every 5 minutes it removes the tar such a request left: a file directly in
+     `/var/lib/kubelet/checkpoints` whose name matches the record's pod,
+     namespace, container and start time (within 10 s), once the request is
+     more than 210 s old (the 150 s client timeout plus a minute) and the tar
+     hasn't changed for a minute. It then drops the record, and drops a record
+     whose tar never appears after an hour. It never removes a tar it handed to
+     an upload that is still running. Other users of the kubelet checkpoint API
+     share that directory, and their tars match no record, with one exception:
+     the kubelet joins namespace and container with a dash, so another
+     container whose names join the same way, checkpointed within those 10 s,
+     matches too. A tar that fails validation is removed at once, again only if
+     it is directly in that directory. On any failure or cancel path, the agent thaws
      (unfreezes) the source container task via containerd using a fresh bounded
      context before reporting terminal `Failed` or `Cancelled`. If thawing
      succeeds, it clears `SourceFrozen` so the workload continues serving. If thawing
@@ -517,6 +533,7 @@ When `pod-migrate-agent` starts on a node, it applies the following modification
 | **CRIU System Wrapper**                | `/usr/local/sbin/criu`                                                                     | Executable wrapper script that launches CRIU via the bundled dynamic linker. On COS it is `/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu`, seen at `/usr/local/sbin/criu` through the bind mount below.                                 |
 | **`/usr/local` bind mount (COS only)** | `/usr/local`                                                                               | `/home/kubernetes/bin/pod-migrate/usr-local` bind-mounted over COS's empty, read-only `/usr/local`, until the node reboots (see [Node images](#node-images)).                                                                                  |
 | **Runc Configuration**                 | `/etc/criu/runc.conf`                                                                      | CRIU global configuration specifying `tcp-close`, `skip-in-flight`, `file-validation buildid`, and `file-locks`.                                                                                                                               |
+| **Checkpoint Request Records**         | `/var/lib/pod-migrate/checkpoint-requests/`                                                | One small JSON file per kubelet checkpoint request that timed out, got no usable reply, or failed in the runtime, so the agent can remove the tar the kubelet writes for it later. Each goes with its tar, or after an hour. If the agent is removed from the node first (uninstall, or the opt-in label removed), the records stay, and so does any tar they would have removed from `/var/lib/kubelet/checkpoints`. |
 | **Node Annotations**                   | Kubernetes `Node` metadata                                                                 | Annotated with `pod-migrate.io/criu-ready` (`true` or `false`) and `pod-migrate.io/criu-version`. Stale reason/remediation annotations are cleared on promotion.                                                                               |
 | **Node Placement Facts**               | Kubernetes `Node` metadata                                                                 | Labelled with `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` placement labels, and annotated with `pod-migrate.io/criu-node-facts` and `pod-migrate.io/criu-node-cpu-features` (see [Restore placement](#restore-placement)). |
 | **Socket Watching**                    | `/run/containerd/containerd.sock`                                                          | Monitored for inode changes to detect containerd daemon restarts and re-probe readiness.                                                                                                                                                       |

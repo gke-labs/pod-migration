@@ -52,6 +52,16 @@ type Node struct {
 	SocketPath    string
 	SweepInterval time.Duration // default 5m
 	Inspector     *ContainerdReadinessInspector
+	// CheckpointRequestsDir holds records of kubelet checkpoint requests whose
+	// tar the agent may still have to remove (see SweepCheckpointTars). Empty
+	// turns the records off; NewNode sets defaultCheckpointRequestsDir.
+	CheckpointRequestsDir string
+
+	// checkpointTarsInUse holds the tars PSEngineCheckpoint handed to the
+	// pipeline in this process; SweepCheckpointTars leaves them alone until
+	// they are gone. Guarded by checkpointTarsMu.
+	checkpointTarsMu    sync.Mutex
+	checkpointTarsInUse map[string]struct{}
 
 	// annotateMu serializes Node annotation GET/PATCH calls so concurrent
 	// Bootstrap and DemoteNode writes never land out of order on the API server.
@@ -89,19 +99,25 @@ func NewNode(c client.Client, nodeName string) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("containerd client: %w", err)
 	}
-	r := newRestorer(cc)
-	n := &Node{
-		Client:       c,
-		NodeName:     nodeName,
-		Kubelet:      newKubeletCheckpoint(),
-		Restorer:     r,
-		SocketPath:   "/run/containerd/containerd.sock",
-		statSocketFn: getSocketInode,
-		execHostFn:   r.execHost,
-		Inspector:    NewDefaultContainerdInspector(r.execHost),
-	}
+	n := newNode(c, nodeName, newRestorer(cc))
 	n.useLayout(detectCRIULayout(hostRootDir))
 	return n, nil
+}
+
+// newNode is the Node NewNode returns, with its production defaults, before
+// the CRIU layout is detected.
+func newNode(c client.Client, nodeName string, r *restorer) *Node {
+	return &Node{
+		Client:                c,
+		NodeName:              nodeName,
+		Kubelet:               newKubeletCheckpoint(),
+		Restorer:              r,
+		SocketPath:            "/run/containerd/containerd.sock",
+		CheckpointRequestsDir: defaultCheckpointRequestsDir,
+		statSocketFn:          getSocketInode,
+		execHostFn:            r.execHost,
+		Inspector:             NewDefaultContainerdInspector(r.execHost),
+	}
 }
 
 // useLayout installs CRIU in layout l and has the kernel check and the
@@ -624,7 +640,8 @@ func (n *Node) retryContainerdReadiness(ctx context.Context, ino uint64) (bool, 
 }
 
 // RunProbeLoop runs periodic readiness probes while ctx is active.
-// Orphan restore sweeps run on their own longer interval (default 5m).
+// Orphan restore and checkpoint tar sweeps run on their own longer interval
+// (default 5m).
 func (n *Node) RunProbeLoop(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -643,10 +660,18 @@ func (n *Node) RunProbeLoop(ctx context.Context, interval time.Duration) {
 				logf.FromContext(ctx).Error(err, "readiness re-probe failed", "node", n.NodeName)
 			}
 		case <-sweepTicker.C:
-			if err := n.SweepOrphanRestores(ctx); err != nil {
-				logf.FromContext(ctx).Error(err, "periodic orphan restore sweep failed", "node", n.NodeName)
-			}
+			n.periodicSweeps(ctx)
 		}
+	}
+}
+
+// periodicSweeps runs the sweeps RunProbeLoop repeats, logging their errors.
+func (n *Node) periodicSweeps(ctx context.Context) {
+	if err := n.SweepOrphanRestores(ctx); err != nil {
+		logf.FromContext(ctx).Error(err, "periodic orphan restore sweep failed", "node", n.NodeName)
+	}
+	if err := n.SweepCheckpointTars(ctx); err != nil {
+		logf.FromContext(ctx).Error(err, "periodic checkpoint tar sweep failed", "node", n.NodeName)
 	}
 }
 

@@ -2720,6 +2720,12 @@ func TestRootfsDiffHeaderMetaBytes(t *testing.T) {
 	if got, want := rootfsDiffHeaderMetaBytes(hdr), int64(30+2*128); got != want {
 		t.Fatalf("rootfsDiffHeaderMetaBytes = %d, want %d", got, want)
 	}
+	// A directory's name is kept twice: in its header and in archive.Apply's
+	// list of paths.
+	dir := &tar.Header{Typeflag: tar.TypeDir, Name: "app/data"}
+	if got, want := rootfsDiffHeaderMetaBytes(dir), int64(2*8); got != want {
+		t.Fatalf("rootfsDiffHeaderMetaBytes(directory) = %d, want %d", got, want)
+	}
 }
 
 // detachTarHeader leaves no string in the header pointing into the buffer it

@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
@@ -44,6 +45,20 @@ type kubeletCheckpoint struct {
 	TokenPath string // default /var/run/secrets/kubernetes.io/serviceaccount/token
 	Endpoint  string // default https://localhost:10250
 	Client    *http.Client
+	// CheckpointDir is where the kubelet writes checkpoint tars; the agent
+	// mounts it at the same path. Empty means kubeletCheckpointsDir.
+	CheckpointDir string
+}
+
+// kubeletCheckpointsDir is the kubelet's default checkpoints directory, which
+// the agent's DaemonSet mounts at the same path.
+const kubeletCheckpointsDir = "/var/lib/kubelet/checkpoints"
+
+func (k *kubeletCheckpoint) checkpointDir() string {
+	if k == nil || k.CheckpointDir == "" {
+		return kubeletCheckpointsDir
+	}
+	return filepath.Clean(k.CheckpointDir)
 }
 
 // kubeletCheckpointTimeout outlasts the kubelet's own deadline on the CRI
@@ -57,8 +72,9 @@ const kubeletCheckpointTimeout = 150 * time.Second
 
 func newKubeletCheckpoint() *kubeletCheckpoint {
 	return &kubeletCheckpoint{
-		TokenPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
-		Endpoint:  "https://localhost:10250",
+		TokenPath:     "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		Endpoint:      "https://localhost:10250",
+		CheckpointDir: kubeletCheckpointsDir,
 		Client: &http.Client{
 			Timeout: kubeletCheckpointTimeout,
 			// kubelet serves a self-signed serving cert; authn is the bearer
@@ -416,9 +432,14 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 	return entries, nil
 }
 
+// truncate shortens s to at most n bytes plus an ellipsis, cutting at a rune
+// boundary so the result stays valid UTF-8.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }

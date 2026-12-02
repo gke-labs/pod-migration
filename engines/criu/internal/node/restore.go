@@ -604,13 +604,17 @@ func (r *restorer) prepareRootfs(ctx context.Context, imageName, key, bundleDir,
 }
 
 // rootfsDiffHeaderMetaBytes is what an entry's header costs against the
-// rootfs-diff.tar header metadata budget. archive.Apply keeps each directory's
-// header until it has applied the whole archive, so this counts what such a
-// header holds: its header metadata, the copy of extended attributes that
-// Go's tar reader also keeps in Xattrs, and rootfsDiffMapEntryBytes for each
-// map entry.
+// rootfs-diff.tar header metadata budget. archive.Apply keeps a path for every
+// entry, and each directory's header, until it has applied the whole archive,
+// so this counts what they hold: the header metadata, a second copy of a
+// directory's name, the copy of extended attributes that Go's tar reader also
+// keeps in Xattrs, and rootfsDiffMapEntryBytes for each map entry.
 func rootfsDiffHeaderMetaBytes(hdr *tar.Header) int64 {
 	n := tarHeaderMetaBytes(hdr)
+	if hdr.Typeflag == tar.TypeDir {
+		// Kept in the directory's header and in archive.Apply's list of paths.
+		n += int64(len(hdr.Name))
+	}
 	for k, v := range hdr.Xattrs { //nolint:staticcheck // the tar reader still fills Xattrs
 		n += int64(len(k)) + int64(len(v))
 	}

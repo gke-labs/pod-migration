@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -38,10 +39,18 @@ import (
 )
 
 // PSEngineCheckpoint drives the kubelet ContainerCheckpoint API and validates
-// the resulting tar, removing it when it fails validation.
+// the resulting tar, removing it when it fails validation. The request is
+// recorded first, so a tar the kubelet writes after the call timed out is
+// removed later by SweepCheckpointTars.
 func (r *Node) PSEngineCheckpoint(ctx context.Context, ns, pod, container string) (string, error) {
 	preIno, _ := r.statCurrentSocket()
+	record := r.recordCheckpointRequest(ctx, checkpointRequest{Namespace: ns, Pod: pod, Container: container, Started: time.Now()})
 	res, err := r.Kubelet.checkpoint(ctx, ns, pod, container)
+	if record != "" && !checkpointMayLeaveTar(res, err) {
+		if rmErr := os.Remove(record); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			logf.FromContext(ctx).Error(rmErr, "failed to remove kubelet checkpoint request record", "path", record)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, ErrContainerdCachedCRIU) {
 			if preIno == 0 {
@@ -54,15 +63,26 @@ func (r *Node) PSEngineCheckpoint(ctx context.Context, ns, pod, container string
 		return "", err
 	}
 	if err := validateCheckpointTarFile(res.TarPath); err != nil {
-		// The caller removes only a path it gets back, so remove the
-		// kubelet's tar here. A failed removal is logged; the validation
-		// error is what the caller acts on.
-		if rmErr := os.Remove(res.TarPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			logf.FromContext(ctx).Error(rmErr, "failed to remove rejected checkpoint tar", "path", res.TarPath)
-		}
+		r.removeRejectedCheckpointTar(ctx, res.TarPath)
 		return "", fmt.Errorf("tar invalid: %w", err)
 	}
+	r.markCheckpointTarInUse(res.TarPath)
 	return res.TarPath, nil
+}
+
+// removeRejectedCheckpointTar removes a checkpoint tar that failed validation:
+// the caller removes only a path it gets back. Only a file directly in the
+// kubelet checkpoints directory is removed. A failed removal is logged; the
+// validation error is what the caller acts on.
+func (r *Node) removeRejectedCheckpointTar(ctx context.Context, tarPath string) {
+	log := logf.FromContext(ctx)
+	if dir := r.Kubelet.checkpointDir(); filepath.Dir(filepath.Clean(tarPath)) != dir {
+		log.Info("not removing rejected checkpoint tar outside the kubelet checkpoints directory", "path", tarPath, "dir", dir)
+		return
+	}
+	if err := os.Remove(tarPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Error(err, "failed to remove rejected checkpoint tar", "path", tarPath)
+	}
 }
 
 // PSEngineSourceInfo captures the source container's OCI runtime spec and
