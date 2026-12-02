@@ -318,7 +318,12 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      (`system:serviceaccount:pod-migration-criu-system:pod-migrate-agent`):
      an install with another namespace or service account name must change
      it in the policy too, or the agent's own write is denied.
-   - **Pod immutability (`pod-migrate-psengine-pod-immutability`):** A second
+     A pod binding copies its annotations onto the pod without a pod
+     update, so another policy, `pod-migrate-psengine-restore-status-on-bind`,
+     denies a Binding (`pods/binding` or the older `bindings` resource) that
+     carries either annotation, for everyone: the agent never creates a
+     Binding. Its binding has the same `Audit` override.
+   - **Pod immutability (`pod-migrate-psengine-pod-immutability`):** Another
      `ValidatingAdmissionPolicy` in `deploy/deploy.yaml` denies in-place
      container or init container image changes and new ephemeral containers
      (`pods/ephemeralcontainers`) on running pods in
