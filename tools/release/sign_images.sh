@@ -20,7 +20,7 @@
 # Usage:
 #   tools/release/sign_images.sh --mode sign --digests-file <file> [--bundle-dir <dir>] [--dry-run]
 #   tools/release/sign_images.sh --mode verify --digests-file <file> \
-#     --cert-identity-regexp <regex> --cert-oidc-issuer <issuer> [--bundle-dir <dir>] [--dry-run]
+#     --cert-identity-regexp <regex> --cert-oidc-issuer <issuer> [--dry-run]
 
 set -euo pipefail
 
@@ -42,9 +42,11 @@ CANONICAL_IMAGES=(
   "${CRIU_HOLDER_IMAGE_NAME}"
 )
 
-# Strict immutable digest reference: <registry>/<path>/<image>@sha256:<64-hex>
-# Allows an optional numeric port on the registry host, but rejects mutable tags.
-DIGEST_REF_REGEX='^[^[:space:]/:@]+(:[0-9]+)?(/[^[:space:]:@]+)+@sha256:[0-9a-fA-F]{64}$'
+EXPECTED_REGISTRY="${REGISTRY%/}"
+
+# Strict OCI immutable digest reference (lowercase sha256 hex only):
+# <registry>[:<port>]/<path>/<image>@sha256:<64-lowercase-hex>
+DIGEST_REF_REGEX='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$'
 
 usage() {
   local code="${1:-0}"
@@ -59,7 +61,7 @@ Options:
   --digests-file <file>            File containing immutable image digest refs (required)
   --cert-identity-regexp <regex>   Expected OIDC certificate identity regexp (required in verify mode)
   --cert-oidc-issuer <issuer>      Expected OIDC certificate issuer URL (required in verify mode)
-  --bundle-dir <dir>               Optional directory to write/read per-image Sigstore bundle files
+  --bundle-dir <dir>               Optional directory to write per-image Sigstore bundle files (sign mode only; requires Cosign >= v3.0.3)
   --dry-run                        Validate inputs and print exact cosign commands without executing
   -h, --help                       Show this help message
 EOF
@@ -74,37 +76,49 @@ die() {
 require_value() {
   local flag="$1"
   local remaining="$2"
-  if [[ "${remaining}" -lt 2 ]]; then
-    die "option ${flag} requires a value"
+  local value="${3:-}"
+  if [[ "${remaining}" -lt 2 || -z "${value}" || "${value}" == -* ]]; then
+    die "option ${flag} requires a non-empty value"
   fi
+}
+
+format_cmd() {
+  local out="" arg
+  for arg in "$@"; do
+    out+="$(printf '%q' "${arg}") "
+  done
+  printf '%s' "${out% }"
 }
 
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --mode)
-        require_value "$1" "$#"
+        require_value "$1" "$#" "${2:-}"
         MODE="$2"
         shift 2
         ;;
       --digests-file)
-        require_value "$1" "$#"
+        require_value "$1" "$#" "${2:-}"
         DIGESTS_FILE="$2"
         shift 2
         ;;
       --cert-identity-regexp)
-        require_value "$1" "$#"
+        require_value "$1" "$#" "${2:-}"
         CERT_IDENTITY_REGEXP="$2"
         shift 2
         ;;
       --cert-oidc-issuer)
-        require_value "$1" "$#"
+        require_value "$1" "$#" "${2:-}"
         CERT_OIDC_ISSUER="$2"
         shift 2
         ;;
       --bundle-dir)
-        require_value "$1" "$#"
+        require_value "$1" "$#" "${2:-}"
         BUNDLE_DIR="$2"
+        if [[ "${BUNDLE_DIR}" != "/" ]]; then
+          BUNDLE_DIR="${BUNDLE_DIR%/}"
+        fi
         shift 2
         ;;
       --dry-run)
@@ -139,7 +153,19 @@ parse_args() {
     die "digests file not found or not readable: ${DIGESTS_FILE}"
   fi
 
+  if [[ "${MODE}" == "sign" ]]; then
+    if [[ -n "${CERT_IDENTITY_REGEXP}" ]]; then
+      die "--cert-identity-regexp is only supported in verify mode"
+    fi
+    if [[ -n "${CERT_OIDC_ISSUER}" ]]; then
+      die "--cert-oidc-issuer is only supported in verify mode"
+    fi
+  fi
+
   if [[ "${MODE}" == "verify" ]]; then
+    if [[ -n "${BUNDLE_DIR}" ]]; then
+      die "--bundle-dir is only supported in sign mode (cosign verify does not accept --bundle)"
+    fi
     if [[ -z "${CERT_IDENTITY_REGEXP}" ]]; then
       die "--cert-identity-regexp is required in verify mode"
     fi
@@ -152,9 +178,34 @@ parse_args() {
 VALIDATED_REFS=()
 VALIDATED_NAMES=()
 
+is_canonical_image() {
+  local candidate="$1"
+  local canonical
+  for canonical in "${CANONICAL_IMAGES[@]}"; do
+    if [[ "${candidate}" == "${canonical}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+has_seen_image() {
+  local target="$1"
+  local existing
+  for existing in "${VALIDATED_NAMES[@]+"${VALIDATED_NAMES[@]}"}"; do
+    if [[ "${existing}" == "${target}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 load_and_validate_digests() {
-  local raw_line line repo_path image_name
-  local -A seen_images=()
+  local raw_line line repo_path repo_prefix image_name
+
+  if [[ -z "${EXPECTED_REGISTRY}" || "${EXPECTED_REGISTRY}" =~ [[:space:]] ]]; then
+    die "invalid REGISTRY value from images.env: '${REGISTRY}'"
+  fi
 
   while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
     # Strip trailing CR and leading/trailing whitespace.
@@ -168,16 +219,25 @@ load_and_validate_digests() {
     fi
 
     if [[ ! "${line}" =~ ${DIGEST_REF_REGEX} ]]; then
-      die "invalid image reference '${line}': immutable '<registry>/<image>@sha256:<64-hex>' digest reference required"
+      die "invalid image reference '${line}': immutable '<registry>/<image>@sha256:<64-lowercase-hex>' digest reference required"
     fi
 
     repo_path="${line%%@sha256:*}"
     image_name="${repo_path##*/}"
+    repo_prefix="${repo_path%/*}"
 
-    if [[ -n "${seen_images[${image_name}]:-}" ]]; then
+    if ! is_canonical_image "${image_name}"; then
+      die "unexpected image '${line}': '${image_name}' is not one of the 4 canonical release images"
+    fi
+
+    if [[ "${repo_prefix}" != "${EXPECTED_REGISTRY}" ]]; then
+      die "unexpected registry in '${line}': expected '${EXPECTED_REGISTRY}/${image_name}@sha256:...'"
+    fi
+
+    if has_seen_image "${image_name}"; then
       die "duplicate image entry for '${image_name}' in ${DIGESTS_FILE}"
     fi
-    seen_images["${image_name}"]="${line}"
+
     VALIDATED_REFS+=("${line}")
     VALIDATED_NAMES+=("${image_name}")
   done < "${DIGESTS_FILE}"
@@ -189,7 +249,7 @@ load_and_validate_digests() {
   local missing=()
   local canonical
   for canonical in "${CANONICAL_IMAGES[@]}"; do
-    if [[ -z "${seen_images[${canonical}]:-}" ]]; then
+    if ! has_seen_image "${canonical}"; then
       missing+=("${canonical}")
     fi
   done
@@ -205,10 +265,17 @@ require_cosign() {
   fi
 }
 
+require_cosign_bundle_support() {
+  if ! cosign sign --help 2>&1 | grep -Eq '(^|[[:space:]])--bundle([=[:space:],]|$)'; then
+    die "installed cosign does not support 'cosign sign --bundle' (requires Cosign >= v3.0.3)"
+  fi
+}
+
 run_sign() {
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     require_cosign
     if [[ -n "${BUNDLE_DIR}" ]]; then
+      require_cosign_bundle_support
       mkdir -p "${BUNDLE_DIR}"
     fi
   fi
@@ -224,10 +291,10 @@ run_sign() {
       bundle_path="${BUNDLE_DIR}/${image_name}.sigstore.json"
       cmd+=(--bundle "${bundle_path}")
     fi
-    cmd+=("${ref}")
+    cmd+=(-- "${ref}")
 
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      echo "[DRY-RUN] ${cmd[*]}"
+      echo "[DRY-RUN] $(format_cmd "${cmd[@]}")"
     else
       echo "[SIGN] Signing ${ref}"
       "${cmd[@]}"
@@ -251,24 +318,19 @@ run_verify() {
     require_cosign
   fi
 
-  local i ref image_name bundle_path
+  local i ref
   local -a cmd
   for i in "${!VALIDATED_REFS[@]}"; do
     ref="${VALIDATED_REFS[${i}]}"
-    image_name="${VALIDATED_NAMES[${i}]}"
     cmd=(
       cosign verify
       --certificate-identity-regexp "${CERT_IDENTITY_REGEXP}"
       --certificate-oidc-issuer "${CERT_OIDC_ISSUER}"
+      -- "${ref}"
     )
-    if [[ -n "${BUNDLE_DIR}" ]]; then
-      bundle_path="${BUNDLE_DIR}/${image_name}.sigstore.json"
-      cmd+=(--bundle "${bundle_path}")
-    fi
-    cmd+=("${ref}")
 
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      echo "[DRY-RUN] ${cmd[*]}"
+      echo "[DRY-RUN] $(format_cmd "${cmd[@]}")"
     else
       echo "[VERIFY] Verifying ${ref}"
       "${cmd[@]}"

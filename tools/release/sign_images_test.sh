@@ -14,9 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Offline unit tests for tools/release/sign_images.sh using a stubbed cosign binary.
+# Offline unit tests for tools/release/sign_images.sh using a strict stubbed cosign binary.
 
 set -euo pipefail
+
+# Isolate from caller environment overrides so tests are hermetic.
+unset REGISTRY IMAGE_REGISTRY CONTROLLER_IMAGE_NAME CRIU_ENGINE_IMAGE_NAME CRIU_AGENT_IMAGE_NAME CRIU_HOLDER_IMAGE_NAME
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_SCRIPT="${SCRIPT_DIR}/sign_images.sh"
@@ -33,21 +36,93 @@ COSIGN_LOG="${TMP_TEST_DIR}/cosign.log"
 cat <<'EOF' > "${MOCK_BIN_DIR}/cosign"
 #!/usr/bin/env bash
 set -euo pipefail
-echo "cosign $*" >> "${COSIGN_LOG}"
+
+subcmd="${1:-}"
+shift || true
+
+if [[ "${subcmd}" == "sign" && "${1:-}" == "--help" ]]; then
+  echo "Usage: cosign sign [flags] <image>"
+  echo "  --yes              Skip confirmation prompts"
+  if [[ "${COSIGN_OLD_VERSION:-0}" != "1" ]]; then
+    echo "  --bundle string    Write Sigstore bundle to file"
+  fi
+  exit 0
+fi
+
+echo "cosign ${subcmd} $*" >> "${COSIGN_LOG}"
+
 if [[ "${COSIGN_FAIL_ON:-}" != "" && "$*" == *"${COSIGN_FAIL_ON}"* ]]; then
   echo "stub cosign failure for ${COSIGN_FAIL_ON}" >&2
   exit 1
 fi
-# If --bundle <path> is passed during sign, create a stub bundle file.
-if [[ "${1:-}" == "sign" ]]; then
-  prev=""
-  for arg in "$@"; do
-    if [[ "${prev}" == "--bundle" ]]; then
-      echo '{"mediaType":"application/vnd.dev.sigstore.bundle+json;version=0.1"}' > "${arg}"
+
+case "${subcmd}" in
+  sign)
+    bundle_path=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --yes)
+          shift
+          ;;
+        --bundle)
+          if [[ "${COSIGN_OLD_VERSION:-0}" == "1" ]]; then
+            echo "Error: unknown flag: --bundle" >&2
+            exit 1
+          fi
+          bundle_path="${2:-}"
+          shift 2
+          ;;
+        --)
+          shift
+          break
+          ;;
+        -*)
+          echo "Error: unknown flag: $1" >&2
+          exit 1
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    if [[ $# -ne 1 ]]; then
+      echo "Error: requires exactly 1 image argument, got $#" >&2
+      exit 1
     fi
-    prev="${arg}"
-  done
-fi
+    if [[ -n "${bundle_path}" ]]; then
+      echo '{"mediaType":"application/vnd.dev.sigstore.bundle+json;version=0.1"}' > "${bundle_path}"
+    fi
+    ;;
+  verify)
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --certificate-identity-regexp|--certificate-oidc-issuer)
+          shift 2
+          ;;
+        --)
+          shift
+          break
+          ;;
+        -*)
+          echo "Error: unknown flag: $1" >&2
+          exit 1
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    if [[ $# -ne 1 ]]; then
+      echo "Error: requires exactly 1 image argument, got $#" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Error: unknown subcommand: ${subcmd}" >&2
+    exit 1
+    ;;
+esac
+
 echo '{"status":"ok"}'
 EOF
 chmod +x "${MOCK_BIN_DIR}/cosign"
@@ -56,6 +131,7 @@ DIGEST_CTRL="sha256:111111111111111111111111111111111111111111111111111111111111
 DIGEST_ENG="sha256:2222222222222222222222222222222222222222222222222222222222222222"
 DIGEST_AGT="sha256:3333333333333333333333333333333333333333333333333333333333333333"
 DIGEST_HLD="sha256:4444444444444444444444444444444444444444444444444444444444444444"
+DIGEST_EXTRA="sha256:5555555555555555555555555555555555555555555555555555555555555555"
 
 VALID_DIGESTS="${TMP_TEST_DIR}/digests.txt"
 cat <<EOF > "${VALID_DIGESTS}"
@@ -67,19 +143,35 @@ ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
 ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
 EOF
 
+CERT_ID_REGEX='^https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v.*$'
+CERT_ISSUER='https://token.actions.githubusercontent.com'
+
 fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
 
+assert_fails_with() {
+  local expected_substr="$1"
+  local desc="$2"
+  shift 2
+  local output=""
+  if output="$("$@" 2>&1)"; then
+    fail "${desc}: expected non-zero exit, succeeded with: ${output}"
+  fi
+  if [[ "${output}" != *"${expected_substr}"* ]]; then
+    fail "${desc}: expected stderr containing '${expected_substr}', got: ${output}"
+  fi
+}
+
 # 1. --help exits 0
 "${TARGET_SCRIPT}" --help >/dev/null
 
-# 2. Sign mode signs all 4 immutable digests with cosign sign --yes
+# 2. Sign mode signs all 4 immutable digests with cosign sign --yes and trims trailing slash on --bundle-dir
 : > "${COSIGN_LOG}"
 BUNDLE_DIR="${TMP_TEST_DIR}/bundles"
 SIGN_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --bundle-dir "${BUNDLE_DIR}")"
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --bundle-dir "${BUNDLE_DIR}/")"
 
 [[ "${SIGN_OUT}" == *"[OK] Signed 4 release image digests."* ]] || fail "unexpected sign output: ${SIGN_OUT}"
 [[ "$(wc -l < "${COSIGN_LOG}")" -eq 4 ]] || fail "expected 4 cosign sign invocations, got: $(cat "${COSIGN_LOG}")"
@@ -90,7 +182,7 @@ for img in \
   "pod-migration-criu-agent@${DIGEST_AGT}" \
   "pod-migration-criu-holder@${DIGEST_HLD}"; do
   img_name="${img%%@*}"
-  expected="cosign sign --yes --bundle ${BUNDLE_DIR}/${img_name}.sigstore.json ghcr.io/gke-labs/${img}"
+  expected="cosign sign --yes --bundle ${BUNDLE_DIR}/${img_name}.sigstore.json -- ghcr.io/gke-labs/${img}"
   if ! grep -Fxq "${expected}" "${COSIGN_LOG}"; then
     fail "expected '${expected}' in cosign log, got: $(cat "${COSIGN_LOG}")"
   fi
@@ -99,30 +191,27 @@ for img in \
   fi
 done
 
-# 3. Dry-run mode validates inputs and prints exact signing commands without invoking cosign
+# 3. Sign dry-run mode validates inputs and prints exact signing commands without invoking cosign
 : > "${COSIGN_LOG}"
 DRY_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
   "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --dry-run)"
 
 if [[ -s "${COSIGN_LOG}" ]]; then
-  fail "expected no cosign invocations in dry-run mode, got: $(cat "${COSIGN_LOG}")"
+  fail "expected no cosign invocations in sign dry-run mode, got: $(cat "${COSIGN_LOG}")"
 fi
 for img in \
   "pod-migration-controller@${DIGEST_CTRL}" \
   "pod-migration-criu-engine@${DIGEST_ENG}" \
   "pod-migration-criu-agent@${DIGEST_AGT}" \
   "pod-migration-criu-holder@${DIGEST_HLD}"; do
-  expected="[DRY-RUN] cosign sign --yes ghcr.io/gke-labs/${img}"
+  expected="[DRY-RUN] cosign sign --yes -- ghcr.io/gke-labs/${img}"
   if [[ "${DRY_OUT}" != *"${expected}"* ]]; then
-    fail "expected '${expected}' in dry-run output, got: ${DRY_OUT}"
+    fail "expected '${expected}' in sign dry-run output, got: ${DRY_OUT}"
   fi
 done
 
 # 4. Verify mode calls cosign verify with identity regexp and OIDC issuer for all 4 digests
 : > "${COSIGN_LOG}"
-CERT_ID_REGEX='^https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v.*$'
-CERT_ISSUER='https://token.actions.githubusercontent.com'
-
 VERIFY_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
   "${TARGET_SCRIPT}" --mode verify \
   --digests-file "${VALID_DIGESTS}" \
@@ -137,13 +226,38 @@ for img in \
   "pod-migration-criu-engine@${DIGEST_ENG}" \
   "pod-migration-criu-agent@${DIGEST_AGT}" \
   "pod-migration-criu-holder@${DIGEST_HLD}"; do
-  expected="cosign verify --certificate-identity-regexp ${CERT_ID_REGEX} --certificate-oidc-issuer ${CERT_ISSUER} ghcr.io/gke-labs/${img}"
+  expected="cosign verify --certificate-identity-regexp ${CERT_ID_REGEX} --certificate-oidc-issuer ${CERT_ISSUER} -- ghcr.io/gke-labs/${img}"
   if ! grep -Fxq "${expected}" "${COSIGN_LOG}"; then
     fail "expected '${expected}' in cosign log, got: $(cat "${COSIGN_LOG}")"
   fi
 done
 
-# 5. Reject mutable tag-only references
+# 4b. Verify dry-run prints paste-safe commands without invoking cosign
+: > "${COSIGN_LOG}"
+VERIFY_DRY_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify \
+  --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp "${CERT_ID_REGEX}" \
+  --cert-oidc-issuer "${CERT_ISSUER}" \
+  --dry-run)"
+if [[ -s "${COSIGN_LOG}" ]]; then
+  fail "expected no cosign invocations in verify dry-run mode, got: $(cat "${COSIGN_LOG}")"
+fi
+[[ "${VERIFY_DRY_OUT}" == *"[DRY-RUN] Validated 4 release image digests for verification."* ]] || fail "unexpected verify dry-run output: ${VERIFY_DRY_OUT}"
+
+# 4c. Custom REGISTRY override works when all 4 digests match that staging registry
+STAGING_DIGESTS="${TMP_TEST_DIR}/staging.txt"
+cat <<EOF > "${STAGING_DIGESTS}"
+us-docker.pkg.dev/staging-proj/repo/pod-migration-controller@${DIGEST_CTRL}
+us-docker.pkg.dev/staging-proj/repo/pod-migration-criu-engine@${DIGEST_ENG}
+us-docker.pkg.dev/staging-proj/repo/pod-migration-criu-agent@${DIGEST_AGT}
+us-docker.pkg.dev/staging-proj/repo/pod-migration-criu-holder@${DIGEST_HLD}
+EOF
+STAGING_OUT="$(REGISTRY="us-docker.pkg.dev/staging-proj/repo" PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${STAGING_DIGESTS}" --dry-run)"
+[[ "${STAGING_OUT}" == *"us-docker.pkg.dev/staging-proj/repo/pod-migration-controller@${DIGEST_CTRL}"* ]] || fail "expected staging registry dry-run to pass, got: ${STAGING_OUT}"
+
+# 5. Reject mutable tag-only reference (asserts invalid image reference error, not missing canonical)
 TAG_ONLY_DIGESTS="${TMP_TEST_DIR}/tag_only.txt"
 cat <<EOF > "${TAG_ONLY_DIGESTS}"
 ghcr.io/gke-labs/pod-migration-controller:v0.1.0-alpha
@@ -151,11 +265,22 @@ ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
 ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
 ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
 EOF
+assert_fails_with "invalid image reference" "tag-only reference" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${TAG_ONLY_DIGESTS}" --dry-run
 
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${TAG_ONLY_DIGESTS}" --dry-run >/dev/null 2>&1; then
-  fail "expected mutable tag-only reference to be rejected"
-fi
+# 5b. Reject tagged 5th entry beside 4 valid canonical entries (pins DIGEST_REF_REGEX independently)
+TAGGED_FIFTH="${TMP_TEST_DIR}/tagged_fifth.txt"
+cat <<EOF > "${TAGGED_FIFTH}"
+ghcr.io/gke-labs/pod-migration-controller@${DIGEST_CTRL}
+ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
+ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
+ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
+ghcr.io/gke-labs/pod-migration-controller:v0.1.0-alpha
+EOF
+assert_fails_with "invalid image reference" "tagged 5th entry beside 4 valid entries" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${TAGGED_FIFTH}" --dry-run
 
 # 6. Reject tag+digest reference (must be pure immutable digest ref)
 TAG_AND_DIGEST="${TMP_TEST_DIR}/tag_and_digest.txt"
@@ -165,11 +290,53 @@ ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
 ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
 ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
 EOF
+assert_fails_with "invalid image reference" "tag+digest reference" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${TAG_AND_DIGEST}" --dry-run
 
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${TAG_AND_DIGEST}" --dry-run >/dev/null 2>&1; then
-  fail "expected tag+digest reference to be rejected"
-fi
+# 6b. Reject extra 5th unrelated valid-digest image
+EXTRA_IMAGE="${TMP_TEST_DIR}/extra_image.txt"
+cat <<EOF > "${EXTRA_IMAGE}"
+ghcr.io/gke-labs/pod-migration-controller@${DIGEST_CTRL}
+ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
+ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
+ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
+docker.io/someoneelse/unrelated@${DIGEST_EXTRA}
+EOF
+assert_fails_with "not one of the 4 canonical release images" "extra 5th unrelated image" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${EXTRA_IMAGE}" --dry-run
+
+# 6c. Reject foreign registry even with all 4 canonical image names
+FOREIGN_REG="${TMP_TEST_DIR}/foreign_registry.txt"
+cat <<EOF > "${FOREIGN_REG}"
+docker.io/attacker/pod-migration-controller@${DIGEST_CTRL}
+docker.io/attacker/pod-migration-criu-engine@${DIGEST_ENG}
+docker.io/attacker/pod-migration-criu-agent@${DIGEST_AGT}
+docker.io/attacker/pod-migration-criu-holder@${DIGEST_HLD}
+EOF
+assert_fails_with "unexpected registry" "foreign registry" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${FOREIGN_REG}" --dry-run
+
+# 6d. Reject malformed digest refs (uppercase hex, short digest, trailing slash, double slash, leading dash)
+for bad_ref in \
+  "ghcr.io/gke-labs/pod-migration-controller@sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+  "ghcr.io/gke-labs/pod-migration-controller@sha256:111111111111111111111111111111111111111111111111111111111111111" \
+  "ghcr.io/gke-labs/pod-migration-controller/@${DIGEST_CTRL}" \
+  "ghcr.io/gke-labs//pod-migration-controller@${DIGEST_CTRL}" \
+  "-ghcr.io/gke-labs/pod-migration-controller@${DIGEST_CTRL}"; do
+  BAD_REF_FILE="${TMP_TEST_DIR}/bad_ref.txt"
+  cat <<EOF > "${BAD_REF_FILE}"
+${bad_ref}
+ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
+ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
+ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
+EOF
+  assert_fails_with "invalid image reference" "malformed ref '${bad_ref}'" \
+    env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+    "${TARGET_SCRIPT}" --mode sign --digests-file "${BAD_REF_FILE}" --dry-run
+done
 
 # 7. Reject empty digest file (including comments/whitespace only)
 EMPTY_DIGESTS="${TMP_TEST_DIR}/empty.txt"
@@ -177,11 +344,9 @@ cat <<'EOF' > "${EMPTY_DIGESTS}"
 # only comments and whitespace
 
 EOF
-
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${EMPTY_DIGESTS}" --dry-run >/dev/null 2>&1; then
-  fail "expected empty digests file to be rejected"
-fi
+assert_fails_with "digests file is empty" "empty digests file" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${EMPTY_DIGESTS}" --dry-run
 
 # 8. Reject missing canonical release image digests
 MISSING_IMAGE_DIGESTS="${TMP_TEST_DIR}/missing_image.txt"
@@ -190,15 +355,9 @@ ghcr.io/gke-labs/pod-migration-controller@${DIGEST_CTRL}
 ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
 ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
 EOF
-
-MISSING_ERR=""
-if MISSING_ERR="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${MISSING_IMAGE_DIGESTS}" --dry-run 2>&1)"; then
-  fail "expected missing canonical release image to be rejected"
-fi
-if [[ "${MISSING_ERR}" != *"pod-migration-criu-holder"* ]]; then
-  fail "expected error to mention missing pod-migration-criu-holder, got: ${MISSING_ERR}"
-fi
+assert_fails_with "pod-migration-criu-holder" "missing canonical image" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${MISSING_IMAGE_DIGESTS}" --dry-run
 
 # 9. Reject duplicate canonical image entries
 DUP_DIGESTS="${TMP_TEST_DIR}/dup_image.txt"
@@ -209,36 +368,75 @@ ghcr.io/gke-labs/pod-migration-criu-engine@${DIGEST_ENG}
 ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
 ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
 EOF
+assert_fails_with "duplicate image entry" "duplicate image entry" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${DUP_DIGESTS}" --dry-run
 
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${DUP_DIGESTS}" --dry-run >/dev/null 2>&1; then
-  fail "expected duplicate image entry to be rejected"
+# 10. Reject verify mode without required OIDC flags, or with --bundle-dir
+assert_fails_with "--cert-identity-regexp is required" "verify without identity regexp" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --cert-oidc-issuer "${CERT_ISSUER}"
+
+assert_fails_with "--cert-oidc-issuer is required" "verify without oidc issuer" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --cert-identity-regexp "${CERT_ID_REGEX}"
+
+assert_fails_with "--bundle-dir is only supported in sign mode" "verify with --bundle-dir" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp "${CERT_ID_REGEX}" --cert-oidc-issuer "${CERT_ISSUER}" \
+  --bundle-dir "${BUNDLE_DIR}"
+
+# 10b. Reject old cosign (< v3.0.3) lacking --bundle before signing the first image
+: > "${COSIGN_LOG}"
+assert_fails_with "does not support 'cosign sign --bundle'" "old cosign without --bundle" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" COSIGN_OLD_VERSION=1 \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --bundle-dir "${TMP_TEST_DIR}/old-bundles"
+if [[ -s "${COSIGN_LOG}" ]]; then
+  fail "expected zero cosign sign invocations when --bundle check fails, got: $(cat "${COSIGN_LOG}")"
 fi
 
-# 10. Reject verify mode without required OIDC flags
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --cert-oidc-issuer "${CERT_ISSUER}" >/dev/null 2>&1; then
-  fail "expected verify mode without --cert-identity-regexp to fail"
+# 10c. Reject empty or flag-shaped option values (must not swallow --dry-run) and mode-mismatched / unknown flags
+: > "${COSIGN_LOG}"
+assert_fails_with "requires a non-empty value" "flag-shaped value swallowing --dry-run" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --cert-oidc-issuer --dry-run
+if [[ -s "${COSIGN_LOG}" ]]; then
+  fail "expected zero cosign invocations when --dry-run would be swallowed, got: $(cat "${COSIGN_LOG}")"
 fi
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --cert-identity-regexp "${CERT_ID_REGEX}" >/dev/null 2>&1; then
-  fail "expected verify mode without --cert-oidc-issuer to fail"
-fi
+
+assert_fails_with "requires a non-empty value" "empty --bundle-dir" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --bundle-dir "" --dry-run
+
+assert_fails_with "--cert-oidc-issuer is only supported in verify mode" "oidc issuer in sign mode" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --cert-oidc-issuer "${CERT_ISSUER}" --dry-run
+
+assert_fails_with "--cert-identity-regexp is only supported in verify mode" "identity regexp in sign mode" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --cert-identity-regexp "${CERT_ID_REGEX}" --dry-run
+
+assert_fails_with "unsupported --mode" "bad --mode" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode bogus --digests-file "${VALID_DIGESTS}"
+
+assert_fails_with "unknown option" "unknown option" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --bogus
 
 # 11. Propagate cosign failure in sign and verify modes
 : > "${COSIGN_LOG}"
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" COSIGN_FAIL_ON="pod-migration-criu-agent" \
-  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" >/dev/null 2>&1; then
-  fail "expected cosign sign failure to propagate"
-fi
+assert_fails_with "stub cosign failure for pod-migration-criu-agent" "cosign sign failure propagation" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" COSIGN_FAIL_ON="pod-migration-criu-agent" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}"
 
 : > "${COSIGN_LOG}"
-if PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" COSIGN_FAIL_ON="pod-migration-criu-holder" \
+assert_fails_with "stub cosign failure for pod-migration-criu-holder" "cosign verify failure propagation" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" COSIGN_FAIL_ON="pod-migration-criu-holder" \
   "${TARGET_SCRIPT}" --mode verify \
   --digests-file "${VALID_DIGESTS}" \
   --cert-identity-regexp "${CERT_ID_REGEX}" \
-  --cert-oidc-issuer "${CERT_ISSUER}" >/dev/null 2>&1; then
-  fail "expected cosign verify failure to propagate"
-fi
+  --cert-oidc-issuer "${CERT_ISSUER}"
 
 echo "PASS: all sign_images unit tests passed."
