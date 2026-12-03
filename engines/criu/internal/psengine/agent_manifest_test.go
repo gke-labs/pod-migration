@@ -30,10 +30,15 @@ import (
 )
 
 // The node agent DaemonSet in deploy.yaml must schedule only onto nodes that
-// an operator opted in with pod-migrate.io/criu-node=true (in addition to
+// an operator opted in with contract.LabelCRIUNode=true (in addition to
 // Linux and non-gVisor), so the agent and the archive signing key Secret it
-// mounts are never placed on non-CRIU nodes.
+// mounts are never placed on non-CRIU nodes. The label must be one that a
+// node's own kubelet can't set: one under node-restriction.kubernetes.io.
 func TestDeployManifestAgentDaemonSetRequiresCRIUNodeLabel(t *testing.T) {
+	if prefix, _, _ := strings.Cut(contract.LabelCRIUNode, "/"); prefix != "node-restriction.kubernetes.io" &&
+		!strings.HasSuffix(prefix, ".node-restriction.kubernetes.io") {
+		t.Errorf("%s isn't under node-restriction.kubernetes.io, so a node's kubelet can set it", contract.LabelCRIUNode)
+	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "deploy.yaml"))
 	if err != nil {
 		t.Fatalf("read deploy.yaml: %v", err)
@@ -70,7 +75,7 @@ func TestDeployManifestAgentDaemonSetRequiresCRIUNodeLabel(t *testing.T) {
 		t.Fatal("pod-migrate-agent DaemonSet nodeAffinity must have at least one nodeSelectorTerm")
 	}
 	// Multiple nodeSelectorTerms are ORed by Kubernetes, so every term must
-	// enforce the pod-migrate.io/criu-node=true opt-in label.
+	// enforce the opt-in label.
 	for i, term := range terms {
 		hasOptIn := false
 		hasLinux := false
@@ -89,6 +94,10 @@ func TestDeployManifestAgentDaemonSetRequiresCRIUNodeLabel(t *testing.T) {
 				if expr.Operator == corev1.NodeSelectorOpNotIn && slices.Contains(expr.Values, "gvisor") {
 					excludesGVisor = true
 				}
+			case "pod-migrate.io/criu-node":
+				// The label from before the rename: removing it from nodes
+				// once they have the new one mustn't remove their agents.
+				t.Errorf("nodeSelectorTerms[%d] still requires the old opt-in label: %+v", i, term.MatchExpressions)
 			}
 		}
 		if !hasOptIn {

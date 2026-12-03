@@ -39,6 +39,10 @@ const (
 	restoreOrderPolicyName  = "pod-migration-restore-order"
 	restoreStatusPolicyName = "pod-migrate-psengine-restore-status"
 
+	// The policies that deny the same annotations on a pod binding.
+	restoreOrderOnBindPolicyName  = "pod-migration-restore-order-on-bind"
+	restoreStatusOnBindPolicyName = "pod-migrate-psengine-restore-status-on-bind"
+
 	// The only identities the policies let write the protected annotations.
 	controllerUsername = "system:serviceaccount:pod-migration-system:pod-migration-controller"
 	criuAgentUsername  = "system:serviceaccount:pod-migration-criu-system:pod-migrate-agent"
@@ -155,13 +159,61 @@ func assertPodPolicy(t *testing.T, policy *admissionregistrationv1.ValidatingAdm
 	}
 }
 
+// validationExpressions returns the expressions of the policy's validations,
+// and of the variables they may read.
 func validationExpressions(policy *admissionregistrationv1.ValidatingAdmissionPolicy) string {
 	var b strings.Builder
+	for _, v := range policy.Spec.Variables {
+		b.WriteString(v.Expression)
+		b.WriteString("\n")
+	}
 	for _, v := range policy.Spec.Validations {
 		b.WriteString(v.Expression)
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// assertBindPolicy checks what both pod binding policies have in common: they
+// see every Binding, through pods/binding and the older bindings resource,
+// fail closed, exempt nobody, and their binding denies.
+func assertBindPolicy(t *testing.T, policy *admissionregistrationv1.ValidatingAdmissionPolicy, binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
+	t.Helper()
+	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionregistrationv1.Fail {
+		t.Errorf("failurePolicy = %v, want Fail", policy.Spec.FailurePolicy)
+	}
+	if policy.Spec.MatchConstraints == nil || len(policy.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatalf("matchConstraints = %+v, want exactly one resource rule", policy.Spec.MatchConstraints)
+	}
+	rule := policy.Spec.MatchConstraints.ResourceRules[0]
+	if !reflect.DeepEqual(rule.Operations, []admissionregistrationv1.OperationType{admissionregistrationv1.Create}) {
+		t.Errorf("operations = %v, want [CREATE]", rule.Operations)
+	}
+	// A Binding reaches the API server through either resource, and a
+	// policy on one of them doesn't see the other.
+	if !reflect.DeepEqual(rule.APIGroups, []string{""}) || !reflect.DeepEqual(rule.Resources, []string{"bindings", "pods/binding"}) {
+		t.Errorf("rule matches groups %v resources %v, want bindings and pods/binding of the core group", rule.APIGroups, rule.Resources)
+	}
+	// A Binding's labels aren't the pod's: an objectSelector would let a
+	// Binding without them through.
+	if policy.Spec.MatchConstraints.ObjectSelector != nil {
+		t.Errorf("objectSelector = %v, want none", policy.Spec.MatchConstraints.ObjectSelector)
+	}
+	if len(policy.Spec.Validations) == 0 {
+		t.Errorf("no validations")
+	}
+	if got := validationExpressions(policy); strings.Contains(got, "request.userInfo") {
+		t.Errorf("the policy's validations exempt an identity, want none:\n%s", got)
+	}
+	if binding.Spec.PolicyName != policy.Name {
+		t.Errorf("binding's policyName = %q, want %q", binding.Spec.PolicyName, policy.Name)
+	}
+	if !reflect.DeepEqual(binding.Spec.ValidationActions, []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}) {
+		t.Errorf("binding's validationActions = %v, want [Deny]", binding.Spec.ValidationActions)
+	}
+	if binding.Spec.MatchResources != nil || binding.Spec.ParamRef != nil {
+		t.Errorf("binding narrows the policy (matchResources %v, paramRef %v), want it bound as is", binding.Spec.MatchResources, binding.Spec.ParamRef)
+	}
 }
 
 // The restore order policy in controller/deploy.yaml names the controller's
@@ -214,6 +266,52 @@ func TestRestoreOrderPolicy_MatchesTheControllerManifest(t *testing.T) {
 	for _, mc := range policy.Spec.MatchConditions {
 		if !strings.Contains(mc.Expression, "endsWith('"+suffix+"')") {
 			t.Errorf("matchCondition %s doesn't match annotations by the %q suffix:\n%s", mc.Name, suffix, mc.Expression)
+		}
+	}
+
+	// Opting in a pod that carries a GKE restore order is the controller's
+	// too. matchConditions can't read variables, so the matchCondition
+	// repeats the optsInWithOrder variable: it must stay the same, or the
+	// policy would skip such an update, or deny it with the wrong message.
+	var optsIn string
+	for _, v := range policy.Spec.Variables {
+		if v.Name == "optsInWithOrder" {
+			optsIn = v.Expression
+		}
+	}
+	if optsIn == "" {
+		t.Fatalf("the policy has no optsInWithOrder variable")
+	}
+	for _, want := range []string{"'" + optInLabel + "'", "'" + engine.RestoreAnnotation(engine.DefaultAPIGroup) + "'"} {
+		if !strings.Contains(optsIn, want) {
+			t.Errorf("optsInWithOrder doesn't check %s:\n%s", want, optsIn)
+		}
+	}
+	for _, mc := range policy.Spec.MatchConditions {
+		if !strings.Contains(mc.Expression, optsIn) {
+			t.Errorf("matchCondition %s doesn't repeat optsInWithOrder:\n%s\nwant it to contain:\n%s", mc.Name, mc.Expression, optsIn)
+		}
+	}
+}
+
+// The pod binding policy in controller/deploy.yaml denies a Binding that
+// carries a restore order or the opt-in label, since the API server copies a
+// Binding's annotations and labels onto the pod. It has the restore order
+// policy's namespaces.
+func TestRestoreOrderOnBindPolicy_MatchesTheControllerManifest(t *testing.T) {
+	path := controllerManifestPath()
+	policy, binding := admissionPolicy(t, path, restoreOrderOnBindPolicyName)
+	assertBindPolicy(t, policy, binding)
+
+	order, _ := admissionPolicy(t, path, restoreOrderPolicyName)
+	if !reflect.DeepEqual(policy.Spec.MatchConstraints.NamespaceSelector, order.Spec.MatchConstraints.NamespaceSelector) {
+		t.Errorf("namespaceSelector = %v, want %s's %v", policy.Spec.MatchConstraints.NamespaceSelector,
+			restoreOrderPolicyName, order.Spec.MatchConstraints.NamespaceSelector)
+	}
+	validations := validationExpressions(policy)
+	for _, want := range []string{"endsWith('/ps-name')", "'" + optInLabel + "'"} {
+		if !strings.Contains(validations, want) {
+			t.Errorf("the policy's validations don't check %s:\n%s", want, validations)
 		}
 	}
 }

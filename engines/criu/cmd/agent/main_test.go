@@ -138,6 +138,8 @@ func TestAgentManagerOptions_DisablesNodeInformerUnderGetPatchRBAC(t *testing.T)
 // fakeNodeWorker records what runNodeWorker starts.
 type fakeNodeWorker struct {
 	factsLoop chan [2]time.Duration
+	// tarSweeps, when set, receives a value for each SweepCheckpointTars call.
+	tarSweeps chan struct{}
 }
 
 type fakeRestoreGate struct {
@@ -235,6 +237,33 @@ func (f *fakeNodeWorker) RunNodeFactsLoop(_ context.Context, interval, retry tim
 }
 func (f *fakeNodeWorker) SweepOrphanRestores(context.Context) error         { return nil }
 func (f *fakeNodeWorker) RunProbeLoop(ctx context.Context, _ time.Duration) { <-ctx.Done() }
+func (f *fakeNodeWorker) SweepCheckpointTars(context.Context) error {
+	if f.tarSweeps != nil {
+		f.tarSweeps <- struct{}{}
+	}
+	return nil
+}
+
+// TestRunNodeWorkerSweepsCheckpointTars pins that the agent removes, at
+// startup, tars that kubelet checkpoint requests it recorded left behind (for
+// example before it restarted), not only on the periodic sweep.
+func TestRunNodeWorkerSweepsCheckpointTars(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &fakeNodeWorker{factsLoop: make(chan [2]time.Duration, 1), tarSweeps: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	go func() {
+		runNodeWorker(ctx, w)
+		close(done)
+	}()
+	select {
+	case <-w.tarSweeps:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runNodeWorker didn't sweep checkpoint tars at startup")
+	}
+	cancel()
+	<-done
+}
 
 // TestRunNodeWorkerStartsNodeFactsLoop pins that the agent publishes its
 // node's facts, even after a failed bootstrap: without the labels, every

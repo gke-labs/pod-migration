@@ -37,19 +37,22 @@ import (
 	"github.com/gke-labs/pod-migration/controller/internal/util"
 )
 
-// TestRestoreAnnotationPolicies_Envtest applies the two admission policies of
-// #233, exactly as controller/deploy.yaml and the CRIU engine's manifest ship
+// TestRestoreAnnotationPolicies_Envtest applies the admission policies of
+// #233, and the ones that guard the same annotations on a pod binding,
+// exactly as controller/deploy.yaml and the CRIU engine's manifest ship
 // them, to a real API server, and updates pods as the controller, as the CRIU
 // node agent (each bound to the ClusterRole its manifest gives it), as a
 // tenant who may edit pods, and as a cluster admin.
 //
 //   - Restore order (<group>/ps-name, C10 R1): on a pod opted into migration,
-//     only the controller sets, changes or removes it, for any engine group.
+//     only the controller sets, changes or removes it, for any engine group,
+//     and only the controller opts in a pod that carries a GKE restore order.
 //     Every other update goes through, including removing the opt-in label.
 //   - Restore outcome (pod-migrate.io/psengine-restore): only the node agent
 //     records it, once, as restored or failed.
 //
-// Both hold for a write to pods/status too, which can change annotations.
+// Both hold for a write to pods/status too, which can change annotations, and
+// a pod binding can carry neither, nor the opt-in label.
 func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set; skipping envtest restore annotation policy test")
@@ -122,12 +125,27 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 	statusWriter := clientForRole(ctx, t, testEnv, admin, scheme, "status-writer", statusRole)
 	agent := clientForRole(ctx, t, testEnv, admin, scheme, criuAgentUsername, agentRole)
 	tenant := clientForRole(ctx, t, testEnv, admin, scheme, "tenant", tenantRole)
+	// A binder may bind pods to nodes, like a scheduler. The built-in roles
+	// for namespace editors don't grant this.
+	binder := clientForRole(ctx, t, testEnv, admin, scheme, "binder", &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-binder"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list"}},
+			{APIGroups: []string{""}, Resources: []string{"pods/binding", "bindings"}, Verbs: []string{"create"}},
+		},
+	})
 
 	// The policies and their bindings, as shipped.
 	orderPolicy, orderBinding := admissionPolicy(t, controllerManifestPath(), restoreOrderPolicyName)
 	statusPolicy, statusBinding := admissionPolicy(t, criuManifestPath(), restoreStatusPolicyName)
+	orderOnBindPolicy, orderOnBindBinding := admissionPolicy(t, controllerManifestPath(), restoreOrderOnBindPolicyName)
+	statusOnBindPolicy, statusOnBindBinding := admissionPolicy(t, criuManifestPath(), restoreStatusOnBindPolicyName)
 	fencedResizePolicy, fencedResizeBinding := admissionPolicy(t, controllerManifestPath(), rejectFencedResizePolicyName)
-	for _, obj := range []client.Object{orderPolicy, orderBinding, statusPolicy, statusBinding, fencedResizePolicy, fencedResizeBinding} {
+	for _, obj := range []client.Object{
+		orderPolicy, orderBinding, statusPolicy, statusBinding,
+		orderOnBindPolicy, orderOnBindBinding, statusOnBindPolicy, statusOnBindBinding,
+		fencedResizePolicy, fencedResizeBinding,
+	} {
 		if err := admin.Create(ctx, obj); err != nil {
 			t.Fatalf("creating %T %s: %v", obj, obj.GetName(), err)
 		}
@@ -302,6 +320,50 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 	waitEnforced(restoreOrderPolicyName, gkeOrder)
 	waitEnforced(restoreStatusPolicyName, status)
 
+	// A Binding binds a pod to a node, with labels and annotations that the
+	// API server copies onto the pod. bindSub sends it through the pod's
+	// pods/binding subresource, as the scheduler does; bindLegacy through the
+	// older bindings resource, which does the same.
+	newBinding := func(pod *corev1.Pod, labels, annotations map[string]string) *corev1.Binding {
+		return &corev1.Binding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: pod.Name, Labels: labels, Annotations: annotations},
+			Target:     corev1.ObjectReference{Kind: "Node", Name: "node-a"},
+		}
+	}
+	bindSub := func(c client.Client, pod *corev1.Pod, labels, annotations map[string]string) error {
+		return c.SubResource("binding").Create(ctx, pod, newBinding(pod, labels, annotations))
+	}
+	bindLegacy := func(c client.Client, pod *corev1.Pod, labels, annotations map[string]string) error {
+		return c.Create(ctx, newBinding(pod, labels, annotations))
+	}
+	current := func(t *testing.T, pod *corev1.Pod) *corev1.Pod {
+		t.Helper()
+		p := &corev1.Pod{}
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(pod), p); err != nil {
+			t.Fatalf("reading pod %s: %v", pod.Name, err)
+		}
+		return p
+	}
+	// The binding policies too: wait until each denies a Binding.
+	waitBindEnforced := func(policy, key string) {
+		t.Helper()
+		deadline := time.Now().Add(60 * time.Second)
+		for i := 0; ; i++ {
+			probe := newPod(t, ns, fmt.Sprintf("probe-%s-%d", policy, i), nil, nil)
+			err := bindSub(binder, probe, nil, map[string]string{key: "probe"})
+			if deniedBy(err, policy) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("probing %s: %v", policy, err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s still doesn't deny a Binding with %s after 60s", policy, key)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+
 	patchResize := func(t *testing.T, c client.Client, pod *corev1.Pod, mutate func(*corev1.Pod)) error {
 		t.Helper()
 		current := &corev1.Pod{}
@@ -350,10 +412,13 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
+
+	waitBindEnforced(restoreOrderOnBindPolicyName, gkeOrder)
+	waitBindEnforced(restoreStatusOnBindPolicyName, status)
 	waitResizeEnforced()
 
-	// From here on both policies are enforced. A mistake in one of their
-	// expressions would deny every matching update (failurePolicy: Fail), so
+	// From here on all five policies are enforced. A mistake in one of their
+	// expressions would deny every matching request (failurePolicy: Fail), so
 	// the allowed cases below also show that the expressions evaluate.
 
 	t.Run("restore order", func(t *testing.T) {
@@ -498,6 +563,78 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 				p.Labels = map[string]string{optInLabel: "true"}
 				p.Annotations = map[string]string{gkeOrder: "snap-evil"}
 			}), restoreOrderPolicyName, "opting in and setting an order in one update")
+		})
+
+		// A pod that isn't opted in may carry a GKE restore order that
+		// someone else set, such as a Kubeflow workspace restore (#55).
+		// Opting it in would leave that order on a pod that is now opted in.
+		optIn := func(value string) func(*corev1.Pod) {
+			return func(p *corev1.Pod) {
+				if p.Labels == nil {
+					p.Labels = map[string]string{}
+				}
+				p.Labels[optInLabel] = value
+			}
+		}
+		optOut := func(p *corev1.Pod) { delete(p.Labels, optInLabel) }
+
+		t.Run("a tenant can't opt in a pod that carries a GKE restore order", func(t *testing.T) {
+			restored := newPod(t, ns, "optin-restored", nil, map[string]string{gkeOrder: "ws-snap-1"})
+			err := patch(t, tenant, restored, optIn("true"))
+			wantDenied(t, err, restoreOrderPolicyName, "opting in a pod that carries a GKE restore order")
+			// The message as the README quotes it, which says how.
+			const want = "denied request: only the Pod Migration controller may opt a pod into migration " +
+				`(pod-migration.gke.io/enabled: "true") while it carries a restore order (podsnapshot.gke.io/ps-name)`
+			if err != nil && !strings.Contains(err.Error(), want) {
+				t.Errorf("denial message = %q, want it to contain %q", err.Error(), want)
+			}
+			wantDenied(t, update(t, tenant, restored, optIn("true")), restoreOrderPolicyName, "the same with a full update")
+			wantDenied(t, patchStatus(t, statusWriter, restored, optIn("true")), restoreOrderPolicyName, "the same through pods/status")
+			if v, ok := current(t, restored).Labels[optInLabel]; ok {
+				t.Errorf("%s = %q after the denials, want it unset", optInLabel, v)
+			}
+
+			disabled := newPod(t, ns, "optin-disabled", map[string]string{optInLabel: "false"}, map[string]string{gkeOrder: "ws-snap-1"})
+			wantDenied(t, patch(t, tenant, disabled, optIn("true")), restoreOrderPolicyName, "changing the opt-in label from false to true")
+
+			// Opting out stays possible, but not back in while an order is
+			// set: neither the one the pod had nor one set in between.
+			rejoining := newPod(t, ns, "optin-rejoining", optedIn, map[string]string{gkeOrder: "snap-a"})
+			wantAllowed(t, patch(t, tenant, rejoining, optOut), "opting out")
+			wantDenied(t, patch(t, tenant, rejoining, optIn("true")), restoreOrderPolicyName, "opting back in with the order unchanged")
+			wantAllowed(t, patch(t, tenant, rejoining, set(gkeOrder, "snap-evil")), "a restore order on a pod that opted out")
+			wantDenied(t, patch(t, tenant, rejoining, optIn("true")), restoreOrderPolicyName, "opting back in with an order set in between")
+			if v := current(t, rejoining).Labels[optInLabel]; v == "true" {
+				t.Errorf("%s = true after the denials, want the pod opted out", optInLabel)
+			}
+		})
+
+		t.Run("a pod without a GKE restore order can be opted in", func(t *testing.T) {
+			plain := newPod(t, ns, "optin-plain", nil, nil)
+			wantAllowed(t, patch(t, tenant, plain, optIn("true")), "opting in a pod without a restore order")
+			bypass := newPod(t, ns, "optin-bypass", nil, map[string]string{gkeOrder: ""})
+			wantAllowed(t, patch(t, tenant, bypass, optIn("true")), "opting in a pod with the cold-start bypass")
+
+			// What the denial says to do: clear the order, then opt in, in
+			// two updates. In one, the order changes on an opted-in pod.
+			restored := newPod(t, ns, "optin-cleared", nil, map[string]string{gkeOrder: "ws-snap-1"})
+			wantDenied(t, patch(t, tenant, restored, func(p *corev1.Pod) {
+				set(gkeOrder, "")(p)
+				optIn("true")(p)
+			}), restoreOrderPolicyName, "clearing the order and opting in in one update")
+			wantAllowed(t, patch(t, tenant, restored, set(gkeOrder, "")), "clearing the order of a pod that isn't opted in")
+			wantAllowed(t, patch(t, tenant, restored, optIn("true")), "opting it in afterwards")
+
+			// Other labels of such a pod aren't affected.
+			notebook := newPod(t, ns, "optin-other-label", nil, map[string]string{gkeOrder: "ws-snap-1"})
+			wantAllowed(t, patch(t, tenant, notebook, func(p *corev1.Pod) {
+				p.Labels = map[string]string{"app": "notebook"}
+			}), "another label on a pod that carries a GKE restore order")
+		})
+
+		t.Run("the controller may opt in a pod that carries a GKE restore order", func(t *testing.T) {
+			pod := newPod(t, ns, "optin-ctrl", nil, map[string]string{gkeOrder: "snap-a"})
+			wantAllowed(t, patch(t, controller, pod, optIn("true")), "the controller opting in a pod that carries a restore order")
 		})
 
 		t.Run("pods outside its scope are left alone", func(t *testing.T) {
@@ -749,6 +886,82 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 				delete(p.Annotations, reason)
 			}), "the agent recording restored and dropping the reason")
 		})
+	})
+
+	// A Binding's annotations and labels reach the pod without a pod update,
+	// so the two policies above never see them. The binding policies deny
+	// the same keys on the Binding, through either resource, with no
+	// exemption.
+	t.Run("pod binding", func(t *testing.T) {
+		for _, via := range []struct {
+			name string
+			bind func(c client.Client, pod *corev1.Pod, labels, annotations map[string]string) error
+		}{
+			{"pods/binding", bindSub},
+			{"bindings", bindLegacy},
+		} {
+			prefix := "bind-" + strings.ReplaceAll(via.name, "/", "-")
+			t.Run("through "+via.name, func(t *testing.T) {
+				t.Run("a binding without these keys goes through", func(t *testing.T) {
+					plain := newPod(t, ns, prefix+"-plain", optedIn, nil)
+					wantAllowed(t, via.bind(binder, plain, nil, nil), "a binding without annotations")
+					if got := current(t, plain).Spec.NodeName; got != "node-a" {
+						t.Errorf("nodeName = %q after the binding, want node-a", got)
+					}
+					other := newPod(t, ns, prefix+"-other", optedIn, nil)
+					wantAllowed(t, via.bind(binder, other, map[string]string{"example.com/rack": "r1"}, map[string]string{"example.com/scheduled-by": "custom"}),
+						"a binding with other labels and annotations")
+					// Its annotations, and its labels, do reach the pod.
+					got := current(t, other)
+					if v := got.Annotations["example.com/scheduled-by"]; v != "custom" {
+						t.Errorf("example.com/scheduled-by = %q after the binding, want the Binding's", v)
+					}
+					if v := got.Labels["example.com/rack"]; v != "r1" {
+						t.Errorf("example.com/rack = %q after the binding, want the Binding's", v)
+					}
+				})
+
+				t.Run("a binding can't carry a restore order", func(t *testing.T) {
+					for i, key := range []string{gkeOrder, criuOrder, "snapshots.example.com/ps-name"} {
+						// The cold-start bypass too: on a released
+						// replacement, it would replace the controller's
+						// order with a cold start.
+						for _, value := range []string{"snap-evil", ""} {
+							pod := newPod(t, ns, fmt.Sprintf("%s-order-%d-%d", prefix, i, len(value)), optedIn, nil)
+							wantDenied(t, via.bind(binder, pod, nil, map[string]string{key: value}), restoreOrderOnBindPolicyName,
+								fmt.Sprintf("a binding with %s=%q", key, value))
+							got := current(t, pod)
+							if v, ok := got.Annotations[key]; ok || got.Spec.NodeName != "" {
+								t.Errorf("after the denial: %s = %q (set: %v), nodeName = %q; want neither", key, v, ok, got.Spec.NodeName)
+							}
+						}
+					}
+					pod := newPod(t, ns, prefix+"-order-admin", optedIn, nil)
+					wantDenied(t, via.bind(admin, pod, nil, map[string]string{gkeOrder: "snap-evil"}), restoreOrderOnBindPolicyName,
+						"a cluster admin's binding with a restore order")
+				})
+
+				t.Run("a binding can't opt a pod in", func(t *testing.T) {
+					pod := newPod(t, ns, prefix+"-optin", nil, map[string]string{gkeOrder: "ws-snap-1"})
+					wantDenied(t, via.bind(binder, pod, map[string]string{optInLabel: "true"}, nil), restoreOrderOnBindPolicyName,
+						"a binding with the opt-in label")
+					if v, ok := current(t, pod).Labels[optInLabel]; ok {
+						t.Errorf("%s = %q after the denial, want it unset", optInLabel, v)
+					}
+				})
+
+				t.Run("a binding can't carry a restore outcome or its reason", func(t *testing.T) {
+					for i, key := range []string{status, reason} {
+						pod := newPod(t, ns, fmt.Sprintf("%s-status-%d", prefix, i), optedIn, nil)
+						wantDenied(t, via.bind(binder, pod, nil, map[string]string{key: engine.CRIURestoreStatusRestored}), restoreStatusOnBindPolicyName,
+							"a binding with "+key)
+						if v, ok := current(t, pod).Annotations[key]; ok {
+							t.Errorf("%s = %q after the denial, want it unset", key, v)
+						}
+					}
+				})
+			})
+		}
 	})
 
 	t.Run("fenced resize", func(t *testing.T) {
