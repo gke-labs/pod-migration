@@ -26,6 +26,8 @@
 #   install.yaml.sha256
 #
 # Usage:
+#   tools/release/render_manifests.sh --version <tag> --images-manifest <images.json> \
+#     --output <path/to/install.yaml> [--pin-digests true|false]
 #   tools/release/render_manifests.sh --version <tag> [--registry <registry>] \
 #     [--digests-file <file>] [--output-dir <dir>]
 
@@ -34,15 +36,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-# Load canonical registry coordinates and image names.
-# shellcheck source=tools/release/images.env
-source "${SCRIPT_DIR}/images.env"
+# Load shared release library when available; fall back to images.env directly.
+if [[ -f "${SCRIPT_DIR}/lib.sh" ]]; then
+  # shellcheck source=tools/release/lib.sh disable=SC1091 # Shared release library is sourced at runtime when present
+  source "${SCRIPT_DIR}/lib.sh"
+else
+  # shellcheck source=tools/release/images.env disable=SC1091 # Sibling images.env is sourced at runtime; pass -x to follow
+  source "${SCRIPT_DIR}/images.env"
+fi
 
 CANONICAL_SOURCE_REGISTRY="ghcr.io/gke-labs"
 TARGET_VERSION=""
 TARGET_REGISTRY="${CANONICAL_SOURCE_REGISTRY}"
+REGISTRY_SET=0
 DIGESTS_FILE=""
+IMAGES_MANIFEST=""
+PIN_DIGESTS="true"
 OUTPUT_DIR="${REPO_ROOT}/dist"
+OUTPUT_DIR_SET=0
+OUTPUT_FILE=""
 SOURCE_ROOT="${REPO_ROOT}"
 WORKLOAD_POOL="<YOUR_WORKLOAD_POOL>"
 IDENTITY_PROVIDER="<YOUR_IDENTITY_PROVIDER>"
@@ -59,9 +71,12 @@ pod-migration (controller + CRIU snapshot engine) with SHA-256 checksums.
 
 Options:
   --version TAG                 Required SemVer release tag (e.g. v0.1.0-alpha)
+  --images-manifest FILE        JSON manifest (images.json) mapping all 4 release images to refs/digests
+  --output FILE                 Output path for rendered combined install.yaml (e.g. dist/release/v0.1.0/install.yaml)
+  --pin-digests true|false      Pin image refs to @sha256:... digests when available (default: true)
   --registry REGISTRY           Target container registry prefix (default: ${CANONICAL_SOURCE_REGISTRY})
-  --digests-file FILE           Optional file mapping all 4 release images to @sha256:... digests
-  --output-dir DIR              Output directory for rendered manifests (default: ./dist)
+  --digests-file FILE           Optional text file mapping all 4 release images to @sha256:... digests
+  --output-dir DIR              Output directory for split + combined manifests and checksums (default: ./dist when --output is unset)
   --workload-pool POOL          Optional GKE Workload Identity pool for CRIU agent (requires --identity-provider)
   --identity-provider PROVIDER  Optional GKE identity provider for CRIU agent (requires --workload-pool)
   --source-root DIR             Repository root containing source manifests (default: repo root)
@@ -77,9 +92,25 @@ while [[ $# -gt 0 ]]; do
       TARGET_VERSION="$2"
       shift 2
       ;;
+    --images-manifest)
+      [[ $# -ge 2 ]] || { echo "ERROR: --images-manifest requires an argument" >&2; exit 1; }
+      IMAGES_MANIFEST="$2"
+      shift 2
+      ;;
+    --output)
+      [[ $# -ge 2 ]] || { echo "ERROR: --output requires an argument" >&2; exit 1; }
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --pin-digests)
+      [[ $# -ge 2 ]] || { echo "ERROR: --pin-digests requires an argument" >&2; exit 1; }
+      PIN_DIGESTS="$2"
+      shift 2
+      ;;
     --registry)
       [[ $# -ge 2 ]] || { echo "ERROR: --registry requires an argument" >&2; exit 1; }
       TARGET_REGISTRY="$2"
+      REGISTRY_SET=1
       shift 2
       ;;
     --digests-file)
@@ -90,6 +121,7 @@ while [[ $# -gt 0 ]]; do
     --output-dir)
       [[ $# -ge 2 ]] || { echo "ERROR: --output-dir requires an argument" >&2; exit 1; }
       OUTPUT_DIR="$2"
+      OUTPUT_DIR_SET=1
       shift 2
       ;;
     --workload-pool)
@@ -124,8 +156,25 @@ if [[ -z "${TARGET_VERSION}" ]]; then
   usage 1
 fi
 
-if [[ ! "${TARGET_VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
+if declare -F validate_release_version >/dev/null 2>&1; then
+  validate_release_version "${TARGET_VERSION}" || exit 1
+elif [[ ! "${TARGET_VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
   echo "ERROR: --version '${TARGET_VERSION}' does not match required SemVer format (${IMAGE_TAG_REGEX})" >&2
+  exit 1
+fi
+
+if [[ "${PIN_DIGESTS}" != "true" && "${PIN_DIGESTS}" != "false" ]]; then
+  echo "ERROR: --pin-digests must be 'true' or 'false' (got '${PIN_DIGESTS}')" >&2
+  exit 1
+fi
+
+if [[ -n "${IMAGES_MANIFEST}" && -n "${DIGESTS_FILE}" ]]; then
+  echo "ERROR: --images-manifest and --digests-file cannot be used together" >&2
+  exit 1
+fi
+
+if [[ -n "${IMAGES_MANIFEST}" && ! -f "${IMAGES_MANIFEST}" ]]; then
+  echo "ERROR: --images-manifest not found: ${IMAGES_MANIFEST}" >&2
   exit 1
 fi
 
@@ -174,7 +223,196 @@ done
 
 declare -A IMAGE_DIGESTS=()
 
-if [[ -n "${DIGESTS_FILE}" ]]; then
+if [[ -n "${IMAGES_MANIFEST}" ]]; then
+  mapfile -t RESOLVED_REFS < <(python3 - \
+    "${IMAGES_MANIFEST}" \
+    "${TARGET_VERSION}" \
+    "${TARGET_REGISTRY}" \
+    "${REGISTRY_SET}" \
+    "${PIN_DIGESTS}" \
+    "${CONTROLLER_IMAGE_NAME}" \
+    "${CRIU_ENGINE_IMAGE_NAME}" \
+    "${CRIU_AGENT_IMAGE_NAME}" \
+    "${CRIU_HOLDER_IMAGE_NAME}" <<'PY'
+import json
+import re
+import sys
+
+manifest_path = sys.argv[1]
+target_version = sys.argv[2]
+target_registry = sys.argv[3].rstrip("/")
+registry_override = sys.argv[4] == "1"
+pin_digests = sys.argv[5] == "true"
+expected_components = sys.argv[6:10]
+
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._-]+)+$")
+LATEST_RE = re.compile(r"(^|[\s/'\"=:-]):latest($|[\s'\"@])|:latest($|[\s'\"@])")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as exc:
+    sys.exit(f"ERROR: failed to parse --images-manifest '{manifest_path}': {exc}")
+
+top_registry = ""
+if isinstance(data, dict):
+    raw_reg = data.get("registry")
+    if isinstance(raw_reg, str) and raw_reg.strip():
+        top_registry = raw_reg.strip().rstrip("/")
+        raw_repo = data.get("image_repo") or data.get("repo")
+        if isinstance(raw_repo, str) and raw_repo.strip():
+            top_registry = f"{top_registry}/{raw_repo.strip().strip('/')}"
+
+def check_forbidden_tokens(val, field_name):
+    if not isinstance(val, str):
+        return
+    if "<YOUR_" in val:
+        sys.exit(f"ERROR: images manifest field '{field_name}' contains forbidden placeholder: {val}")
+    if val == "latest" or LATEST_RE.search(val):
+        sys.exit(f"ERROR: images manifest field '{field_name}' contains forbidden :latest reference: {val}")
+
+def parse_ref_parts(ref_str):
+    ref_str = ref_str.strip()
+    digest = ""
+    base = ref_str
+    if "@" in base:
+        base, digest = base.split("@", 1)
+    # Strip :tag only if ':' appears after the last '/'
+    last_slash = base.rfind("/")
+    last_colon = base.rfind(":")
+    tag = ""
+    if last_colon > last_slash:
+        tag = base[last_colon + 1:]
+        base = base[:last_colon]
+    return base, tag, digest
+
+entries = {}
+
+def record_entry(comp_hint, entry):
+    if isinstance(entry, str):
+        check_forbidden_tokens(entry, f"images[{comp_hint}]")
+        repo, tag, digest = parse_ref_parts(entry)
+        comp = comp_hint or (repo.rsplit("/", 1)[-1] if repo else "")
+        if not comp:
+            sys.exit(f"ERROR: unable to determine component name for image entry: {entry}")
+        entries[comp] = {"repository": repo, "tag": tag, "digest": digest}
+        return
+
+    if not isinstance(entry, dict):
+        sys.exit(f"ERROR: invalid image entry in '{manifest_path}': expected object or string")
+
+    for k in ("component", "name", "repository", "repo", "registry", "tag", "digest", "ref", "image", "digest_ref", "pinned_ref"):
+        if k in entry:
+            check_forbidden_tokens(entry[k], k)
+
+    raw_ref = entry.get("pinned_ref") or entry.get("digest_ref") or entry.get("ref") or entry.get("image") or ""
+    ref_repo, ref_tag, ref_digest = parse_ref_parts(raw_ref) if isinstance(raw_ref, str) and raw_ref.strip() else ("", "", "")
+
+    repo = ""
+    if isinstance(entry.get("repository"), str) and entry["repository"].strip():
+        repo = entry["repository"].strip().rstrip("/")
+    elif ref_repo:
+        repo = ref_repo.rstrip("/")
+
+    comp = ""
+    for k in ("component", "name"):
+        if isinstance(entry.get(k), str) and entry[k].strip():
+            comp = entry[k].strip()
+            break
+    if not comp and comp_hint:
+        comp = comp_hint
+    if not comp and repo:
+        comp = repo.rsplit("/", 1)[-1]
+    if not comp:
+        sys.exit(f"ERROR: image entry in '{manifest_path}' is missing component/name")
+
+    if not repo:
+        entry_reg = entry.get("registry")
+        if isinstance(entry_reg, str) and entry_reg.strip():
+            repo = f"{entry_reg.strip().rstrip('/')}/{comp}"
+        elif top_registry:
+            repo = f"{top_registry}/{comp}"
+
+    digest = ""
+    if isinstance(entry.get("digest"), str) and entry["digest"].strip():
+        digest = entry["digest"].strip()
+    elif ref_digest:
+        digest = ref_digest
+    digest = digest.lstrip("@")
+
+    tag = ""
+    if isinstance(entry.get("tag"), str) and entry["tag"].strip():
+        tag = entry["tag"].strip()
+    elif ref_tag:
+        tag = ref_tag
+
+    if tag == "latest":
+        sys.exit(f"ERROR: images manifest entry for '{comp}' uses forbidden tag 'latest'")
+
+    entries[comp] = {"repository": repo, "tag": tag, "digest": digest}
+
+if isinstance(data, list):
+    for item in data:
+        record_entry("", item)
+elif isinstance(data, dict):
+    if "images" in data:
+        imgs = data["images"]
+        if isinstance(imgs, list):
+            for item in imgs:
+                record_entry("", item)
+        elif isinstance(imgs, dict):
+            for k, v in imgs.items():
+                record_entry(k, v)
+        else:
+            sys.exit(f"ERROR: 'images' field in '{manifest_path}' must be a list or object")
+    else:
+        for k, v in data.items():
+            if k in expected_components:
+                record_entry(k, v)
+else:
+    sys.exit(f"ERROR: '{manifest_path}' must contain a JSON object or array")
+
+missing = [c for c in expected_components if c not in entries]
+if missing:
+    sys.exit(f"ERROR: images manifest '{manifest_path}' is missing required component(s): {', '.join(missing)}")
+
+for comp in expected_components:
+    info = entries[comp]
+    if registry_override:
+        repo = f"{target_registry}/{comp}"
+    elif info["repository"]:
+        repo = info["repository"].rstrip("/")
+    else:
+        repo = f"{target_registry}/{comp}"
+
+    host = repo.split("/", 1)[0]
+    if not REPO_RE.match(repo) or ("." not in host and ":" not in host):
+        sys.exit(f"ERROR: invalid image repository '{repo}' for component '{comp}'")
+    if not repo.endswith(f"/{comp}"):
+        sys.exit(f"ERROR: image repository '{repo}' does not end with expected component '{comp}'")
+
+    if pin_digests:
+        digest = info["digest"]
+        if not digest:
+            sys.exit(f"ERROR: images manifest '{manifest_path}' is missing required digest for '{comp}' (use --pin-digests false to omit digests)")
+        if not DIGEST_RE.match(digest):
+            sys.exit(f"ERROR: invalid sha256 digest for '{comp}': '{digest}'")
+        print(f"{repo}:{target_version}@{digest}")
+    else:
+        print(f"{repo}:{target_version}")
+PY
+  )
+
+  if [[ ${#RESOLVED_REFS[@]} -ne 4 ]]; then
+    echo "ERROR: failed to resolve all 4 release image references from '${IMAGES_MANIFEST}'" >&2
+    exit 1
+  fi
+  CTRL_REF="${RESOLVED_REFS[0]}"
+  ENGINE_REF="${RESOLVED_REFS[1]}"
+  AGENT_REF="${RESOLVED_REFS[2]}"
+  HOLDER_REF="${RESOLVED_REFS[3]}"
+elif [[ -n "${DIGESTS_FILE}" ]]; then
   while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
     # Strip leading/trailing whitespace and comments.
     line="${raw_line%%#*}"
@@ -223,12 +461,24 @@ if [[ -n "${DIGESTS_FILE}" ]]; then
       exit 1
     fi
   done
-fi
 
-CTRL_REF="${TARGET_REGISTRY}/${CONTROLLER_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CONTROLLER_IMAGE_NAME}]:-}"
-ENGINE_REF="${TARGET_REGISTRY}/${CRIU_ENGINE_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CRIU_ENGINE_IMAGE_NAME}]:-}"
-AGENT_REF="${TARGET_REGISTRY}/${CRIU_AGENT_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CRIU_AGENT_IMAGE_NAME}]:-}"
-HOLDER_REF="${TARGET_REGISTRY}/${CRIU_HOLDER_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CRIU_HOLDER_IMAGE_NAME}]:-}"
+  if [[ "${PIN_DIGESTS}" == "true" ]]; then
+    CTRL_REF="${TARGET_REGISTRY}/${CONTROLLER_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CONTROLLER_IMAGE_NAME}]}"
+    ENGINE_REF="${TARGET_REGISTRY}/${CRIU_ENGINE_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CRIU_ENGINE_IMAGE_NAME}]}"
+    AGENT_REF="${TARGET_REGISTRY}/${CRIU_AGENT_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CRIU_AGENT_IMAGE_NAME}]}"
+    HOLDER_REF="${TARGET_REGISTRY}/${CRIU_HOLDER_IMAGE_NAME}:${TARGET_VERSION}${IMAGE_DIGESTS[${CRIU_HOLDER_IMAGE_NAME}]}"
+  else
+    CTRL_REF="${TARGET_REGISTRY}/${CONTROLLER_IMAGE_NAME}:${TARGET_VERSION}"
+    ENGINE_REF="${TARGET_REGISTRY}/${CRIU_ENGINE_IMAGE_NAME}:${TARGET_VERSION}"
+    AGENT_REF="${TARGET_REGISTRY}/${CRIU_AGENT_IMAGE_NAME}:${TARGET_VERSION}"
+    HOLDER_REF="${TARGET_REGISTRY}/${CRIU_HOLDER_IMAGE_NAME}:${TARGET_VERSION}"
+  fi
+else
+  CTRL_REF="${TARGET_REGISTRY}/${CONTROLLER_IMAGE_NAME}:${TARGET_VERSION}"
+  ENGINE_REF="${TARGET_REGISTRY}/${CRIU_ENGINE_IMAGE_NAME}:${TARGET_VERSION}"
+  AGENT_REF="${TARGET_REGISTRY}/${CRIU_AGENT_IMAGE_NAME}:${TARGET_VERSION}"
+  HOLDER_REF="${TARGET_REGISTRY}/${CRIU_HOLDER_IMAGE_NAME}:${TARGET_VERSION}"
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/render-manifests.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -383,7 +633,7 @@ PY
     return 1
   }
 
-  if grep -En '(^|[[:space:]=-])[^[:space:]]+:latest([[:space:]]|$|@)' "${file}" >&2; then
+  if grep -En "(^|[[:space:]'\"=-])[^[:space:]'\"]+:latest([[:space:]'\"]|$|@)" "${file}" >&2; then
     echo "ERROR: rendered manifest '${file}' contains unpinned :latest image tag(s)" >&2
     return 1
   fi
@@ -442,27 +692,36 @@ assert_rendered_manifest "${STAGE_DIR}/install.yaml" "${ALLOW_WI_IN_RENDERED}" \
   "image: ${AGENT_REF}" \
   "--holder-image=${HOLDER_REF}"
 
-mkdir -p "${OUTPUT_DIR}"
-RENDERED_FILES=(
-  "controller-install.yaml"
-  "criu-engine-install.yaml"
-  "install.yaml"
-)
+if [[ -n "${OUTPUT_FILE}" ]]; then
+  mkdir -p "$(dirname "${OUTPUT_FILE}")"
+  cp "${STAGE_DIR}/install.yaml" "${OUTPUT_FILE}"
+  echo "==> Rendered pinned manifest for ${TARGET_VERSION}:"
+  echo "    ${OUTPUT_FILE}"
+fi
 
-for name in "${RENDERED_FILES[@]}"; do
-  cp "${STAGE_DIR}/${name}" "${OUTPUT_DIR}/${name}"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${OUTPUT_DIR}" && sha256sum "${name}" > "${name}.sha256")
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "${OUTPUT_DIR}" && shasum -a 256 "${name}" > "${name}.sha256")
-  else
-    echo "ERROR: neither sha256sum nor shasum is available to generate checksums" >&2
-    exit 1
-  fi
-done
+if [[ "${OUTPUT_DIR_SET}" -eq 1 || -z "${OUTPUT_FILE}" ]]; then
+  mkdir -p "${OUTPUT_DIR}"
+  RENDERED_FILES=(
+    "controller-install.yaml"
+    "criu-engine-install.yaml"
+    "install.yaml"
+  )
 
-echo "==> Rendered pinned manifests for ${TARGET_VERSION} in ${OUTPUT_DIR}:"
-for name in "${RENDERED_FILES[@]}"; do
-  echo "    ${OUTPUT_DIR}/${name}"
-  echo "    ${OUTPUT_DIR}/${name}.sha256"
-done
+  for name in "${RENDERED_FILES[@]}"; do
+    cp "${STAGE_DIR}/${name}" "${OUTPUT_DIR}/${name}"
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "${OUTPUT_DIR}" && sha256sum "${name}" > "${name}.sha256")
+    elif command -v shasum >/dev/null 2>&1; then
+      (cd "${OUTPUT_DIR}" && shasum -a 256 "${name}" > "${name}.sha256")
+    else
+      echo "ERROR: neither sha256sum nor shasum is available to generate checksums" >&2
+      exit 1
+    fi
+  done
+
+  echo "==> Rendered pinned manifests for ${TARGET_VERSION} in ${OUTPUT_DIR}:"
+  for name in "${RENDERED_FILES[@]}"; do
+    echo "    ${OUTPUT_DIR}/${name}"
+    echo "    ${OUTPUT_DIR}/${name}.sha256"
+  done
+fi
