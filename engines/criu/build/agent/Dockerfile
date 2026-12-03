@@ -203,7 +203,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /agent ./cmd
 # iptables to flush CRIU network-lock rules on restore failure (#126).
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-certificates iptables && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /licenses && dpkg-query -W -f='${Package} ${Version}\n' | sort -u > /licenses/runtime-package-versions.txt
+RUN mkdir -p /licenses && dpkg-query -W -f='${source:Package} ${source:Version}\n' | sort -u > /licenses/runtime-package-versions.txt
 COPY --from=criu-locked /bundle /opt/criu-bundle
 COPY --from=build /agent /agent
 COPY --from=build /third-party-notices /THIRD_PARTY_NOTICES
