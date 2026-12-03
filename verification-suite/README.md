@@ -28,6 +28,9 @@ eviction. It also holds the CRIU engine's E2E on kind (`kind/up.sh`,
   (disruption windows, per-pod PDB leasing, Spot preemption bypass, and workload age
   preservation); live multi-scenario cluster execution depends on in-flight WorkloadClass
   and PodMigration dependencies (#292, #294, #298, #303/#308, and upstream `liveMigration`).
+- `run_benchmark_compare.sh`: benchmarks CRIU (runc) against GKE Pod Snapshots
+  (gVisor) for the alpha release (Part of #354); see
+  [Engine benchmark](#5-engine-benchmark-run_benchmark_comparesh).
 - `kind/up.sh` and `run_criu_kind_e2e.sh`: the CRIU engine E2E on a local
   kind cluster that CI runs on pull requests (no GKE or cloud credentials
   needed); see
@@ -87,3 +90,93 @@ script:
     environment to prevent JDK metrics NullPointerExceptions on restored nodes.
 4.  **MinIO**: Overrode data directories to avoid image-declared emptyDir volume
     gaps.
+
+---
+
+## 5. Engine benchmark (`run_benchmark_compare.sh`)
+
+Runs the same scenarios on both engines and turns them into a markdown table
+with `pmprofiler`:
+
+- **B1**: a `busybox` counter (in-memory id and count served over HTTP).
+- **B2**: `redis:7-alpine` with 50,000 keys and live writes (the `pmprofiler
+  continuity` probe writes a sequence during the migration).
+
+Each engine x scenario runs 1 warmup trial (not measured) and then N measured
+trials (default 10), each on a fresh pod: the script drains the pod's node with
+a pod selector, waits for the PodMigrationJob and the Ready replacement,
+uncordons the node, and records the app checks. Each cell has its own namespace,
+`<prefix>-<engine>-<scenario>` (for example `pm-bench-gvisor-b1`), deleted when
+the cell ends, and its own storage location, `gs://<bucket>/<namespace>[/<prefix>]`
+from `--<engine>-location gs://<bucket>[/<prefix>]`: the controller and the
+`pod-migration-storage-location` admission policy require the namespace as
+the first path segment.
+
+Requirements checked by the preflight (`--preflight-only` runs only that):
+
+- `--context`: the script refuses any other current kubectl context, then pins
+  it in a single-context kubeconfig in the run directory (created mode 600,
+  deleted on exit) for the rest of the run.
+- `kubectl`, `jq` and `gcloud` (the collector samples archive sizes with
+  `gcloud storage du`).
+- The controller, GKE Pod Snapshots (`podsnapshot.gke.io`) and the CRIU engine
+  (`criu.podmigration.gke.io`) installed. The controller Deployment's flags
+  must evaluate invariants (`--invariant-mode=observe` or `strict`), migrate
+  both runtime classes (`--migratable-runtime-classes=gvisor,@default`) and
+  register CRIU (`--runtime-class-engines` with a route to `criu`, e.g.
+  `gvisor=gke-pod-snapshots,@default=criu`, or a set `--criu-api-group`). Each benchmark `PodMigration`
+  also routes its namespace explicitly with the
+  `pod-migration.gke.io/runtime-class-engines` annotation, and each trial
+  checks the job's `pod-migration.gke.io/engine`.
+- A gVisor pool with Pod Snapshots enabled and a CRIU pool labeled
+  `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` (and
+  `pod-migrate.io/criu-ready=true` from the node agent), with 2+ Ready nodes
+  each.
+- Workload images pinned by digest (`--busybox-image`, `--redis-image`);
+  `--publish` also needs `--controller-image` and `--criu-engine-image`,
+  which must be running. The running CRIU node agent's image digest (it
+  carries the CRIU binary) is recorded too.
+- `--gvisor-location` and `--criu-location` are `gs://<bucket>[/<prefix>]`
+  with no empty, `.` or `..` path segment, so every namespace's location
+  passes the controller's check.
+
+Not checked, set these up yourself: use a bucket only the CRIU engine uses for
+CRIU, and with `podKSA` grant the gVisor bucket to the benchmark namespaces as
+`patches/setup-storage.sh` does for `default`. The script labels the
+namespaces it creates (`pod-migration.gke.io/benchmark-owner`) and refuses to
+delete an existing namespace without that label.
+
+```bash
+# offline: argument parsing, manifests, report generation and the publish check
+./run_benchmark_compare.sh --self-test   # CI runs it: make -C controller test-benchmark-compare
+
+./run_benchmark_compare.sh --context <KUBE_CONTEXT> \
+  --gvisor-location gs://<YOUR_GVISOR_BUCKET> \
+  --criu-location gs://<YOUR_CRIU_BUCKET> \
+  --busybox-image busybox:1.36@sha256:<DIGEST> \
+  --redis-image redis:7-alpine@sha256:<DIGEST> \
+  --controller-image <YOUR_CONTROLLER_IMAGE>@sha256:<DIGEST> \
+  --criu-engine-image <YOUR_CRIU_ENGINE_IMAGE>@sha256:<DIGEST> \
+  --trials 10 --publish
+```
+
+Each run writes into a fresh private run directory, `mktemp -d
+<out-dir>/run.XXXXXX`, logged at the start. `--out-dir` defaults to a new
+`mktemp -d` directory; a given one must be owned by you, not a symlink, and not
+group- or world-writable, and a missing one is created with `mkdir -m 700`
+(its parent must exist). The run directory holds one `pmprofiler` run per
+cell in `runs/`, the trial ledger `ledger.tsv`, `report.html` and
+`benchmark.md`, plus `environment.json` (server version, controller flags,
+image digests, including the running CRIU node agent), which the table lists under Environment. Only this
+invocation's engine x scenario cells are reported, never other cells in the run directory.
+
+`--publish` writes `docs/benchmarks/v0.1.0-alpha.md` only when the ledger shows
+exactly N completed trials and no failed one for every cell, `environment.json`
+records the controller, CRIU engine and CRIU node agent image digests and an invariant mode of
+`observe` or `strict`, and `pmprofiler report --require-trials` (with
+`--require-continuity B2`) accepts the analyzed runs. Cold starts and failed
+app checks of cold-started trials are published as measurements; a failed
+check on a trial reported as restored blocks publishing.
+`--report-only [--publish] --out-dir <run directory>` re-runs the report in the
+`run.XXXXXX` directory of an earlier run, using the `environment.json` its
+preflight wrote.
