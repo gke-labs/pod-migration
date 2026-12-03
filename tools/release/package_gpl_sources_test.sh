@@ -91,6 +91,7 @@ cat <<'EOF' > "${DEB_VERSIONS}"
 criu 4.2.1-1
 gmp 2:6.3.0+dfsg-5
 libnl3 3.12.0-2
+gtk+3.0 3.24.43-1
 EOF
 cat <<'EOF' > "${UBUNTU_VERSIONS}"
 util-linux 2.39.3-9ubuntu6.2
@@ -269,6 +270,7 @@ for expected_entry in \
   "sources/GPL_SOURCE_MANIFEST.txt" \
   "sources/debian/criu_4.2.1-1.dsc" \
   "sources/debian/gmp_6.3.0+dfsg-5.dsc" \
+  "sources/debian/gtk+3.0_3.24.43-1.dsc" \
   "sources/ubuntu/util-linux_2.39.3-9ubuntu6.2.dsc"; do
   if ! grep -qx "${expected_entry}" <<< "${ARCHIVE_LISTING}"; then
     echo "FAIL: archive missing expected entry ${expected_entry}" >&2

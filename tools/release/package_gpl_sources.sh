@@ -115,11 +115,11 @@ fetch_debian_snapshot() {
   echo "Attempting Debian snapshot download for ${pkg} ${ver}..."
 
   python3 -c '
-import sys, json, urllib.request, os
+import sys, json, urllib.request, urllib.parse, hashlib, os, re
 
 pkg = sys.argv[1]
 ver = sys.argv[2]
-out_dir = sys.argv[3]
+out_dir = os.path.realpath(sys.argv[3])
 
 versions_to_try = [ver]
 if ":" in ver:
@@ -127,7 +127,9 @@ if ":" in ver:
 
 fileinfo = {}
 for v in versions_to_try:
-    url = f"https://snapshot.debian.org/mr/package/{pkg}/{v}/srcfiles?fileinfo=1"
+    q_pkg = urllib.parse.quote(pkg, safe="")
+    q_ver = urllib.parse.quote(v, safe="")
+    url = f"https://snapshot.debian.org/mr/package/{q_pkg}/{q_ver}/srcfiles?fileinfo=1"
     req = urllib.request.Request(url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -147,13 +149,32 @@ downloaded = 0
 for h, entries in fileinfo.items():
     if not entries:
         continue
-    name = entries[0]["name"]
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", h):
+        print(f"ERROR: invalid snapshot file hash {h!r} for {pkg} {ver}", file=sys.stderr)
+        sys.exit(1)
+    name = entries[0].get("name", "")
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name or os.path.basename(name) != name:
+        print(f"ERROR: unsafe filename {name!r} from snapshot.debian.org for {pkg} {ver}", file=sys.stderr)
+        sys.exit(1)
+    dest = os.path.realpath(os.path.join(out_dir, name))
+    if os.path.dirname(dest) != out_dir:
+        print(f"ERROR: destination path escapes output directory: {name!r}", file=sys.stderr)
+        sys.exit(1)
     file_url = f"https://snapshot.debian.org/file/{h}"
-    dest = os.path.join(out_dir, name)
     print(f"Downloading {name} from {file_url}...")
     req_file = urllib.request.Request(file_url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
+    hasher = hashlib.sha1()
     with urllib.request.urlopen(req_file, timeout=60) as f_in, open(dest, "wb") as f_out:
-        f_out.write(f_in.read())
+        while True:
+            chunk = f_in.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            f_out.write(chunk)
+    if hasher.hexdigest().lower() != h.lower():
+        os.remove(dest)
+        print(f"ERROR: SHA-1 mismatch for {name}: expected {h}, got {hasher.hexdigest()}", file=sys.stderr)
+        sys.exit(1)
     downloaded += 1
 
 if downloaded == 0:
@@ -169,11 +190,21 @@ fetch_ubuntu_snapshot() {
   echo "Attempting Ubuntu snapshot/Launchpad download for ${pkg} ${ver}..."
 
   python3 -c '
-import sys, json, urllib.request, urllib.parse, os
+import sys, json, urllib.request, urllib.parse, shutil, os
 
 pkg = sys.argv[1]
 ver = sys.argv[2]
-out_dir = sys.argv[3]
+out_dir = os.path.realpath(sys.argv[3])
+
+def is_trusted_launchpad_host(host):
+    host = (host or "").lower()
+    return (
+        host == "launchpad.net"
+        or host.endswith(".launchpad.net")
+        or host.endswith(".launchpadcontent.net")
+        or host == "ubuntu.com"
+        or host.endswith(".ubuntu.com")
+    )
 
 query = urllib.parse.urlencode({
     "ws.op": "getPublishedSources",
@@ -196,6 +227,9 @@ for entry in entries:
     pub_url = entry.get("self_link")
     if not pub_url:
         continue
+    parsed_pub = urllib.parse.urlparse(pub_url)
+    if parsed_pub.scheme != "https" or parsed_pub.netloc.lower() != "api.launchpad.net":
+        continue
     req_files = urllib.request.Request(f"{pub_url}?ws.op=sourceFileUrls", headers={"User-Agent": "pod-migration-gpl-source-packager"})
     try:
         with urllib.request.urlopen(req_files, timeout=30) as f_resp:
@@ -212,12 +246,22 @@ if not file_urls:
 
 downloaded = 0
 for u in file_urls:
-    name = u.rstrip("/").split("/")[-1]
-    dest = os.path.join(out_dir, name)
+    parsed_u = urllib.parse.urlparse(u)
+    if parsed_u.scheme != "https" or not is_trusted_launchpad_host(parsed_u.hostname):
+        print(f"ERROR: refusing untrusted source URL {u!r} for {pkg} {ver}", file=sys.stderr)
+        sys.exit(1)
+    name = urllib.parse.unquote(parsed_u.path.rstrip("/").split("/")[-1])
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name or os.path.basename(name) != name:
+        print(f"ERROR: unsafe filename {name!r} from Launchpad URL {u!r}", file=sys.stderr)
+        sys.exit(1)
+    dest = os.path.realpath(os.path.join(out_dir, name))
+    if os.path.dirname(dest) != out_dir:
+        print(f"ERROR: destination path escapes output directory: {name!r}", file=sys.stderr)
+        sys.exit(1)
     print(f"Downloading {name} from {u}...")
     req_dl = urllib.request.Request(u, headers={"User-Agent": "pod-migration-gpl-source-packager"})
     with urllib.request.urlopen(req_dl, timeout=60) as f_in, open(dest, "wb") as f_out:
-        f_out.write(f_in.read())
+        shutil.copyfileobj(f_in, f_out)
     downloaded += 1
 
 if downloaded == 0:
@@ -389,8 +433,8 @@ if [[ ! -f "${AGENT_DOCKERFILE}" ]]; then
   exit 1
 fi
 DEBIAN_SNAPSHOT="$(grep -m1 '^ARG DEBIAN_SNAPSHOT=' "${AGENT_DOCKERFILE}" | cut -d= -f2 | tr -d '[:space:]' || true)"
-if [[ -z "${DEBIAN_SNAPSHOT}" ]]; then
-  echo "ERROR: failed to parse ARG DEBIAN_SNAPSHOT= from ${AGENT_DOCKERFILE}" >&2
+if [[ -z "${DEBIAN_SNAPSHOT}" || ! "${DEBIAN_SNAPSHOT}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+  echo "ERROR: failed to parse valid ARG DEBIAN_SNAPSHOT= timestamp from ${AGENT_DOCKERFILE} (got '${DEBIAN_SNAPSHOT}')" >&2
   exit 1
 fi
 DEBIAN_FORKY_IMAGE="$(awk '/^FROM debian:forky@sha256:/ {print $2; exit}' "${AGENT_DOCKERFILE}")"
@@ -566,30 +610,32 @@ fi
 # Fetch Debian sources from pinned snapshot.debian.org (with snapshot API fallback)
 printf '%s\n' "${DEBIAN_PACKAGES[@]}" > "${TMP_DIR}/sources/debian/packages.txt"
 
+# shellcheck disable=SC2016 # snapshot is expanded inside the container shell
 "${SUDO_PREFIX[@]+"${SUDO_PREFIX[@]}"}" "${DOCKER_BIN}" run --rm \
   -v "${TMP_DIR}/sources/debian:/out" \
   -v "${SCRIPT_DIR}:/scripts:ro" \
-  "${DEBIAN_FORKY_IMAGE}" bash -c "
+  "${DEBIAN_FORKY_IMAGE}" bash -c '
     set -eux
-    printf '%s\n' \
-      'Types: deb deb-src' \
-      'URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}' \
-      'Suites: forky forky-updates' \
-      'Components: main' \
-      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
-      'Check-Valid-Until: no' \
-      '' \
-      'Types: deb deb-src' \
-      'URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}' \
-      'Suites: forky-security' \
-      'Components: main' \
-      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
-      'Check-Valid-Until: no' \
+    snapshot="$1"
+    printf "%s\n" \
+      "Types: deb deb-src" \
+      "URIs: http://snapshot.debian.org/archive/debian/${snapshot}" \
+      "Suites: forky forky-updates" \
+      "Components: main" \
+      "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp" \
+      "Check-Valid-Until: no" \
+      "" \
+      "Types: deb deb-src" \
+      "URIs: http://snapshot.debian.org/archive/debian-security/${snapshot}" \
+      "Suites: forky-security" \
+      "Components: main" \
+      "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp" \
+      "Check-Valid-Until: no" \
       >/etc/apt/sources.list.d/debian.sources
     apt-get update --error-on=any
     apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates python3
     /scripts/package_gpl_sources.sh --internal-fetch-distro debian --manifest /out/packages.txt --out-dir /out
-  "
+  ' _ "${DEBIAN_SNAPSHOT}"
 rm -f "${TMP_DIR}/sources/debian/packages.txt"
 
 # Fetch Ubuntu runtime sources
@@ -671,12 +717,18 @@ if ! grep -q '^sources/debian/' <<< "${ARCHIVE_LISTING}" || ! grep -q '^sources/
   exit 1
 fi
 
+escape_ere() {
+  # shellcheck disable=SC2016 # $ is a literal regex metacharacter inside single quotes
+  printf '%s' "$1" | sed -e 's/[.[\*^$()+?{|}\\]/\\&/g'
+}
+
 validate_archive_distro_entries() {
   local distro="$1"
   shift
-  local line pkg ver ver_no_epoch
+  local line pkg pkg_re ver ver_no_epoch
   for line in "$@"; do
     read -r pkg ver _ <<< "${line}"
+    pkg_re="$(escape_ere "${pkg}")"
     if [[ -n "${ver:-}" ]]; then
       ver_no_epoch="$(strip_epoch "${ver}")"
       if ! grep -Fqx "sources/${distro}/${pkg}_${ver_no_epoch}.dsc" <<< "${ARCHIVE_LISTING}"; then
@@ -684,12 +736,12 @@ validate_archive_distro_entries() {
         return 1
       fi
     else
-      if ! grep -Eq "^sources/${distro}/${pkg}_[^/]*\.dsc$" <<< "${ARCHIVE_LISTING}"; then
+      if ! grep -Eq "^sources/${distro}/${pkg_re}_[^/]*\.dsc$" <<< "${ARCHIVE_LISTING}"; then
         echo "ERROR: archive missing .dsc entry for ${distro} package ${pkg}" >&2
         return 1
       fi
     fi
-    if ! grep -Eq "^sources/${distro}/${pkg}_.*\.(tar\.|diff\.)" <<< "${ARCHIVE_LISTING}"; then
+    if ! grep -Eq "^sources/${distro}/${pkg_re}_.*\.(tar\.|diff\.)" <<< "${ARCHIVE_LISTING}"; then
       echo "ERROR: archive missing source tarball entry for ${distro} package ${pkg}${ver:+ (${ver})}" >&2
       return 1
     fi
