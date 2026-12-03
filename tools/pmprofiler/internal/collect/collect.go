@@ -55,6 +55,38 @@ type Options struct {
 	MetricsEvery time.Duration
 	GCSEvery     time.Duration
 	Scenario     string // free-form scenario tag stored in meta.json
+	// SnapshotGroups are the snapshot engine API groups to watch (all
+	// resources in each group). Empty means DefaultSnapshotGroups.
+	SnapshotGroups []string
+}
+
+// DefaultSnapshotGroups are the API groups of the two snapshot engines the
+// controller ships with: GKE Pod Snapshots and the CRIU engine (#135). A
+// cluster that runs CRIU under another group passes it with
+// --snapshot-groups.
+var DefaultSnapshotGroups = []string{"podsnapshot.gke.io", "criu.podmigration.gke.io"}
+
+// optionalGroup is watched when present and skipped silently otherwise.
+const optionalGroup = "pod-migrate.io"
+
+// watchGroups returns the API groups the collector discovers and watches:
+// the controller's group, each snapshot group once, then the optional
+// cross-system group.
+func watchGroups(snapshotGroups []string) []string {
+	if len(snapshotGroups) == 0 {
+		snapshotGroups = DefaultSnapshotGroups
+	}
+	groups := []string{"podmigration.gke.io"}
+	seen := map[string]bool{"podmigration.gke.io": true, optionalGroup: true}
+	for _, g := range snapshotGroups {
+		g = strings.TrimSpace(g)
+		if g == "" || seen[g] {
+			continue
+		}
+		seen[g] = true
+		groups = append(groups, g)
+	}
+	return append(groups, optionalGroup)
 }
 
 // watchTarget describes one resource stream.
@@ -106,10 +138,10 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// CRDs are resolved by discovery so the collector keeps working if the
 	// addon or controller bumps its API version.
-	for _, group := range []string{"podmigration.gke.io", "podsnapshot.gke.io", "pod-migrate.io"} {
+	for _, group := range watchGroups(o.SnapshotGroups) {
 		gvrs, err := discoverGroup(disc, group)
 		if err != nil {
-			if group != "pod-migrate.io" {
+			if group != optionalGroup {
 				log.Printf("discovery %s: %v (group skipped)", group, err)
 				rec.Error("discovery:"+group, err)
 			}
@@ -303,10 +335,11 @@ func prune(u *unstructured.Unstructured) {
 
 func writeMeta(ctx context.Context, o Options, cs *kubernetes.Clientset, disc discovery.DiscoveryInterface) error {
 	meta := map[string]any{
-		"scenario":  o.Scenario,
-		"namespace": o.Namespace,
-		"startedAt": time.Now().UTC().Format(time.RFC3339),
-		"gcsBucket": o.GCSBucket,
+		"scenario":      o.Scenario,
+		"namespace":     o.Namespace,
+		"startedAt":     time.Now().UTC().Format(time.RFC3339),
+		"gcsBucket":     o.GCSBucket,
+		"watchedGroups": watchGroups(o.SnapshotGroups),
 	}
 	if v, err := disc.ServerVersion(); err == nil {
 		meta["serverVersion"] = v.GitVersion

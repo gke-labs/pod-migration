@@ -160,7 +160,7 @@ apt-get source -d criu=<version>
 
 ### 4.3 Release Source Bundles
 
-For each tagged project release publishing container images (e.g. `v0.1.0-alpha`), a complete standalone source code archive (`criu-gpl-source-<version>.tar.gz`) containing the exact upstream source code and distribution patches corresponding to the bundled CRIU binary and libraries is packaged and attached directly to the GitHub Release.
+For each tagged project release publishing container images (e.g. `v0.1.0-alpha`), a complete standalone source code archive (`pod-migration-gpl-sources-<version>.tar.gz`), manifest (`pod-migration-gpl-sources-<version>.manifest.txt`), and checksum (`pod-migration-gpl-sources-<version>.sha256`) containing the exact upstream source code and distribution patches corresponding to the bundled CRIU binary and libraries is packaged and attached directly to the GitHub Release.
 
 A script (`tools/release/package_gpl_sources.sh`) is provided in this repository to automate the generation and cryptographic checksum verification of this archive, supporting build-time package version manifests (`package-versions.txt`).
 

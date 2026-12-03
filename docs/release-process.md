@@ -125,21 +125,25 @@ Run the automated packaging script to extract the matching Debian source package
 # Package matching source files into ./dist
 cid="$(docker create "${AGENT_IMG}")"
 docker cp "${cid}:/opt/criu-bundle/licenses/package-versions.txt" /tmp/agent-package-versions.txt
+docker cp "${cid}:/licenses/runtime-package-versions.txt" /tmp/agent-runtime-package-versions.txt
 docker rm "${cid}" >/dev/null
 ./tools/release/package_gpl_sources.sh --version "${VERSION}" --output-dir dist/ \
-  --package-versions /tmp/agent-package-versions.txt
+  --package-versions /tmp/agent-package-versions.txt \
+  --runtime-package-versions /tmp/agent-runtime-package-versions.txt
 ```
 
 This generates:
 
-- `dist/criu-gpl-source-${VERSION}.tar.gz`
-- `dist/criu-gpl-source-${VERSION}.tar.gz.sha256`
+- `dist/pod-migration-gpl-sources-${VERSION}.tar.gz`
+- `dist/pod-migration-gpl-sources-${VERSION}.manifest.txt`
+- `dist/pod-migration-gpl-sources-${VERSION}.sha256`
 
 Verify the archive contents:
 
 ```bash
-tar -ztvf "dist/criu-gpl-source-${VERSION}.tar.gz"
-cat "dist/criu-gpl-source-${VERSION}.tar.gz.sha256"
+tar -ztvf "dist/pod-migration-gpl-sources-${VERSION}.tar.gz"
+cat "dist/pod-migration-gpl-sources-${VERSION}.manifest.txt"
+cat "dist/pod-migration-gpl-sources-${VERSION}.sha256"
 ```
 
 ---
@@ -161,8 +165,9 @@ Create the GitHub release using `gh release create`, attaching the packaged GPL/
 gh release create "${VERSION}" \
   --title "Release ${VERSION}" \
   --notes-file release_notes.md \
-  dist/criu-gpl-source-${VERSION}.tar.gz \
-  dist/criu-gpl-source-${VERSION}.tar.gz.sha256
+  "dist/pod-migration-gpl-sources-${VERSION}.tar.gz" \
+  "dist/pod-migration-gpl-sources-${VERSION}.manifest.txt" \
+  "dist/pod-migration-gpl-sources-${VERSION}.sha256"
 ```
 
 ### 6.3 Link GPL Source in Release Notes
@@ -175,5 +180,5 @@ Ensure the release notes explicitly reference the attached GPL source archive an
 The CRIU node agent image (`pod-migration-criu-agent`) redistributes pre-compiled binaries of CRIU and shared libraries licensed under GPL-2.0 and LGPL-2.1.
 
 - Complete third-party license notices: [docs/third-party-licenses.md](docs/third-party-licenses.md)
-- Matching source code archive: Attached to this release as `criu-gpl-source-${VERSION}.tar.gz`
+- Matching source code archive: Attached to this release as `pod-migration-gpl-sources-${VERSION}.tar.gz`
 ```
