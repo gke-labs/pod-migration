@@ -76,23 +76,33 @@ verify_fetched_package() {
   local pkg="$1"
   local ver="$2"
   local out_dir="$3"
-  local pattern=""
 
   if [[ -n "${ver}" ]]; then
     local ver_no_epoch
     ver_no_epoch="$(strip_epoch "${ver}")"
-    pattern="${pkg}_${ver_no_epoch}*"
+    local dsc_file="${out_dir}/${pkg}_${ver_no_epoch}.dsc"
+    if [[ ! -s "${dsc_file}" ]]; then
+      echo "ERROR: missing or empty exact .dsc file for ${pkg}=${ver} (expected ${dsc_file})" >&2
+      return 1
+    fi
   else
-    pattern="${pkg}_*"
+    local dsc_matches=()
+    while IFS= read -r -d '' f; do
+      [[ -s "$f" ]] && dsc_matches+=("$f")
+    done < <(find "${out_dir}" -maxdepth 1 -type f -name "${pkg}_*.dsc" -print0 2>/dev/null || true)
+    if [[ ${#dsc_matches[@]} -eq 0 ]]; then
+      echo "ERROR: missing or empty .dsc file for ${pkg} in ${out_dir}" >&2
+      return 1
+    fi
   fi
 
-  local matches=()
+  local archive_matches=()
   while IFS= read -r -d '' f; do
-    matches+=("$f")
-  done < <(find "${out_dir}" -maxdepth 1 -type f -name "${pattern}" -print0 2>/dev/null || true)
+    [[ -s "$f" ]] && archive_matches+=("$f")
+  done < <(find "${out_dir}" -maxdepth 1 -type f \( -name "${pkg}_*.tar.*" -o -name "${pkg}_*.diff.*" \) -print0 2>/dev/null || true)
 
-  if [[ ${#matches[@]} -eq 0 ]]; then
-    echo "ERROR: missing or mismatched source files for ${pkg}${ver:+=${ver}} in ${out_dir} (expected ${pattern})" >&2
+  if [[ ${#archive_matches[@]} -eq 0 ]]; then
+    echo "ERROR: missing or empty source archive tarball for ${pkg}${ver:+=${ver}} in ${out_dir}" >&2
     return 1
   fi
   return 0
@@ -159,13 +169,18 @@ fetch_ubuntu_snapshot() {
   echo "Attempting Ubuntu snapshot/Launchpad download for ${pkg} ${ver}..."
 
   python3 -c '
-import sys, json, urllib.request, os
+import sys, json, urllib.request, urllib.parse, os
 
 pkg = sys.argv[1]
 ver = sys.argv[2]
 out_dir = sys.argv[3]
 
-url = f"https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&source_name={pkg}&version={ver}"
+query = urllib.parse.urlencode({
+    "ws.op": "getPublishedSources",
+    "source_name": pkg,
+    "version": ver,
+})
+url = f"https://api.launchpad.net/1.0/ubuntu/+archive/primary?{query}"
 req = urllib.request.Request(url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
 
 entries = []
@@ -348,6 +363,7 @@ elif [[ ! -f "${IMAGES_FILE}" ]]; then
   exit 1
 fi
 
+RELEASE_IMAGES=()
 if [[ -n "${IMAGES_FILE}" ]]; then
   if [[ -n "${VERSION}" ]]; then
     export IMAGE_TAG="${VERSION}"
@@ -366,16 +382,24 @@ if [[ -z "${VERSION}" ]]; then
   fi
 fi
 
-# Extract pinned Debian snapshot timestamp from agent Dockerfile if available.
+# Extract pinned Debian forky base image and snapshot timestamp from agent Dockerfile.
 AGENT_DOCKERFILE="${REPO_ROOT}/engines/criu/build/agent/Dockerfile"
-DEBIAN_SNAPSHOT=""
-if [[ -f "${AGENT_DOCKERFILE}" ]]; then
-  DEBIAN_SNAPSHOT="$(grep -m1 '^ARG DEBIAN_SNAPSHOT=' "${AGENT_DOCKERFILE}" | cut -d= -f2 || true)"
+if [[ ! -f "${AGENT_DOCKERFILE}" ]]; then
+  echo "ERROR: agent Dockerfile not found: ${AGENT_DOCKERFILE}" >&2
+  exit 1
 fi
-: "${DEBIAN_SNAPSHOT:=20261123T000000Z}"
+DEBIAN_SNAPSHOT="$(grep -m1 '^ARG DEBIAN_SNAPSHOT=' "${AGENT_DOCKERFILE}" | cut -d= -f2 | tr -d '[:space:]' || true)"
+if [[ -z "${DEBIAN_SNAPSHOT}" ]]; then
+  echo "ERROR: failed to parse ARG DEBIAN_SNAPSHOT= from ${AGENT_DOCKERFILE}" >&2
+  exit 1
+fi
+DEBIAN_FORKY_IMAGE="$(awk '/^FROM debian:forky@sha256:/ {print $2; exit}' "${AGENT_DOCKERFILE}")"
+if [[ -z "${DEBIAN_FORKY_IMAGE}" ]]; then
+  echo "ERROR: failed to parse pinned FROM debian:forky@sha256:... image from ${AGENT_DOCKERFILE}" >&2
+  exit 1
+fi
 
-# Load Debian CRIU bundle GPL/LGPL packages from --package-versions, local agent image,
-# or the pinned package-versions.lock file.
+# Load Debian CRIU bundle GPL/LGPL packages from --package-versions or package-versions.lock.
 DEBIAN_PACKAGES=()
 DEFAULT_LOCK_FILE="${REPO_ROOT}/engines/criu/build/agent/package-versions.lock"
 if [[ -n "${PACKAGE_VERSIONS_FILE}" ]]; then
@@ -415,10 +439,12 @@ if [[ -n "${RUNTIME_VERSIONS_FILE}" ]]; then
   done < "${RUNTIME_VERSIONS_FILE}"
 else
   UBUNTU_PACKAGES=(
+    "glibc"
     "util-linux"
     "iptables"
     "bash"
     "coreutils"
+    "ca-certificates"
   )
 fi
 
@@ -443,6 +469,7 @@ elif [[ "${IMAGES_FILE_EXPLICIT}" -eq 1 ]]; then
   echo "ERROR: images file missing" >&2
   exit 1
 fi
+echo "    Debian image:     ${DEBIAN_FORKY_IMAGE}"
 echo "    Debian snapshot:  ${DEBIAN_SNAPSHOT}"
 echo "    Debian bundle packages (${#DEBIAN_PACKAGES[@]}):  ${DEBIAN_PACKAGES[*]}"
 echo "    Ubuntu runtime packages (${#UBUNTU_PACKAGES[@]}): ${UBUNTU_PACKAGES[*]}"
@@ -450,17 +477,17 @@ echo "    Ubuntu runtime packages (${#UBUNTU_PACKAGES[@]}): ${UBUNTU_PACKAGES[*]
 generate_manifest() {
   local out_file="$1"
   local release_image_lines=""
-  if [[ ${#RELEASE_IMAGES[@]} -gt 0 ]]; then
+  if declare -p RELEASE_IMAGES >/dev/null 2>&1 && [[ ${#RELEASE_IMAGES[@]} -gt 0 ]]; then
     local entry img_name
     for entry in "${RELEASE_IMAGES[@]}"; do
       img_name="${entry%%:*}"
       release_image_lines+=" - ${REGISTRY:-ghcr.io/gke-labs}/${img_name}:${VERSION}"$'\n'
     done
   else
-    release_image_lines+=" - pod-migration-controller:${VERSION}"$'\n'
-    release_image_lines+=" - pod-migration-criu-engine:${VERSION}"$'\n'
-    release_image_lines+=" - pod-migration-criu-agent:${VERSION}"$'\n'
-    release_image_lines+=" - pod-migration-criu-holder:${VERSION}"$'\n'
+    release_image_lines+=" - ${REGISTRY:-ghcr.io/gke-labs}/pod-migration-controller:${VERSION}"$'\n'
+    release_image_lines+=" - ${REGISTRY:-ghcr.io/gke-labs}/pod-migration-criu-engine:${VERSION}"$'\n'
+    release_image_lines+=" - ${REGISTRY:-ghcr.io/gke-labs}/pod-migration-criu-agent:${VERSION}"$'\n'
+    release_image_lines+=" - ${REGISTRY:-ghcr.io/gke-labs}/pod-migration-criu-holder:${VERSION}"$'\n'
   fi
 
   cat <<NOTICES > "${out_file}"
@@ -536,16 +563,30 @@ if [[ "${DOCKER_BIN}" == "docker" ]] && ! docker info >/dev/null 2>&1; then
   fi
 fi
 
-# Fetch Debian sources (with snapshot.debian.org fallback if unversioned or superseded)
+# Fetch Debian sources from pinned snapshot.debian.org (with snapshot API fallback)
 printf '%s\n' "${DEBIAN_PACKAGES[@]}" > "${TMP_DIR}/sources/debian/packages.txt"
 
 "${SUDO_PREFIX[@]+"${SUDO_PREFIX[@]}"}" "${DOCKER_BIN}" run --rm \
   -v "${TMP_DIR}/sources/debian:/out" \
   -v "${SCRIPT_DIR}:/scripts:ro" \
-  debian:forky bash -c "
+  "${DEBIAN_FORKY_IMAGE}" bash -c "
     set -eux
-    sed -i 's/Types: deb/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
-    apt-get update
+    printf '%s\n' \
+      'Types: deb deb-src' \
+      'URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}' \
+      'Suites: forky forky-updates' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      'Check-Valid-Until: no' \
+      '' \
+      'Types: deb deb-src' \
+      'URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}' \
+      'Suites: forky-security' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+      'Check-Valid-Until: no' \
+      >/etc/apt/sources.list.d/debian.sources
+    apt-get update --error-on=any
     apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates python3
     /scripts/package_gpl_sources.sh --internal-fetch-distro debian --manifest /out/packages.txt --out-dir /out
   "
@@ -586,13 +627,15 @@ if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
 fi
 
 echo "==> Creating reproducible compressed archive: ${TARGET_ARCHIVE}"
-tar \
+LC_ALL=C tar \
+  --format=gnu \
   --sort=name \
   --mtime="@${SOURCE_DATE_EPOCH}" \
   --owner=0 \
   --group=0 \
   --numeric-owner \
-  -cf - -C "${TMP_DIR}" sources/ | gzip -n > "${TARGET_ARCHIVE}"
+  --mode='u=rwX,go=rX' \
+  -cf - -C "${TMP_DIR}" sources/ | GZIP="" gzip -n > "${TARGET_ARCHIVE}"
 
 echo "==> Generating SHA-256 checksum..."
 if command -v sha256sum >/dev/null 2>&1; then
@@ -619,7 +662,7 @@ if [[ -z "${ARCHIVE_LISTING}" ]]; then
   echo "ERROR: archive listing is empty: ${TARGET_ARCHIVE}" >&2
   exit 1
 fi
-if ! grep -q '^sources/GPL_SOURCE_MANIFEST\.txt$' <<< "${ARCHIVE_LISTING}"; then
+if ! grep -Fqx 'sources/GPL_SOURCE_MANIFEST.txt' <<< "${ARCHIVE_LISTING}"; then
   echo "ERROR: archive missing sources/GPL_SOURCE_MANIFEST.txt" >&2
   exit 1
 fi
@@ -627,20 +670,34 @@ if ! grep -q '^sources/debian/' <<< "${ARCHIVE_LISTING}" || ! grep -q '^sources/
   echo "ERROR: archive missing expected debian or ubuntu source directories" >&2
   exit 1
 fi
-for line in "${DEBIAN_PACKAGES[@]}"; do
-  read -r pkg ver _ <<< "${line}"
-  if ! grep -q "^sources/debian/${pkg}_" <<< "${ARCHIVE_LISTING}"; then
-    echo "ERROR: archive missing source entry for Debian package ${pkg}${ver:+ (${ver})}" >&2
-    exit 1
-  fi
-done
-for line in "${UBUNTU_PACKAGES[@]}"; do
-  read -r pkg ver _ <<< "${line}"
-  if ! grep -q "^sources/ubuntu/${pkg}_" <<< "${ARCHIVE_LISTING}"; then
-    echo "ERROR: archive missing source entry for Ubuntu package ${pkg}${ver:+ (${ver})}" >&2
-    exit 1
-  fi
-done
+
+validate_archive_distro_entries() {
+  local distro="$1"
+  shift
+  local line pkg ver ver_no_epoch
+  for line in "$@"; do
+    read -r pkg ver _ <<< "${line}"
+    if [[ -n "${ver:-}" ]]; then
+      ver_no_epoch="$(strip_epoch "${ver}")"
+      if ! grep -Fqx "sources/${distro}/${pkg}_${ver_no_epoch}.dsc" <<< "${ARCHIVE_LISTING}"; then
+        echo "ERROR: archive missing exact .dsc entry sources/${distro}/${pkg}_${ver_no_epoch}.dsc" >&2
+        return 1
+      fi
+    else
+      if ! grep -Eq "^sources/${distro}/${pkg}_[^/]*\.dsc$" <<< "${ARCHIVE_LISTING}"; then
+        echo "ERROR: archive missing .dsc entry for ${distro} package ${pkg}" >&2
+        return 1
+      fi
+    fi
+    if ! grep -Eq "^sources/${distro}/${pkg}_.*\.(tar\.|diff\.)" <<< "${ARCHIVE_LISTING}"; then
+      echo "ERROR: archive missing source tarball entry for ${distro} package ${pkg}${ver:+ (${ver})}" >&2
+      return 1
+    fi
+  done
+}
+
+validate_archive_distro_entries debian "${DEBIAN_PACKAGES[@]}"
+validate_archive_distro_entries ubuntu "${UBUNTU_PACKAGES[@]}"
 
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "${OUTPUT_DIR}" && sha256sum -c "${CHECKSUM_NAME}")

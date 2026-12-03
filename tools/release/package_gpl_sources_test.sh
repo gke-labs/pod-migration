@@ -56,7 +56,23 @@ for expected in \
   fi
 done
 
-# 3. Test custom --images-file, --package-versions, and --runtime-package-versions
+# 3. Test custom --images-file (including one without RELEASE_IMAGES under set -u),
+#    --package-versions, and --runtime-package-versions
+NO_ARRAY_IMAGES="${TMP_TEST_DIR}/no_array_images.env"
+cat <<'EOF' > "${NO_ARRAY_IMAGES}"
+REGISTRY="ghcr.io/noarray"
+EOF
+
+DRY_OUT_NO_ARRAY="${TMP_TEST_DIR}/dry_no_array"
+"${TARGET_SCRIPT}" --dry-run \
+  --version v1.0.0 \
+  --output-dir "${DRY_OUT_NO_ARRAY}" \
+  --images-file "${NO_ARRAY_IMAGES}" >/dev/null
+if ! grep -q "ghcr.io/noarray/pod-migration-criu-agent:v1.0.0" "${DRY_OUT_NO_ARRAY}/pod-migration-gpl-sources-v1.0.0.manifest.txt"; then
+  echo "FAIL: expected fallback image list when RELEASE_IMAGES is unset" >&2
+  exit 1
+fi
+
 CUSTOM_IMAGES="${TMP_TEST_DIR}/custom_images.env"
 cat <<'EOF' > "${CUSTOM_IMAGES}"
 REGISTRY="ghcr.io/example"
@@ -124,27 +140,30 @@ if "${TARGET_SCRIPT}" --version >/dev/null 2>&1; then
   exit 1
 fi
 
-# 5. Full offline end-to-end packaging & deterministic tarball test using mock docker
+# 5. Full offline end-to-end packaging & deterministic tarball test (across different umasks)
 MOCK_DOCKER_BIN="${TMP_TEST_DIR}/mock-docker-bin"
+MOCK_DOCKER_LOG="${TMP_TEST_DIR}/mock_docker.log"
 mkdir -p "${MOCK_DOCKER_BIN}"
 
-cat <<'EOF' > "${MOCK_DOCKER_BIN}/docker"
+cat <<EOF > "${MOCK_DOCKER_BIN}/docker"
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${1:-}" == "info" ]]; then
+if [[ "\${1:-}" == "info" ]]; then
   exit 0
 fi
-if [[ "${1:-}" != "run" ]]; then
+if [[ "\${1:-}" != "run" ]]; then
   exit 0
 fi
 
+echo "docker \$*" >> "${MOCK_DOCKER_LOG}"
+
 OUT_HOST_DIR=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
     -v)
-      spec="$2"
-      if [[ "${spec}" == *":/out" ]]; then
-        OUT_HOST_DIR="${spec%:/out}"
+      spec="\$2"
+      if [[ "\${spec}" == *":/out" ]]; then
+        OUT_HOST_DIR="\${spec%:/out}"
       fi
       shift 2
       ;;
@@ -154,44 +173,63 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${OUT_HOST_DIR}" || ! -f "${OUT_HOST_DIR}/packages.txt" ]]; then
+if [[ -z "\${OUT_HOST_DIR}" || ! -f "\${OUT_HOST_DIR}/packages.txt" ]]; then
   echo "mock docker: missing /out mount or packages.txt" >&2
   exit 1
 fi
 
-while read -r pkg ver _ || [[ -n "${pkg}" ]]; do
-  [[ -z "${pkg}" || "${pkg}" =~ ^# ]] && continue
-  ver_no_epoch="${ver#*:}"
-  if [[ -n "${MOCK_SKIP_PKG:-}" && "${pkg}" == "${MOCK_SKIP_PKG}" ]]; then
+while read -r pkg ver _ || [[ -n "\${pkg}" ]]; do
+  [[ -z "\${pkg}" || "\${pkg}" =~ ^# ]] && continue
+  ver_no_epoch="\${ver#*:}"
+  if [[ -n "\${MOCK_SKIP_PKG:-}" && "\${pkg}" == "\${MOCK_SKIP_PKG}" ]]; then
     continue
   fi
-  if [[ -n "${MOCK_WRONG_VER_PKG:-}" && "${pkg}" == "${MOCK_WRONG_VER_PKG}" ]]; then
-    ver_no_epoch="0.0.0-wrong"
+  if [[ -n "\${MOCK_WRONG_VER_PKG:-}" && "\${pkg}" == "\${MOCK_WRONG_VER_PKG}" ]]; then
+    ver_no_epoch="\${ver_no_epoch}0"
   fi
-  printf 'Format: 3.0 (quilt)\nSource: %s\nVersion: %s\n' "${pkg}" "${ver}" > "${OUT_HOST_DIR}/${pkg}_${ver_no_epoch}.dsc"
-  printf 'fixture source for %s %s\n' "${pkg}" "${ver}" > "${OUT_HOST_DIR}/${pkg}_${ver_no_epoch}.orig.tar.gz"
-done < "${OUT_HOST_DIR}/packages.txt"
+  printf 'Format: 3.0 (quilt)\nSource: %s\nVersion: %s\n' "\${pkg}" "\${ver}" > "\${OUT_HOST_DIR}/\${pkg}_\${ver_no_epoch}.dsc"
+  if [[ -n "\${MOCK_DSC_ONLY_PKG:-}" && "\${pkg}" == "\${MOCK_DSC_ONLY_PKG}" ]]; then
+    continue
+  fi
+  printf 'fixture source for %s %s\n' "\${pkg}" "\${ver}" > "\${OUT_HOST_DIR}/\${pkg}_\${ver_no_epoch}.orig.tar.gz"
+done < "\${OUT_HOST_DIR}/packages.txt"
 EOF
 chmod +x "${MOCK_DOCKER_BIN}/docker"
 
 DIST_1="${TMP_TEST_DIR}/dist1"
 DIST_2="${TMP_TEST_DIR}/dist2"
 
-SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${PATH}" "${TARGET_SCRIPT}" \
-  --version v0.1.0-alpha \
-  --output-dir "${DIST_1}" \
-  --images-file "${CUSTOM_IMAGES}" \
-  --package-versions "${DEB_VERSIONS}" \
-  --runtime-package-versions "${UBUNTU_VERSIONS}" >/dev/null
+(
+  umask 022
+  SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${PATH}" "${TARGET_SCRIPT}" \
+    --version v0.1.0-alpha \
+    --output-dir "${DIST_1}" \
+    --images-file "${CUSTOM_IMAGES}" \
+    --package-versions "${DEB_VERSIONS}" \
+    --runtime-package-versions "${UBUNTU_VERSIONS}" >/dev/null
+)
 
 sleep 1
 
-SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${PATH}" "${TARGET_SCRIPT}" \
-  --version v0.1.0-alpha \
-  --output-dir "${DIST_2}" \
-  --images-file "${CUSTOM_IMAGES}" \
-  --package-versions "${DEB_VERSIONS}" \
-  --runtime-package-versions "${UBUNTU_VERSIONS}" >/dev/null
+(
+  umask 077
+  SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${PATH}" "${TARGET_SCRIPT}" \
+    --version v0.1.0-alpha \
+    --output-dir "${DIST_2}" \
+    --images-file "${CUSTOM_IMAGES}" \
+    --package-versions "${DEB_VERSIONS}" \
+    --runtime-package-versions "${UBUNTU_VERSIONS}" >/dev/null
+)
+
+# Verify Debian container invocation uses pinned digest image and snapshot.debian.org
+if ! grep -q "debian:forky@sha256:" "${MOCK_DOCKER_LOG}"; then
+  echo "FAIL: expected pinned debian:forky@sha256:... image in docker invocation" >&2
+  exit 1
+fi
+if ! grep -q "http://snapshot.debian.org/archive/debian/" "${MOCK_DOCKER_LOG}"; then
+  echo "FAIL: expected snapshot.debian.org APT URI in Debian docker invocation" >&2
+  exit 1
+fi
 
 TAR_1="${DIST_1}/pod-migration-gpl-sources-v0.1.0-alpha.tar.gz"
 TAR_2="${DIST_2}/pod-migration-gpl-sources-v0.1.0-alpha.tar.gz"
@@ -207,7 +245,7 @@ for f in "${TAR_1}" "${MAN_1}" "${SHA_1}"; do
 done
 
 if ! cmp -s "${TAR_1}" "${TAR_2}"; then
-  echo "FAIL: tarball generation is not deterministic across runs" >&2
+  echo "FAIL: tarball generation is not deterministic across umasks/runs" >&2
   exit 1
 fi
 if ! cmp -s "${SHA_1}" "${SHA_2}"; then
@@ -216,6 +254,13 @@ if ! cmp -s "${SHA_1}" "${SHA_2}"; then
 fi
 if ! (cd "${DIST_1}" && sha256sum -c "pod-migration-gpl-sources-v0.1.0-alpha.sha256" >/dev/null); then
   echo "FAIL: sha256sum -c verification failed" >&2
+  exit 1
+fi
+
+# Verify normalized ownership (0/0) and permissions in tar listing
+TAR_VERBOSE="$(tar --numeric-owner -tvzf "${TAR_1}")"
+if ! grep -q '^-rw-r--r-- 0/0 ' <<< "${TAR_VERBOSE}"; then
+  echo "FAIL: expected normalized 0/0 ownership and rw-r--r-- mode in tar archive" >&2
   exit 1
 fi
 
@@ -243,19 +288,31 @@ if MOCK_SKIP_PKG="gmp" SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${P
   exit 1
 fi
 
-# 7. Test failure when a source package version is mismatched
-DIST_MISMATCH="${TMP_TEST_DIR}/dist_mismatch"
+# 7. Test failure on version-prefix collision (e.g. criu_4.2.1-10.dsc vs criu 4.2.1-1)
+DIST_PREFIX="${TMP_TEST_DIR}/dist_prefix"
 if MOCK_WRONG_VER_PKG="criu" SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${PATH}" \
   "${TARGET_SCRIPT}" \
   --version v0.1.0-alpha \
-  --output-dir "${DIST_MISMATCH}" \
+  --output-dir "${DIST_PREFIX}" \
   --package-versions "${DEB_VERSIONS}" \
   --runtime-package-versions "${UBUNTU_VERSIONS}" >/dev/null 2>&1; then
-  echo "FAIL: expected failure when source file version for criu is mismatched" >&2
+  echo "FAIL: expected failure on version-prefix collision for criu" >&2
   exit 1
 fi
 
-# 8. Test --internal-fetch-distro executes exact pkg=ver apt-get calls
+# 8. Test failure on .dsc-only download without source archive tarball
+DIST_DSC_ONLY="${TMP_TEST_DIR}/dist_dsc_only"
+if MOCK_DSC_ONLY_PKG="criu" SOURCE_DATE_EPOCH=1700000000 PATH="${MOCK_DOCKER_BIN}:${PATH}" \
+  "${TARGET_SCRIPT}" \
+  --version v0.1.0-alpha \
+  --output-dir "${DIST_DSC_ONLY}" \
+  --package-versions "${DEB_VERSIONS}" \
+  --runtime-package-versions "${UBUNTU_VERSIONS}" >/dev/null 2>&1; then
+  echo "FAIL: expected failure when only .dsc is present without source tarball" >&2
+  exit 1
+fi
+
+# 9. Test --internal-fetch-distro executes exact pkg=ver apt-get calls
 MOCK_BIN_DIR="${TMP_TEST_DIR}/mock-bin"
 mkdir -p "${MOCK_BIN_DIR}"
 MOCK_LOG="${TMP_TEST_DIR}/mock_apt.log"
@@ -267,7 +324,8 @@ target="\${3}"
 pkg="\${target%%=*}"
 ver="\${target#*=}"
 ver_no_epoch="\${ver#*:}"
-touch "\${pkg}_\${ver_no_epoch}.dsc"
+echo "Format: 3.0 (quilt)" > "\${pkg}_\${ver_no_epoch}.dsc"
+echo "source" > "\${pkg}_\${ver_no_epoch}.orig.tar.gz"
 exit 0
 EOF
 chmod +x "${MOCK_BIN_DIR}/apt-get"
@@ -295,7 +353,7 @@ if ! grep -q "apt-get source -d libnl3=3.12.0-2" "${MOCK_LOG}"; then
   exit 1
 fi
 
-# 9. Test snapshot fallback is invoked when apt-get source fails, and fails cleanly when package is missing
+# 10. Test snapshot fallback is invoked when apt-get source fails, and fails cleanly when package is missing
 MOCK_FAIL_BIN="${TMP_TEST_DIR}/mock-fail-bin"
 mkdir -p "${MOCK_FAIL_BIN}"
 MOCK_FAIL_LOG="${TMP_TEST_DIR}/mock_fail_apt.log"

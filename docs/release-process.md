@@ -125,9 +125,11 @@ Run the automated packaging script to extract the matching Debian source package
 # Package matching source files into ./dist
 cid="$(docker create "${AGENT_IMG}")"
 docker cp "${cid}:/opt/criu-bundle/licenses/package-versions.txt" /tmp/agent-package-versions.txt
+docker cp "${cid}:/licenses/runtime-package-versions.txt" /tmp/agent-runtime-package-versions.txt
 docker rm "${cid}" >/dev/null
 ./tools/release/package_gpl_sources.sh --version "${VERSION}" --output-dir dist/ \
-  --package-versions /tmp/agent-package-versions.txt
+  --package-versions /tmp/agent-package-versions.txt \
+  --runtime-package-versions /tmp/agent-runtime-package-versions.txt
 ```
 
 This generates:
