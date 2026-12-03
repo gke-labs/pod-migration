@@ -4,4 +4,4 @@
 /controller/internal/invariants/ @ahahadelyaly @bnaylor
 /.github/CODEOWNERS @ahahadelyaly @bnaylor
 /verification-suite/verify_invariant_governance.sh @ahahadelyaly @bnaylor
-/.github/workflows/ @ahahadelyaly @bnaylor
+/.github/workflows/ @ahahadelyaly @bnaylor @MichelineMedhat
