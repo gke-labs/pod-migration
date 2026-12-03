@@ -11,7 +11,9 @@
 # hostNetwork agent exchanges its projected service account token at Google
 # STS instead of using the node's VM service account. Give it a bucket that
 # only the CRIU engine uses and that grants object access to those two
-# service accounts alone (patches/setup-criu-storage.sh). Hardened unpacking
+# service accounts alone, by UID: run patches/setup-criu-storage.sh with
+# CRIU_KUBE_CONTEXT after applying this file, which creates them, and again
+# whenever they are created again. Hardened unpacking
 # (R6) enforces explicit byte/entry caps and safe entry types on checkpoint.tar
 # and rootfs-diff.tar, failing closed to a cold start with ArchiveRejected.
 # Anyone who can get a token for them, has storage access through the project,
