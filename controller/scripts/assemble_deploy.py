@@ -109,9 +109,10 @@ def main():
         print(f"Error: Expected 5 webhook namespaceSelector replacements, got {webhook_sub_count}", file=sys.stderr)
         sys.exit(1)
 
-    # The restore order policy (pod-migration-restore-order).
-    if policy_sub_count != 1:
-        print(f"Error: Expected 1 admission policy namespaceSelector replacement, got {policy_sub_count}", file=sys.stderr)
+    # The restore order policies (pod-migration-restore-order and
+    # pod-migration-restore-order-on-bind).
+    if policy_sub_count != 2:
+        print(f"Error: Expected 2 admission policy namespaceSelector replacements, got {policy_sub_count}", file=sys.stderr)
         sys.exit(1)
 
     new_deploy_content = '---\n'.join(documents)

@@ -523,7 +523,8 @@ webhooks:
 # It is an admission policy, not a webhook: the API server evaluates it
 # itself, so it doesn't depend on the controller being up, and a controller
 # rollout can't block pod updates. matchConditions skip every update that
-# leaves the restore orders as they are, so labels (including removing
+# leaves the restore orders as they are, except opting in a pod that carries
+# a GKE restore order (below), so other label changes (including removing
 # pod-migration.gke.io/enabled to opt out), other annotations, the spec and
 # the kubelet's status writes go through as before.
 #
@@ -535,9 +536,16 @@ webhooks:
 # order before or after the update: only the controller's service account may set,
 # change or remove a restore order.
 #
-# The validation below names the controller's service account, namespace
-# included. An install that renames the namespace or the service account must
-# change it there too, or the controller itself is denied.
+# Opting in: a pod that isn't opted in may carry a GKE restore order that
+# someone else set, such as a Kubeflow workspace restore (#55). Only the
+# controller may opt such a pod in (pod-migration.gke.io/enabled becomes
+# "true") while that order is non-empty, or the order would stay on a pod that
+# is now opted in. To opt in such a pod, set podsnapshot.gke.io/ps-name to ""
+# first, then add the label.
+#
+# The isController variable below names the controller's service account,
+# namespace included. An install that renames the namespace or the service
+# account must change it there too, or the controller itself is denied.
 #
 # To change a restore order by hand in an emergency, set the binding's
 # validationActions to ["Audit"], and back to ["Deny"] afterwards (see the
@@ -567,7 +575,8 @@ spec:
             - kube-system
   matchConditions:
     # True on CREATE if non-controller request carries non-GKE restore annotation (<group>/ps-name != podsnapshot.gke.io/ps-name),
-    # or on UPDATE when a <group>/ps-name annotation is added, changed or removed on a pod opted into migration.
+    # or on UPDATE when a <group>/ps-name annotation is added, changed or removed on a pod opted into migration,
+    # or on UPDATE when the pod is opted in while it carries a non-empty GKE restore order (the last branch).
     - name: restore-order-changed
       expression: >-
         (request.operation == 'CREATE' &&
@@ -588,13 +597,44 @@ spec:
         (has(oldObject.metadata.labels) && 'pod-migration.gke.io/enabled' in oldObject.metadata.labels && oldObject.metadata.labels['pod-migration.gke.io/enabled'] == 'true') ||
         (has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.endsWith('/ps-name') && k != 'podsnapshot.gke.io/ps-name')) ||
         (has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k, k.endsWith('/ps-name') && k != 'podsnapshot.gke.io/ps-name'))))
-  validations:
+        ||
+        (request.operation == 'UPDATE' &&
+        !(has(oldObject.metadata.labels) && 'pod-migration.gke.io/enabled' in oldObject.metadata.labels && oldObject.metadata.labels['pod-migration.gke.io/enabled'] == 'true') &&
+        has(object.metadata.labels) && 'pod-migration.gke.io/enabled' in object.metadata.labels && object.metadata.labels['pod-migration.gke.io/enabled'] == 'true' &&
+        has(object.metadata.annotations) && 'podsnapshot.gke.io/ps-name' in object.metadata.annotations && object.metadata.annotations['podsnapshot.gke.io/ps-name'] != '')
+  variables:
     # The controller's service account: the namespace and name of the
     # ServiceAccount in this file.
-    - expression: >-
-        request.operation == 'UPDATE' &&
+    - name: isController
+      expression: >-
         request.userInfo.username ==
         'system:serviceaccount:pod-migration-system:pod-migration-controller'
+    # The update opts the pod in while it carries a non-empty GKE restore
+    # order: the last branch of the matchCondition again, since
+    # matchConditions can't read variables. That branch and the last
+    # validation deny such an update; this variable only picks the message.
+    - name: optsInWithOrder
+      expression: >-
+        request.operation == 'UPDATE' &&
+        !(has(oldObject.metadata.labels) && 'pod-migration.gke.io/enabled' in oldObject.metadata.labels && oldObject.metadata.labels['pod-migration.gke.io/enabled'] == 'true') &&
+        has(object.metadata.labels) && 'pod-migration.gke.io/enabled' in object.metadata.labels && object.metadata.labels['pod-migration.gke.io/enabled'] == 'true' &&
+        has(object.metadata.annotations) && 'podsnapshot.gke.io/ps-name' in object.metadata.annotations && object.metadata.annotations['podsnapshot.gke.io/ps-name'] != ''
+  validations:
+    # Opting in a pod that carries a GKE restore order: only the controller.
+    # The API server reports the first validation that fails, so this one
+    # comes first to say how to opt such a pod in.
+    - expression: >-
+        !variables.optsInWithOrder || variables.isController
+      message: >-
+        only the Pod Migration controller may opt a pod into migration
+        (pod-migration.gke.io/enabled: "true") while it carries a restore order
+        (podsnapshot.gke.io/ps-name); if the pod was restored outside a
+        migration, for example by a Kubeflow workspace restore, set
+        podsnapshot.gke.io/ps-name to "" first, then add the label
+      reason: Forbidden
+    # Every other matched request: only the controller, and only on UPDATE.
+    - expression: >-
+        request.operation == 'UPDATE' && variables.isController
       message: >-
         only the Pod Migration controller may set, change or remove a restore
         order (<group>/ps-name) on an existing pod that is opted into migration,
@@ -607,6 +647,72 @@ metadata:
   name: pod-migration-restore-order
 spec:
   policyName: pod-migration-restore-order
+  validationActions: ["Deny"]
+---
+# Restore orders on pod bindings (C10 R1). When a scheduler binds a pod to a
+# node, it creates a Binding (pods/binding, or the older bindings resource),
+# and the API server copies the Binding's annotations (and, on recent
+# Kubernetes versions, its labels) onto the pod without a pod update, so pod-migration-restore-order never sees them. This
+# policy denies a Binding that carries a restore order (<group>/ps-name, for
+# any engine's group and any value, the cold-start bypass "" included) or the
+# opt-in label pod-migration.gke.io/enabled. Bindings without them, such as
+# the default scheduler's, go through.
+#
+# There is no exemption for any user or service account: the controller
+# writes restore orders on the pod itself and never creates a Binding, and no
+# scheduler needs these keys to bind a pod.
+#
+# In an emergency, set the binding's validationActions to ["Audit"], and back
+# to ["Deny"] afterwards (see the README). While it is Audit, anyone who may
+# bind pods can set a restore order or opt a pod in through a Binding.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pod-migration-restore-order-on-bind
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        # The same Binding reaches the API server through either resource.
+        resources: ["bindings", "pods/binding"]
+        scope: Namespaced
+    namespaceSelector:
+      matchLabels:
+        pod-migration.gke.io/managed: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - pod-migration-system
+            - kube-system
+  validations:
+    # No restore order, whatever its group or value.
+    - expression: >-
+        !has(object.metadata.annotations) ||
+        !object.metadata.annotations.exists(k, k.endsWith('/ps-name'))
+      message: >-
+        a pod binding may not carry a restore order (<group>/ps-name); only the
+        Pod Migration controller sets one, on the pod
+      reason: Forbidden
+    # No opt-in label, so a Binding can't opt in a pod that carries a restore
+    # order (see pod-migration-restore-order).
+    - expression: >-
+        !has(object.metadata.labels) ||
+        !('pod-migration.gke.io/enabled' in object.metadata.labels)
+      message: >-
+        a pod binding may not set the opt-in label pod-migration.gke.io/enabled;
+        set it on the pod or its template
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pod-migration-restore-order-on-bind
+spec:
+  policyName: pod-migration-restore-order-on-bind
   validationActions: ["Deny"]
 ---
 apiVersion: policy/v1

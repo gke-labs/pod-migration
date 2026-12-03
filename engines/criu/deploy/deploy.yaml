@@ -607,6 +607,70 @@ spec:
   policyName: pod-migrate-psengine-restore-status
   validationActions: ["Deny"]
 ---
+# The restore outcome on pod bindings (#233). When a scheduler binds a pod to
+# a node, it creates a Binding (pods/binding, or the older bindings resource),
+# and the API server copies the Binding's annotations onto the pod without a
+# pod update, so pod-migrate-psengine-restore-status never sees them. This
+# policy denies a Binding that carries pod-migrate.io/psengine-restore or
+# pod-migrate.io/psengine-restore-reason, whatever the value. Bindings without
+# them, such as the default scheduler's, go through.
+#
+# There is no exemption for any user or service account: the node agent
+# records the outcome on the pod itself and never creates a Binding, and no
+# scheduler needs these annotations to bind a pod.
+#
+# In an emergency, set the binding's validationActions to ["Audit"], and back
+# to ["Deny"] afterwards (see the README). While it is Audit, anyone who may
+# bind pods can record an outcome through a Binding.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pod-migrate-psengine-restore-status-on-bind
+  labels:
+    pod-migrate.io/component: psengine
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        # The same Binding reaches the API server through either resource.
+        resources: ["bindings", "pods/binding"]
+        scope: Namespaced
+    namespaceSelector:
+      matchLabels:
+        pod-migration.gke.io/managed: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - pod-migration-system
+            - pod-migration-criu-system
+  validations:
+    # Neither the outcome nor its reason, whatever the value.
+    - expression: >-
+        !has(object.metadata.annotations) ||
+        !['pod-migrate.io/psengine-restore', 'pod-migrate.io/psengine-restore-reason'].exists(k,
+        k in object.metadata.annotations)
+      message: >-
+        a pod binding may not carry a restore outcome
+        (pod-migrate.io/psengine-restore) or its reason
+        (pod-migrate.io/psengine-restore-reason); only the CRIU node agent
+        records them, on the pod
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pod-migrate-psengine-restore-status-on-bind
+  labels:
+    pod-migrate.io/component: psengine
+spec:
+  policyName: pod-migrate-psengine-restore-status-on-bind
+  validationActions: ["Deny"]
+---
 # Pod immutability in pod-migration-criu-system. A running engine or node agent
 # pod keeps its mounted archive signing key, host mounts and service account
 # token when a container restarts with a new image, and an ephemeral container
