@@ -54,8 +54,8 @@ for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
     echo "FAIL: non-deterministic output for ${f}" >&2
     exit 1
   fi
-  if grep -q '<YOUR_' "${TAG_OUT_1}/${f}"; then
-    echo "FAIL: unexpected <YOUR_ placeholder in ${f}" >&2
+  if grep -qE '<YOUR_[^[:space:]>]*_IMAGE>' "${TAG_OUT_1}/${f}"; then
+    echo "FAIL: unexpected <YOUR_*_IMAGE> placeholder in ${f}" >&2
     exit 1
   fi
   if grep -q ':latest' "${TAG_OUT_1}/${f}"; then
@@ -63,6 +63,12 @@ for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
     exit 1
   fi
 done
+
+if ! grep -Fq '<YOUR_WORKLOAD_POOL>' "${TAG_OUT_1}/criu-engine-install.yaml" || \
+   ! grep -Fq '<YOUR_IDENTITY_PROVIDER>' "${TAG_OUT_1}/criu-engine-install.yaml"; then
+  echo "FAIL: expected <YOUR_WORKLOAD_POOL> and <YOUR_IDENTITY_PROVIDER> to remain by default" >&2
+  exit 1
+fi
 
 for expected in \
   "image: ghcr.io/gke-labs/pod-migration-controller:v0.2.0-alpha.1" \
@@ -95,10 +101,16 @@ DIGEST_OUT="${TMP_TEST_DIR}/digest-out"
   --version v1.2.3 \
   --registry us-docker.pkg.dev/example-proj/pod-migration \
   --digests-file "${DIGESTS_FILE}" \
+  --workload-pool example-proj.svc.id.goog \
+  --identity-provider https://container.googleapis.com/v1/projects/example-proj/locations/us-central1/clusters/demo \
   --output-dir "${DIGEST_OUT}" >/dev/null
 
 for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
   verify_checksum "${DIGEST_OUT}" "${f}"
+  if grep -q '<YOUR_' "${DIGEST_OUT}/${f}"; then
+    echo "FAIL: unexpected <YOUR_ placeholder in ${f} when workload identity flags are set" >&2
+    exit 1
+  fi
 done
 
 for expected in \
@@ -120,12 +132,12 @@ cp "${REPO_ROOT}/controller/deploy.yaml" "${BAD_SRC}/controller/deploy.yaml"
 cp "${REPO_ROOT}/engines/criu/deploy/crds.yaml" "${BAD_SRC}/engines/criu/deploy/crds.yaml"
 cp "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" "${BAD_SRC}/engines/criu/deploy/deploy.yaml"
 
-sed -i 's|ghcr\.io/gke-labs/pod-migration-controller:[^[:space:]]*|<YOUR_CONTROLLER_IMAGE>|' \
+sed -i 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_UNRECOGNIZED_IMAGE>|' \
   "${BAD_SRC}/controller/deploy.yaml"
 
 BAD_OUT="${TMP_TEST_DIR}/bad-out"
 if "${TARGET_SCRIPT}" --version v0.1.0-alpha --source-root "${BAD_SRC}" --output-dir "${BAD_OUT}" >/dev/null 2>&1; then
-  echo "FAIL: expected render_manifests.sh to fail when <YOUR_CONTROLLER_IMAGE> remains" >&2
+  echo "FAIL: expected render_manifests.sh to fail when <YOUR_UNRECOGNIZED_IMAGE> remains" >&2
   exit 1
 fi
 if [[ -f "${BAD_OUT}/install.yaml" ]]; then

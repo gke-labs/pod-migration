@@ -174,7 +174,7 @@ uninstall: manifests ## Uninstall CRDs from the K8s cluster.
 	kubectl delete --ignore-not-found=true -f config/crd/bases/
 
 deploy: install ## Deploy controller (Deployment + RBAC + webhooks) to the cluster.
-	sed -E 's|ghcr\.io/gke-labs/pod-migration-controller:[^[:space:]]+|$(IMG)|g' deploy.yaml | kubectl apply -f -
+	sed 's|<YOUR_CONTROLLER_IMAGE>|$(IMG)|g' deploy.yaml | kubectl apply -f -
 
 undeploy: ## Undeploy controller from the cluster.
 	@if kubectl get crd podmigrationjobs.podmigration.gke.io >/dev/null 2>&1; then \

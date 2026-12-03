@@ -44,8 +44,8 @@ TARGET_REGISTRY="${IMAGE_REGISTRY}"
 DIGESTS_FILE=""
 OUTPUT_DIR="${REPO_ROOT}/dist"
 SOURCE_ROOT="${REPO_ROOT}"
-WORKLOAD_POOL="<WORKLOAD_POOL>"
-IDENTITY_PROVIDER="<IDENTITY_PROVIDER>"
+WORKLOAD_POOL="<YOUR_WORKLOAD_POOL>"
+IDENTITY_PROVIDER="<YOUR_IDENTITY_PROVIDER>"
 
 usage() {
   local code="${1:-0}"
@@ -60,8 +60,8 @@ Options:
   --registry REGISTRY           Target container registry prefix (default: ${IMAGE_REGISTRY})
   --digests-file FILE           Optional file mapping all 4 release images to @sha256:... digests
   --output-dir DIR              Output directory for rendered manifests (default: ./dist)
-  --workload-pool POOL          Optional GKE Workload Identity pool for CRIU agent (default: <WORKLOAD_POOL>)
-  --identity-provider PROVIDER  Optional GKE identity provider for CRIU agent (default: <IDENTITY_PROVIDER>)
+  --workload-pool POOL          Optional GKE Workload Identity pool for CRIU agent (default: <YOUR_WORKLOAD_POOL>)
+  --identity-provider PROVIDER  Optional GKE identity provider for CRIU agent (default: <YOUR_IDENTITY_PROVIDER>)
   --source-root DIR             Repository root containing source manifests (default: repo root)
   -h, --help                    Show this help message
 EOF
@@ -215,10 +215,10 @@ render_yaml_bundle() {
   python3 - \
     "${out_file}" \
     "${CANONICAL_SOURCE_REGISTRY}" \
-    "${CONTROLLER_IMAGE_NAME}" "${CTRL_REF}" \
-    "${CRIU_ENGINE_IMAGE_NAME}" "${ENGINE_REF}" \
-    "${CRIU_AGENT_IMAGE_NAME}" "${AGENT_REF}" \
-    "${CRIU_HOLDER_IMAGE_NAME}" "${HOLDER_REF}" \
+    "${CONTROLLER_IMAGE_NAME}" "<YOUR_CONTROLLER_IMAGE>" "${CTRL_REF}" \
+    "${CRIU_ENGINE_IMAGE_NAME}" "<YOUR_CRIU_ENGINE_IMAGE>" "${ENGINE_REF}" \
+    "${CRIU_AGENT_IMAGE_NAME}" "<YOUR_CRIU_AGENT_IMAGE>" "${AGENT_REF}" \
+    "${CRIU_HOLDER_IMAGE_NAME}" "<YOUR_CRIU_HOLDER_IMAGE>" "${HOLDER_REF}" \
     "${WORKLOAD_POOL}" "${IDENTITY_PROVIDER}" \
     "$@" <<'PY'
 import re
@@ -227,29 +227,32 @@ import sys
 out_file = sys.argv[1]
 src_reg = re.escape(sys.argv[2])
 replacements = [
-    (sys.argv[3], sys.argv[4]),
-    (sys.argv[5], sys.argv[6]),
-    (sys.argv[7], sys.argv[8]),
-    (sys.argv[9], sys.argv[10]),
+    (sys.argv[3], sys.argv[4], sys.argv[5]),
+    (sys.argv[6], sys.argv[7], sys.argv[8]),
+    (sys.argv[9], sys.argv[10], sys.argv[11]),
+    (sys.argv[12], sys.argv[13], sys.argv[14]),
 ]
-workload_pool = sys.argv[11]
-identity_provider = sys.argv[12]
-inputs = sys.argv[13:]
+workload_pool = sys.argv[15]
+identity_provider = sys.argv[16]
+inputs = sys.argv[17:]
 
 parts = []
 for path in inputs:
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
-    # Replace canonical registry image references with target version/digest-pinned refs.
-    # Intentionally does NOT replace <YOUR_*_IMAGE> placeholders so post-render assertions fail closed.
-    for img_name, target_ref in replacements:
+    # Replace <YOUR_*_IMAGE> placeholders and any canonical registry image refs
+    # with the target version/digest-pinned references.
+    for img_name, placeholder, target_ref in replacements:
+        text = text.replace(placeholder, target_ref)
         pattern = re.compile(
             src_reg + r"/" + re.escape(img_name) + r"(?::[^\s@]+)?(?:@sha256:[0-9a-f]{64})?"
         )
         text = pattern.sub(lambda _m, r=target_ref: r, text)
-    # Substitute cluster-specific Workload Identity placeholders in rendered CRIU manifests.
-    text = text.replace("<YOUR_WORKLOAD_POOL>", workload_pool)
-    text = text.replace("<YOUR_IDENTITY_PROVIDER>", identity_provider)
+    # Substitute cluster-specific Workload Identity placeholders only when overridden.
+    if workload_pool != "<YOUR_WORKLOAD_POOL>":
+        text = text.replace("<YOUR_WORKLOAD_POOL>", workload_pool)
+    if identity_provider != "<YOUR_IDENTITY_PROVIDER>":
+        text = text.replace("<YOUR_IDENTITY_PROVIDER>", identity_provider)
 
     stripped = text.strip("\n")
     if stripped.startswith("---\n"):
@@ -322,10 +325,38 @@ assert_rendered_manifest() {
   shift
   local expected_refs=("$@")
 
-  if grep -n '<YOUR_' "${file}" >&2; then
-    echo "ERROR: rendered manifest '${file}' still contains <YOUR_ placeholder(s)" >&2
+  local disallowed_placeholders
+  disallowed_placeholders="$(python3 - "${file}" "${WORKLOAD_POOL}" "${IDENTITY_PROVIDER}" <<'PY'
+import re
+import sys
+
+path, wp, ip = sys.argv[1], sys.argv[2], sys.argv[3]
+allowed = set()
+if wp == "<YOUR_WORKLOAD_POOL>":
+    allowed.add("<YOUR_WORKLOAD_POOL>")
+if ip == "<YOUR_IDENTITY_PROVIDER>":
+    allowed.add("<YOUR_IDENTITY_PROVIDER>")
+
+bad = []
+with open(path, "r", encoding="utf-8") as f:
+    for lineno, line in enumerate(f, start=1):
+        for m in re.finditer(r"<YOUR_[^>\s]*>", line):
+            tok = m.group(0)
+            if tok not in allowed:
+                bad.append(f"{lineno}:{tok}: {line.rstrip()}")
+        # Also catch any unclosed <YOUR_ token.
+        if "<YOUR_" in line and not re.search(r"<YOUR_[^>\s]*>", line):
+            bad.append(f"{lineno}: {line.rstrip()}")
+
+if bad:
+    print("\n".join(bad))
+    sys.exit(1)
+PY
+  )" || {
+    echo "${disallowed_placeholders}" >&2
+    echo "ERROR: rendered manifest '${file}' still contains disallowed <YOUR_ placeholder(s)" >&2
     return 1
-  fi
+  }
 
   if grep -En '(^|[[:space:]=-])[^[:space:]]+:latest([[:space:]]|$|@)' "${file}" >&2; then
     echo "ERROR: rendered manifest '${file}' contains unpinned :latest image tag(s)" >&2

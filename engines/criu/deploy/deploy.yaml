@@ -37,9 +37,9 @@
 
 # Deployment manifest for the CRIU snapshot engine (engines/criu).
 #
-# Replace <YOUR_WORKLOAD_POOL> and <YOUR_IDENTITY_PROVIDER> before applying
-# (see engines/criu/README.md). To render version- or digest-pinned release
-# manifests, use tools/release/render_manifests.sh. Requires cert-manager in the
+# Replace <YOUR_CRIU_ENGINE_IMAGE>, <YOUR_CRIU_AGENT_IMAGE>,
+# <YOUR_CRIU_HOLDER_IMAGE>, <YOUR_WORKLOAD_POOL> and <YOUR_IDENTITY_PROVIDER>
+# before applying (see engines/criu/README.md). Requires cert-manager in the
 # cluster for the restore-injection webhook certificate, and Workload
 # Identity on the cluster for bucket access. The pod-migrate-agent DaemonSet
 # runs only on Linux, non-gVisor nodes labeled
@@ -236,12 +236,12 @@ spec:
       serviceAccountName: pod-migrate-psengine-controller
       containers:
         - name: engine
-          image: ghcr.io/gke-labs/pod-migration-criu-engine:v0.1.0-alpha
+          image: <YOUR_CRIU_ENGINE_IMAGE>
           imagePullPolicy: IfNotPresent
           args:
             - --leader-elect=true
             - --enable-webhooks=true
-            - --holder-image=ghcr.io/gke-labs/pod-migration-criu-holder:v0.1.0-alpha
+            - --holder-image=<YOUR_CRIU_HOLDER_IMAGE>
           ports:
             - name: webhook
               containerPort: 9443
@@ -321,7 +321,7 @@ spec:
         - operator: Exists
       containers:
         - name: agent
-          image: ghcr.io/gke-labs/pod-migration-criu-agent:v0.1.0-alpha
+          image: <YOUR_CRIU_AGENT_IMAGE>
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_NAME
