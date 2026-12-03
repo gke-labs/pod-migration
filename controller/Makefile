@@ -165,11 +165,13 @@ test-invariant-gen: ## Run unit tests for tools/invariant-gen blind-spot detecto
 test-t5-guardrail: verify-invariant-governance test-pmprofiler test-invariant-gen ## Run T5 invariant evolution pipeline self-test.
 	../verification-suite/run_guardrail_t5_evolution.sh --self-test
 
-test-gpl-source-packager: ## Run release tooling self-tests (GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, image signing).
+test-gpl-source-packager: ## Run release tooling self-tests (shared lib, GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, build/sign, image signing).
+	../tools/release/lib_test.sh
 	../tools/release/package_gpl_sources_test.sh
 	../tools/release/dockerfile_notices_test.sh
 	../tools/release/verify_notices_test.sh
 	../tools/release/render_manifests_test.sh
+	../tools/release/build_and_sign_test.sh
 	../tools/release/sign_images_test.sh
 
 install: manifests ## Install CRDs into the K8s cluster and wait for them to be ready.
