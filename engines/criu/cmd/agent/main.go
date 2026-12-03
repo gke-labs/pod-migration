@@ -374,11 +374,13 @@ type nodeWorker interface {
 	Bootstrap(ctx context.Context) error
 	RunNodeFactsLoop(ctx context.Context, interval, retry time.Duration)
 	SweepOrphanRestores(ctx context.Context) error
+	SweepCheckpointTars(ctx context.Context) error
 	RunProbeLoop(ctx context.Context, interval time.Duration)
 }
 
 // runNodeWorker bootstraps the node, starts publishing its facts, sweeps
-// orphan restores, then runs the readiness probe loop until ctx is done.
+// orphan restores and checkpoint tars left by timed-out kubelet checkpoint
+// requests, then runs the readiness probe loop until ctx is done.
 func runNodeWorker(ctx context.Context, nd nodeWorker) {
 	log := ctrl.Log.WithName("setup")
 	if err := nd.Bootstrap(ctx); err != nil {
@@ -393,6 +395,9 @@ func runNodeWorker(ctx context.Context, nd nodeWorker) {
 	go nd.RunNodeFactsLoop(ctx, node.DefaultNodeFactsInterval, node.DefaultNodeFactsRetry)
 	if err := nd.SweepOrphanRestores(ctx); err != nil {
 		log.Error(err, "orphan restore sweep failed (continuing)")
+	}
+	if err := nd.SweepCheckpointTars(ctx); err != nil {
+		log.Error(err, "checkpoint tar sweep failed (continuing)")
 	}
 	nd.RunProbeLoop(ctx, 10*time.Second)
 }

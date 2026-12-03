@@ -502,6 +502,11 @@ func TestPSMTNodeOptInLabelEligibility(t *testing.T) {
 			wantAllow: false,
 		},
 		{
+			name:      "criu-ready annotation with only the label from before the rename",
+			labels:    map[string]string{"pod-migrate.io/criu-node": "true"},
+			wantAllow: false,
+		},
+		{
 			name:      "both criu-node=true label and criu-ready=true annotation",
 			labels:    map[string]string{contract.LabelCRIUNode: "true"},
 			wantAllow: true,

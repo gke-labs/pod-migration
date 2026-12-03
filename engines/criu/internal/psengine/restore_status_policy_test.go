@@ -18,6 +18,7 @@ package psengine
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -116,5 +117,95 @@ func TestDeployManifestRestoreStatusPolicyMatchesTheAgent(t *testing.T) {
 	// The reason goes only with failed (#244).
 	if !strings.Contains(validations.String(), "'"+contract.AnnotationRestoreReason+"'") {
 		t.Errorf("the policy's validations don't check %s:\n%s", contract.AnnotationRestoreReason, validations.String())
+	}
+}
+
+// A pod binding copies its annotations onto the pod without a pod update, so
+// the policy above never sees them. The binding policy in deploy.yaml denies a
+// Binding that carries the outcome or its reason, through either resource
+// that creates one, for everyone: the agent records them on the pod itself.
+func TestDeployManifestRestoreStatusOnBindPolicy(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "deploy.yaml"))
+	if err != nil {
+		t.Fatalf("read deploy.yaml: %v", err)
+	}
+	const (
+		name       = "pod-migrate-psengine-restore-status-on-bind"
+		statusName = "pod-migrate-psengine-restore-status"
+	)
+	var (
+		policy, status *admissionregistrationv1.ValidatingAdmissionPolicy
+		binding        *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	)
+	for _, doc := range strings.Split(string(raw), "\n---") {
+		var meta struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+		}
+		if err := k8syaml.Unmarshal([]byte(doc), &meta); err != nil {
+			t.Fatalf("unmarshal a document of deploy.yaml: %v", err)
+		}
+		var into interface{}
+		switch {
+		case meta.Kind == "ValidatingAdmissionPolicy" && meta.Metadata.Name == name:
+			policy = &admissionregistrationv1.ValidatingAdmissionPolicy{}
+			into = policy
+		case meta.Kind == "ValidatingAdmissionPolicy" && meta.Metadata.Name == statusName:
+			status = &admissionregistrationv1.ValidatingAdmissionPolicy{}
+			into = status
+		case meta.Kind == "ValidatingAdmissionPolicyBinding" && meta.Metadata.Name == name:
+			binding = &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+			into = binding
+		default:
+			continue
+		}
+		if err := k8syaml.Unmarshal([]byte(doc), into); err != nil {
+			t.Fatalf("unmarshal %s %s: %v", meta.Kind, meta.Metadata.Name, err)
+		}
+	}
+	if policy == nil || status == nil {
+		t.Fatalf("deploy.yaml lacks ValidatingAdmissionPolicy %s or %s", name, statusName)
+	}
+	if binding == nil || binding.Spec.PolicyName != name {
+		t.Fatalf("deploy.yaml has no ValidatingAdmissionPolicyBinding for %s (found %+v)", name, binding)
+	}
+	if !reflect.DeepEqual(binding.Spec.ValidationActions, []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny}) {
+		t.Errorf("binding's validationActions = %v, want [Deny]", binding.Spec.ValidationActions)
+	}
+	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionregistrationv1.Fail {
+		t.Errorf("failurePolicy = %v, want Fail", policy.Spec.FailurePolicy)
+	}
+	if policy.Spec.MatchConstraints == nil || len(policy.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatalf("matchConstraints = %+v, want exactly one resource rule", policy.Spec.MatchConstraints)
+	}
+	rule := policy.Spec.MatchConstraints.ResourceRules[0]
+	if !reflect.DeepEqual(rule.Operations, []admissionregistrationv1.OperationType{admissionregistrationv1.Create}) {
+		t.Errorf("operations = %v, want [CREATE]", rule.Operations)
+	}
+	// A policy on one of the two resources doesn't see the other.
+	if !reflect.DeepEqual(rule.APIGroups, []string{""}) || !reflect.DeepEqual(rule.Resources, []string{"bindings", "pods/binding"}) {
+		t.Errorf("rule matches groups %v resources %v, want bindings and pods/binding of the core group", rule.APIGroups, rule.Resources)
+	}
+	// The same namespaces as the policy on pod updates.
+	if !reflect.DeepEqual(policy.Spec.MatchConstraints.NamespaceSelector, status.Spec.MatchConstraints.NamespaceSelector) {
+		t.Errorf("namespaceSelector = %v, want %s's %v", policy.Spec.MatchConstraints.NamespaceSelector,
+			statusName, status.Spec.MatchConstraints.NamespaceSelector)
+	}
+	if policy.Spec.MatchConstraints.ObjectSelector != nil {
+		t.Errorf("objectSelector = %v, want none", policy.Spec.MatchConstraints.ObjectSelector)
+	}
+	var validations strings.Builder
+	for _, v := range policy.Spec.Validations {
+		validations.WriteString(v.Expression + "\n")
+	}
+	for _, key := range []string{contract.AnnotationRestoreStatus, contract.AnnotationRestoreReason} {
+		if !strings.Contains(validations.String(), "'"+key+"'") {
+			t.Errorf("the policy's validations don't check %s:\n%s", key, validations.String())
+		}
+	}
+	if strings.Contains(validations.String(), "request.userInfo") {
+		t.Errorf("the policy's validations exempt an identity, want none:\n%s", validations.String())
 	}
 }

@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 )
@@ -44,6 +45,20 @@ type kubeletCheckpoint struct {
 	TokenPath string // default /var/run/secrets/kubernetes.io/serviceaccount/token
 	Endpoint  string // default https://localhost:10250
 	Client    *http.Client
+	// CheckpointDir is where the kubelet writes checkpoint tars; the agent
+	// mounts it at the same path. Empty means kubeletCheckpointsDir.
+	CheckpointDir string
+}
+
+// kubeletCheckpointsDir is the kubelet's default checkpoints directory, which
+// the agent's DaemonSet mounts at the same path.
+const kubeletCheckpointsDir = "/var/lib/kubelet/checkpoints"
+
+func (k *kubeletCheckpoint) checkpointDir() string {
+	if k == nil || k.CheckpointDir == "" {
+		return kubeletCheckpointsDir
+	}
+	return filepath.Clean(k.CheckpointDir)
 }
 
 // kubeletCheckpointTimeout outlasts the kubelet's own deadline on the CRI
@@ -57,8 +72,9 @@ const kubeletCheckpointTimeout = 150 * time.Second
 
 func newKubeletCheckpoint() *kubeletCheckpoint {
 	return &kubeletCheckpoint{
-		TokenPath: "/var/run/secrets/kubernetes.io/serviceaccount/token",
-		Endpoint:  "https://localhost:10250",
+		TokenPath:     "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		Endpoint:      "https://localhost:10250",
+		CheckpointDir: kubeletCheckpointsDir,
 		Client: &http.Client{
 			Timeout: kubeletCheckpointTimeout,
 			// kubelet serves a self-signed serving cert; authn is the bearer
@@ -145,17 +161,29 @@ const (
 	// DefaultCheckpointMaxBytes is the maximum total unpacked payload bytes
 	// allowed in checkpoint.tar (C10 R6), shared with the download cap.
 	DefaultCheckpointMaxBytes = contract.MaxCheckpointTarBytes
+	// DefaultCheckpointMaxNameBytes is the longest entry name or link name
+	// allowed in checkpoint.tar (C10 R6). 4096 is Linux's PATH_MAX.
+	DefaultCheckpointMaxNameBytes = 4096
+	// DefaultCheckpointMaxHeaderMetaBytes is the most header metadata (entry
+	// names, link names, and PAX record keys and values) allowed in
+	// checkpoint.tar, summed over all entries (C10 R6). The entry names stay
+	// in memory until the whole archive has been read.
+	DefaultCheckpointMaxHeaderMetaBytes int64 = 1 << 20
 
-	// checkpointTarOverheadPerEntry bounds raw tar framing (headers, PAX
-	// records, 512-byte padding) per entry so a crafted tar with oversized
-	// extended headers cannot bypass the payload byte cap.
+	// checkpointTarOverheadPerEntry is the raw tar framing (headers, PAX
+	// records, 512-byte padding) allowed per entry when bounding the raw
+	// stream, so oversized extended headers can't get past the payload byte
+	// cap. It is summed into one stream limit, not enforced per entry; header
+	// metadata has its own cap.
 	checkpointTarOverheadPerEntry int64 = 64 << 10
 )
 
 // Package-level unpack limits that unit tests may override with small values.
 var (
-	checkpointMaxEntries = DefaultCheckpointMaxEntries
-	checkpointMaxBytes   = DefaultCheckpointMaxBytes
+	checkpointMaxEntries         = DefaultCheckpointMaxEntries
+	checkpointMaxBytes           = DefaultCheckpointMaxBytes
+	checkpointMaxNameBytes       = DefaultCheckpointMaxNameBytes
+	checkpointMaxHeaderMetaBytes = DefaultCheckpointMaxHeaderMetaBytes
 )
 
 // maxBytesReader wraps r and fails closed with contract.ErrArchiveRejected once
@@ -198,7 +226,44 @@ func rawTarReadLimit(maxBytes int64, maxEntries int) int64 {
 	return maxBytes + overhead
 }
 
-func checkSafeTarHeader(hdr *tar.Header) error {
+// tarHeaderMetaBytes is the header metadata an entry carries: its name, its
+// link name, and the keys and values of its PAX records. Readers keep some of
+// it until the whole archive has been read (the entry list here; directory
+// headers and entry paths in containerd's archive.Apply), so C10 R6 caps the
+// sum over all entries.
+func tarHeaderMetaBytes(hdr *tar.Header) int64 {
+	n := int64(len(hdr.Name)) + int64(len(hdr.Linkname))
+	for k, v := range hdr.PAXRecords {
+		n += int64(len(k)) + int64(len(v))
+	}
+	return n
+}
+
+// checkTarHeaderNames fails closed when an entry's name or link name, as read
+// or as written in its PAX path and linkpath records, is longer than maxBytes.
+// The PAX records are checked too because a reader may clean the name before
+// a filter sees it (containerd's archive.Apply does). Errors quote only the
+// start of the name.
+func checkTarHeaderNames(hdr *tar.Header, maxBytes int, archive string) error {
+	for _, f := range []struct{ what, val string }{
+		{"name", hdr.Name},
+		{"link name", hdr.Linkname},
+		{"PAX path", hdr.PAXRecords["path"]},
+		{"PAX linkpath", hdr.PAXRecords["linkpath"]},
+	} {
+		if len(f.val) > maxBytes {
+			return fmt.Errorf("%w: %s entry %q has a %d-byte %s, exceeding %d bytes",
+				contract.ErrArchiveRejected, archive, truncate(hdr.Name, 64), len(f.val), f.what, maxBytes)
+		}
+	}
+	return nil
+}
+
+func checkSafeTarHeader(hdr *tar.Header, maxNameBytes int) error {
+	// First, so the errors below quote a name of bounded length.
+	if err := checkTarHeaderNames(hdr, maxNameBytes, "checkpoint archive"); err != nil {
+		return err
+	}
 	name := filepath.Clean(hdr.Name)
 	if strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
 		return fmt.Errorf("%w: checkpoint tar has unsafe path %q", contract.ErrArchiveRejected, hdr.Name)
@@ -230,6 +295,8 @@ func validateCheckpointTarFile(tarPath string) error {
 	defer f.Close()
 	maxEntries := checkpointMaxEntries
 	maxBytes := checkpointMaxBytes
+	maxNameBytes := checkpointMaxNameBytes
+	maxHeaderMeta := checkpointMaxHeaderMetaBytes
 	var entries []string
 	tr := tar.NewReader(&maxBytesReader{
 		r:    f,
@@ -237,7 +304,7 @@ func validateCheckpointTarFile(tarPath string) error {
 		name: "checkpoint archive stream",
 	})
 	var entryCount int
-	var totalBytes int64
+	var totalBytes, headerMeta int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -253,9 +320,14 @@ func validateCheckpointTarFile(tarPath string) error {
 		if entryCount > maxEntries {
 			return fmt.Errorf("%w: checkpoint archive has more than %d entries", contract.ErrArchiveRejected, maxEntries)
 		}
-		if err := checkSafeTarHeader(hdr); err != nil {
+		if err := checkSafeTarHeader(hdr, maxNameBytes); err != nil {
 			return err
 		}
+		meta := tarHeaderMetaBytes(hdr)
+		if meta > maxHeaderMeta-headerMeta {
+			return fmt.Errorf("%w: checkpoint archive header metadata exceeds %d bytes", contract.ErrArchiveRejected, maxHeaderMeta)
+		}
+		headerMeta += meta
 		if hdr.Size < 0 {
 			return fmt.Errorf("%w: checkpoint archive entry %q has negative size %d", contract.ErrArchiveRejected, hdr.Name, hdr.Size)
 		}
@@ -263,7 +335,9 @@ func validateCheckpointTarFile(tarPath string) error {
 			return fmt.Errorf("%w: checkpoint archive exceeds %d bytes", contract.ErrArchiveRejected, maxBytes)
 		}
 		totalBytes += hdr.Size
-		entries = append(entries, hdr.Name)
+		// A copy: a name read from a PAX record points into the whole
+		// extended header, and the entry list outlives it.
+		entries = append(entries, strings.Clone(hdr.Name))
 	}
 	return ValidateCheckpointTar(entries)
 }
@@ -279,6 +353,8 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 
 	maxEntries := checkpointMaxEntries
 	maxBytes := checkpointMaxBytes
+	maxNameBytes := checkpointMaxNameBytes
+	maxHeaderMeta := checkpointMaxHeaderMetaBytes
 	var entries []string
 	tr := tar.NewReader(&maxBytesReader{
 		r:    f,
@@ -286,7 +362,7 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 		name: "checkpoint archive stream",
 	})
 	var entryCount int
-	var totalBytes int64
+	var totalBytes, headerMeta int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -302,9 +378,14 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 		if entryCount > maxEntries {
 			return entries, fmt.Errorf("%w: checkpoint archive has more than %d entries", contract.ErrArchiveRejected, maxEntries)
 		}
-		if err := checkSafeTarHeader(hdr); err != nil {
+		if err := checkSafeTarHeader(hdr, maxNameBytes); err != nil {
 			return entries, err
 		}
+		meta := tarHeaderMetaBytes(hdr)
+		if meta > maxHeaderMeta-headerMeta {
+			return entries, fmt.Errorf("%w: checkpoint archive header metadata exceeds %d bytes", contract.ErrArchiveRejected, maxHeaderMeta)
+		}
+		headerMeta += meta
 		if hdr.Size < 0 {
 			return entries, fmt.Errorf("%w: checkpoint archive entry %q has negative size %d", contract.ErrArchiveRejected, hdr.Name, hdr.Size)
 		}
@@ -313,7 +394,9 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 		}
 		totalBytes += hdr.Size
 		name := filepath.Clean(hdr.Name)
-		entries = append(entries, hdr.Name)
+		// A copy: a name read from a PAX record points into the whole
+		// extended header, and the entry list outlives it.
+		entries = append(entries, strings.Clone(hdr.Name))
 		target := filepath.Join(dst, name)
 		switch hdr.Typeflag {
 		case tar.TypeDir:
@@ -349,9 +432,14 @@ func extractCheckpoint(tarPath, dst string) ([]string, error) {
 	return entries, nil
 }
 
+// truncate shortens s to at most n bytes plus an ellipsis, cutting at a rune
+// boundary so the result stays valid UTF-8.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }
