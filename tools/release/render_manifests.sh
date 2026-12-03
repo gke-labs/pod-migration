@@ -40,12 +40,14 @@ source "${SCRIPT_DIR}/images.env"
 
 CANONICAL_SOURCE_REGISTRY="ghcr.io/gke-labs"
 TARGET_VERSION=""
-TARGET_REGISTRY="${IMAGE_REGISTRY}"
+TARGET_REGISTRY="${CANONICAL_SOURCE_REGISTRY}"
 DIGESTS_FILE=""
 OUTPUT_DIR="${REPO_ROOT}/dist"
 SOURCE_ROOT="${REPO_ROOT}"
 WORKLOAD_POOL="<YOUR_WORKLOAD_POOL>"
 IDENTITY_PROVIDER="<YOUR_IDENTITY_PROVIDER>"
+WORKLOAD_POOL_SET=0
+IDENTITY_PROVIDER_SET=0
 
 usage() {
   local code="${1:-0}"
@@ -57,11 +59,11 @@ pod-migration (controller + CRIU snapshot engine) with SHA-256 checksums.
 
 Options:
   --version TAG                 Required SemVer release tag (e.g. v0.1.0-alpha)
-  --registry REGISTRY           Target container registry prefix (default: ${IMAGE_REGISTRY})
+  --registry REGISTRY           Target container registry prefix (default: ${CANONICAL_SOURCE_REGISTRY})
   --digests-file FILE           Optional file mapping all 4 release images to @sha256:... digests
   --output-dir DIR              Output directory for rendered manifests (default: ./dist)
-  --workload-pool POOL          Optional GKE Workload Identity pool for CRIU agent (default: <YOUR_WORKLOAD_POOL>)
-  --identity-provider PROVIDER  Optional GKE identity provider for CRIU agent (default: <YOUR_IDENTITY_PROVIDER>)
+  --workload-pool POOL          Optional GKE Workload Identity pool for CRIU agent (requires --identity-provider)
+  --identity-provider PROVIDER  Optional GKE identity provider for CRIU agent (requires --workload-pool)
   --source-root DIR             Repository root containing source manifests (default: repo root)
   -h, --help                    Show this help message
 EOF
@@ -93,11 +95,13 @@ while [[ $# -gt 0 ]]; do
     --workload-pool)
       [[ $# -ge 2 ]] || { echo "ERROR: --workload-pool requires an argument" >&2; exit 1; }
       WORKLOAD_POOL="$2"
+      WORKLOAD_POOL_SET=1
       shift 2
       ;;
     --identity-provider)
       [[ $# -ge 2 ]] || { echo "ERROR: --identity-provider requires an argument" >&2; exit 1; }
       IDENTITY_PROVIDER="$2"
+      IDENTITY_PROVIDER_SET=1
       shift 2
       ;;
     --source-root)
@@ -129,6 +133,26 @@ TARGET_REGISTRY="${TARGET_REGISTRY%/}"
 if [[ -z "${TARGET_REGISTRY}" ]]; then
   echo "ERROR: --registry must not be empty" >&2
   exit 1
+fi
+if [[ ! "${TARGET_REGISTRY}" =~ ^[A-Za-z0-9._-]+(:[0-9]+)?(/[A-Za-z0-9._-]+)*$ ]] || \
+   [[ "${TARGET_REGISTRY%%/*}" != *.* && "${TARGET_REGISTRY%%/*}" != *:* ]]; then
+  echo "ERROR: --registry '${TARGET_REGISTRY}' must be a valid registry host/prefix (e.g. ghcr.io/gke-labs)" >&2
+  exit 1
+fi
+
+if [[ "${WORKLOAD_POOL_SET}" -ne "${IDENTITY_PROVIDER_SET}" ]]; then
+  echo "ERROR: --workload-pool and --identity-provider must be provided together" >&2
+  exit 1
+fi
+if [[ "${WORKLOAD_POOL_SET}" -eq 1 ]]; then
+  if [[ -z "${WORKLOAD_POOL//[[:space:]]/}" ]] || [[ "${WORKLOAD_POOL}" == *"<"* || "${WORKLOAD_POOL}" == *">"* ]]; then
+    echo "ERROR: --workload-pool must be a non-empty value without '<' or '>'" >&2
+    exit 1
+  fi
+  if [[ -z "${IDENTITY_PROVIDER//[[:space:]]/}" ]] || [[ "${IDENTITY_PROVIDER}" == *"<"* || "${IDENTITY_PROVIDER}" == *">"* ]]; then
+    echo "ERROR: --identity-provider must be a non-empty value without '<' or '>'" >&2
+    exit 1
+  fi
 fi
 
 if [[ -n "${DIGESTS_FILE}" && ! -f "${DIGESTS_FILE}" ]]; then
@@ -214,44 +238,48 @@ render_yaml_bundle() {
   shift
   python3 - \
     "${out_file}" \
-    "${CANONICAL_SOURCE_REGISTRY}" \
-    "${CONTROLLER_IMAGE_NAME}" "<YOUR_CONTROLLER_IMAGE>" "${CTRL_REF}" \
-    "${CRIU_ENGINE_IMAGE_NAME}" "<YOUR_CRIU_ENGINE_IMAGE>" "${ENGINE_REF}" \
-    "${CRIU_AGENT_IMAGE_NAME}" "<YOUR_CRIU_AGENT_IMAGE>" "${AGENT_REF}" \
-    "${CRIU_HOLDER_IMAGE_NAME}" "<YOUR_CRIU_HOLDER_IMAGE>" "${HOLDER_REF}" \
+    "<YOUR_CONTROLLER_IMAGE>" "${CTRL_REF}" \
+    "<YOUR_CRIU_ENGINE_IMAGE>" "${ENGINE_REF}" \
+    "<YOUR_CRIU_AGENT_IMAGE>" "${AGENT_REF}" \
+    "<YOUR_CRIU_HOLDER_IMAGE>" "${HOLDER_REF}" \
     "${WORKLOAD_POOL}" "${IDENTITY_PROVIDER}" \
+    "${WORKLOAD_POOL_SET}" \
     "$@" <<'PY'
-import re
 import sys
 
 out_file = sys.argv[1]
-src_reg = re.escape(sys.argv[2])
 replacements = [
-    (sys.argv[3], sys.argv[4], sys.argv[5]),
-    (sys.argv[6], sys.argv[7], sys.argv[8]),
-    (sys.argv[9], sys.argv[10], sys.argv[11]),
-    (sys.argv[12], sys.argv[13], sys.argv[14]),
+    (sys.argv[2], sys.argv[3]),
+    (sys.argv[4], sys.argv[5]),
+    (sys.argv[6], sys.argv[7]),
+    (sys.argv[8], sys.argv[9]),
 ]
-workload_pool = sys.argv[15]
-identity_provider = sys.argv[16]
-inputs = sys.argv[17:]
+workload_pool = sys.argv[10]
+identity_provider = sys.argv[11]
+wi_set = sys.argv[12] == "1"
+inputs = sys.argv[13:]
+
+criu_comment_old = (
+    "# Replace <YOUR_CRIU_ENGINE_IMAGE>, <YOUR_CRIU_AGENT_IMAGE>,\n"
+    "# <YOUR_CRIU_HOLDER_IMAGE>, <YOUR_WORKLOAD_POOL> and <YOUR_IDENTITY_PROVIDER>\n"
+    "# before applying (see engines/criu/README.md)."
+)
+criu_comment_new = (
+    "# Release images are pinned below. See engines/criu/README.md before applying."
+    if wi_set
+    else "# Replace <YOUR_WORKLOAD_POOL> and <YOUR_IDENTITY_PROVIDER> before applying\n"
+         "# (see engines/criu/README.md)."
+)
 
 parts = []
 for path in inputs:
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
-    # Replace <YOUR_*_IMAGE> placeholders and any canonical registry image refs
-    # with the target version/digest-pinned references.
-    for img_name, placeholder, target_ref in replacements:
+    text = text.replace(criu_comment_old, criu_comment_new)
+    for placeholder, target_ref in replacements:
         text = text.replace(placeholder, target_ref)
-        pattern = re.compile(
-            src_reg + r"/" + re.escape(img_name) + r"(?::[^\s@]+)?(?:@sha256:[0-9a-f]{64})?"
-        )
-        text = pattern.sub(lambda _m, r=target_ref: r, text)
-    # Substitute cluster-specific Workload Identity placeholders only when overridden.
-    if workload_pool != "<YOUR_WORKLOAD_POOL>":
+    if wi_set:
         text = text.replace("<YOUR_WORKLOAD_POOL>", workload_pool)
-    if identity_provider != "<YOUR_IDENTITY_PROVIDER>":
         text = text.replace("<YOUR_IDENTITY_PROVIDER>", identity_provider)
 
     stripped = text.strip("\n")
@@ -322,31 +350,28 @@ EOF
 
 assert_rendered_manifest() {
   local file="$1"
-  shift
+  local allow_wi_placeholders="$2"
+  shift 2
   local expected_refs=("$@")
 
   local disallowed_placeholders
-  disallowed_placeholders="$(python3 - "${file}" "${WORKLOAD_POOL}" "${IDENTITY_PROVIDER}" <<'PY'
+  disallowed_placeholders="$(python3 - "${file}" "${allow_wi_placeholders}" <<'PY'
 import re
 import sys
 
-path, wp, ip = sys.argv[1], sys.argv[2], sys.argv[3]
-allowed = set()
-if wp == "<YOUR_WORKLOAD_POOL>":
-    allowed.add("<YOUR_WORKLOAD_POOL>")
-if ip == "<YOUR_IDENTITY_PROVIDER>":
-    allowed.add("<YOUR_IDENTITY_PROVIDER>")
+path, allow_wi = sys.argv[1], sys.argv[2] == "1"
+allowed = {"<YOUR_WORKLOAD_POOL>", "<YOUR_IDENTITY_PROVIDER>"} if allow_wi else set()
 
 bad = []
 with open(path, "r", encoding="utf-8") as f:
     for lineno, line in enumerate(f, start=1):
-        for m in re.finditer(r"<YOUR_[^>\s]*>", line):
+        matches = list(re.finditer(r"<YOUR_[^>\s]*>", line))
+        if line.count("<YOUR_") != len(matches):
+            bad.append(f"{lineno}:unclosed: {line.rstrip()}")
+        for m in matches:
             tok = m.group(0)
             if tok not in allowed:
                 bad.append(f"{lineno}:{tok}: {line.rstrip()}")
-        # Also catch any unclosed <YOUR_ token.
-        if "<YOUR_" in line and not re.search(r"<YOUR_[^>\s]*>", line):
-            bad.append(f"{lineno}: {line.rstrip()}")
 
 if bad:
     print("\n".join(bad))
@@ -397,16 +422,21 @@ render_yaml_bundle "${STAGE_DIR}/install.yaml" \
   "${CRIU_CRDS_FILE}" \
   "${CRIU_DEPLOY_FILE}"
 
+ALLOW_WI_IN_RENDERED=0
+if [[ "${WORKLOAD_POOL_SET}" -eq 0 ]]; then
+  ALLOW_WI_IN_RENDERED=1
+fi
+
 # Strict post-render assertions before publishing to --output-dir.
-assert_rendered_manifest "${STAGE_DIR}/controller-install.yaml" \
+assert_rendered_manifest "${STAGE_DIR}/controller-install.yaml" 0 \
   "image: ${CTRL_REF}"
 
-assert_rendered_manifest "${STAGE_DIR}/criu-engine-install.yaml" \
+assert_rendered_manifest "${STAGE_DIR}/criu-engine-install.yaml" "${ALLOW_WI_IN_RENDERED}" \
   "image: ${ENGINE_REF}" \
   "image: ${AGENT_REF}" \
   "--holder-image=${HOLDER_REF}"
 
-assert_rendered_manifest "${STAGE_DIR}/install.yaml" \
+assert_rendered_manifest "${STAGE_DIR}/install.yaml" "${ALLOW_WI_IN_RENDERED}" \
   "image: ${CTRL_REF}" \
   "image: ${ENGINE_REF}" \
   "image: ${AGENT_REF}" \

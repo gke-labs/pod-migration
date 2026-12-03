@@ -40,11 +40,11 @@ verify_checksum() {
 # 1. --help exits 0
 "${TARGET_SCRIPT}" --help >/dev/null
 
-# 2. Tag-only rendering with default registry and determinism check
+# 2. Tag-only rendering with default registry (ignoring exported REGISTRY/IMAGE_REGISTRY) and determinism check
 TAG_OUT_1="${TMP_TEST_DIR}/tag-out-1"
 TAG_OUT_2="${TMP_TEST_DIR}/tag-out-2"
-"${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_1}" >/dev/null
-"${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_2}" >/dev/null
+REGISTRY="gke-labs" IMAGE_REGISTRY="gke-labs" "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_1}" >/dev/null
+env -u REGISTRY -u IMAGE_REGISTRY "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_2}" >/dev/null
 
 for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
   [[ -f "${TAG_OUT_1}/${f}" ]] || { echo "FAIL: missing ${f}" >&2; exit 1; }
@@ -145,13 +145,56 @@ if [[ -f "${BAD_OUT}/install.yaml" ]]; then
   exit 1
 fi
 
-# 5. Failure on unpinned :latest version tag
+# 5. Failure on unpinned :latest version tag (SemVer check) and post-render :latest guard
 if "${TARGET_SCRIPT}" --version latest --output-dir "${TMP_TEST_DIR}/latest-out" >/dev/null 2>&1; then
   echo "FAIL: expected render_manifests.sh to reject --version latest" >&2
   exit 1
 fi
 
-# 6. Failure when digests file is missing one of the 4 images
+LATEST_SRC="${TMP_TEST_DIR}/latest-source"
+mkdir -p "${LATEST_SRC}/controller/config/crd/bases" "${LATEST_SRC}/engines/criu/deploy"
+cp "${REPO_ROOT}/controller/config/crd/bases/"*.yaml "${LATEST_SRC}/controller/config/crd/bases/"
+cp "${REPO_ROOT}/controller/deploy.yaml" "${LATEST_SRC}/controller/deploy.yaml"
+cp "${REPO_ROOT}/engines/criu/deploy/crds.yaml" "${LATEST_SRC}/engines/criu/deploy/crds.yaml"
+cp "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" "${LATEST_SRC}/engines/criu/deploy/deploy.yaml"
+sed -i 's|imagePullPolicy: Always|imagePullPolicy: Always\n          env:\n            - name: SIDECAR_IMAGE\n              value: ghcr.io/gke-labs/helper:latest|' \
+  "${LATEST_SRC}/controller/deploy.yaml"
+
+if "${TARGET_SCRIPT}" --version v0.1.0-alpha --source-root "${LATEST_SRC}" --output-dir "${TMP_TEST_DIR}/latest-post-out" >/dev/null 2>&1; then
+  echo "FAIL: expected post-render :latest guard to reject :latest image in rendered manifest" >&2
+  exit 1
+fi
+
+# 6. Failure on unclosed <YOUR_ token next to allowed placeholder, and WI placeholder in controller
+UNCLOSED_SRC="${TMP_TEST_DIR}/unclosed-source"
+mkdir -p "${UNCLOSED_SRC}/controller/config/crd/bases" "${UNCLOSED_SRC}/engines/criu/deploy"
+cp "${REPO_ROOT}/controller/config/crd/bases/"*.yaml "${UNCLOSED_SRC}/controller/config/crd/bases/"
+cp "${REPO_ROOT}/controller/deploy.yaml" "${UNCLOSED_SRC}/controller/deploy.yaml"
+cp "${REPO_ROOT}/engines/criu/deploy/crds.yaml" "${UNCLOSED_SRC}/engines/criu/deploy/crds.yaml"
+cp "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" "${UNCLOSED_SRC}/engines/criu/deploy/deploy.yaml"
+sed -i 's|value: <YOUR_WORKLOAD_POOL>|value: <YOUR_WORKLOAD_POOL>-<YOUR_UNCLOSED|' \
+  "${UNCLOSED_SRC}/engines/criu/deploy/deploy.yaml"
+
+if "${TARGET_SCRIPT}" --version v0.1.0-alpha --source-root "${UNCLOSED_SRC}" --output-dir "${TMP_TEST_DIR}/unclosed-out" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to fail on unclosed <YOUR_ token next to allowed placeholder" >&2
+  exit 1
+fi
+
+# 7. Failure on invalid --registry and mismatched/empty --workload-pool / --identity-provider
+if "${TARGET_SCRIPT}" --version v0.1.0-alpha --registry gke-labs --output-dir "${TMP_TEST_DIR}/bad-reg-out" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to reject --registry gke-labs without registry host" >&2
+  exit 1
+fi
+if "${TARGET_SCRIPT}" --version v0.1.0-alpha --workload-pool example.svc.id.goog --output-dir "${TMP_TEST_DIR}/half-wi-out" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to require --identity-provider with --workload-pool" >&2
+  exit 1
+fi
+if "${TARGET_SCRIPT}" --version v0.1.0-alpha --workload-pool "" --identity-provider "https://example.com" --output-dir "${TMP_TEST_DIR}/empty-wi-out" >/dev/null 2>&1; then
+  echo "FAIL: expected render_manifests.sh to reject empty --workload-pool" >&2
+  exit 1
+fi
+
+# 8. Failure when digests file is missing one of the 4 images
 INCOMPLETE_DIGESTS="${TMP_TEST_DIR}/incomplete-digests.txt"
 cat > "${INCOMPLETE_DIGESTS}" <<EOF
 pod-migration-controller=${D_CTRL}
