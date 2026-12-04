@@ -297,8 +297,7 @@ Confirm that the released manifests pin all images to `ghcr.io/gke-labs/pod-migr
 # Confirm digest-pinned image references in rendered manifests
 grep -n 'ghcr.io/gke-labs/pod-migration-' controller-install.yaml criu-engine-install.yaml install.yaml
 
-# Client-side manifest check (requires an active cluster with cert-manager CRDs;
-# add --validate=false for offline syntax-only checks)
+# Client-side manifest check (requires an active cluster with cert-manager CRDs)
 kubectl apply --dry-run=client -f controller-install.yaml
 kubectl apply --dry-run=client -f criu-engine-install.yaml
 kubectl apply --dry-run=client -f install.yaml
