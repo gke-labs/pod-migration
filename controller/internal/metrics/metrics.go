@@ -381,6 +381,9 @@ func OutcomeFor(phase pmv1alpha1.PodMigrationJobPhase, reason string) string {
 	case pmv1alpha1.PodMigrationJobPhaseSucceeded:
 		return "succeeded"
 	case pmv1alpha1.PodMigrationJobPhaseSucceededWithoutRestore:
+		if reason == "ReplacementPodMismatch" {
+			return "failed"
+		}
 		if reason == "RestoreLost" {
 			return "restore_lost"
 		}
@@ -399,6 +402,15 @@ func OutcomeFor(phase pmv1alpha1.PodMigrationJobPhase, reason string) string {
 		}
 		return "succeeded_without_restore"
 	default:
+		if reason == "Deleted" {
+			return "deleted"
+		}
+		if reason == "EngineNotRegistered" {
+			return "engine_not_registered"
+		}
+		if reason == "RestoreCrashFallback" || strings.Contains(strings.ToLower(reason), "fallback") {
+			return "fallback"
+		}
 		if strings.Contains(strings.ToLower(reason), "timeout") {
 			return "timeout"
 		}
