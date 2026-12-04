@@ -115,11 +115,31 @@ fetch_debian_snapshot() {
   echo "Attempting Debian snapshot download for ${pkg} ${ver}..."
 
   python3 -c '
-import sys, json, urllib.request, urllib.parse, hashlib, os, re
+import sys, json, urllib.request, urllib.parse, urllib.error, http.client, hashlib, os, re, time
 
 pkg = sys.argv[1]
 ver = sys.argv[2]
 out_dir = os.path.realpath(sys.argv[3])
+base_url = os.environ.get("DEBIAN_SNAPSHOT_BASE_URL", "https://snapshot.debian.org").rstrip("/")
+max_retries = max(1, int(os.environ.get("SNAPSHOT_MAX_RETRIES", "5")))
+retry_delay = max(0.0, float(os.environ.get("SNAPSHOT_RETRY_DELAY", "2")))
+
+def sleep_backoff(attempt):
+    if retry_delay > 0:
+        time.sleep(min(retry_delay * (2 ** (attempt - 1)), 30.0))
+
+def is_retryable_http_error(err):
+    return err.code in (408, 429) or err.code >= 500
+
+def file_sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 versions_to_try = [ver]
 if ":" in ver:
@@ -129,17 +149,28 @@ fileinfo = {}
 for v in versions_to_try:
     q_pkg = urllib.parse.quote(pkg, safe="")
     q_ver = urllib.parse.quote(v, safe="")
-    url = f"https://snapshot.debian.org/mr/package/{q_pkg}/{q_ver}/srcfiles?fileinfo=1"
-    req = urllib.request.Request(url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.load(resp)
-            fi = data.get("fileinfo", {})
-            if fi:
-                fileinfo = fi
+    url = f"{base_url}/mr/package/{q_pkg}/{q_ver}/srcfiles?fileinfo=1"
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.load(resp)
+                fi = data.get("fileinfo", {})
+                if fi:
+                    fileinfo = fi
                 break
-    except Exception:
-        continue
+        except urllib.error.HTTPError as e:
+            if not is_retryable_http_error(e) or attempt == max_retries:
+                break
+            print(f"WARNING: snapshot metadata HTTP {e.code} for {pkg} {v} (attempt {attempt}/{max_retries}); retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError) as e:
+            if attempt == max_retries:
+                break
+            print(f"WARNING: snapshot metadata request failed for {pkg} {v} (attempt {attempt}/{max_retries}): {e}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+    if fileinfo:
+        break
 
 if not fileinfo:
     print(f"ERROR: no files found on snapshot.debian.org for {pkg} {ver}", file=sys.stderr)
@@ -160,20 +191,72 @@ for h, entries in fileinfo.items():
     if os.path.dirname(dest) != out_dir:
         print(f"ERROR: destination path escapes output directory: {name!r}", file=sys.stderr)
         sys.exit(1)
-    file_url = f"https://snapshot.debian.org/file/{h}"
-    print(f"Downloading {name} from {file_url}...")
-    req_file = urllib.request.Request(file_url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
-    hasher = hashlib.sha1()
-    with urllib.request.urlopen(req_file, timeout=60) as f_in, open(dest, "wb") as f_out:
-        while True:
-            chunk = f_in.read(65536)
-            if not chunk:
+    if os.path.isfile(dest) and file_sha1(dest) == h.lower():
+        print(f"Reusing already-verified {name} (SHA-1 {h})")
+        downloaded += 1
+        continue
+    file_url = f"{base_url}/file/{h}"
+    tmp_dest = dest + ".tmp"
+    expected_size = entries[0].get("size")
+    ok = False
+    last_err = ""
+    for attempt in range(1, max_retries + 1):
+        print(f"Downloading {name} from {file_url} (attempt {attempt}/{max_retries})...")
+        req_file = urllib.request.Request(
+            file_url,
+            headers={
+                "User-Agent": "pod-migration-gpl-source-packager",
+                "Connection": "close",
+            },
+        )
+        hasher = hashlib.sha1()
+        bytes_read = 0
+        try:
+            with urllib.request.urlopen(req_file, timeout=60) as f_in, open(tmp_dest, "wb") as f_out:
+                while True:
+                    chunk = f_in.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    f_out.write(chunk)
+                    bytes_read += len(chunk)
+        except urllib.error.HTTPError as e:
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
+            last_err = f"HTTP {e.code}: {e.reason}"
+            if not is_retryable_http_error(e) or attempt == max_retries:
                 break
-            hasher.update(chunk)
-            f_out.write(chunk)
-    if hasher.hexdigest().lower() != h.lower():
-        os.remove(dest)
-        print(f"ERROR: SHA-1 mismatch for {name}: expected {h}, got {hasher.hexdigest()}", file=sys.stderr)
+            print(f"WARNING: download failed for {name} (attempt {attempt}/{max_retries}): {last_err}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+            continue
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
+            last_err = str(e)
+            if attempt == max_retries:
+                break
+            print(f"WARNING: download failed for {name} (attempt {attempt}/{max_retries}): {last_err}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+            continue
+
+        got_hash = hasher.hexdigest().lower()
+        if got_hash == h.lower():
+            os.replace(tmp_dest, dest)
+            ok = True
+            break
+
+        if os.path.exists(tmp_dest):
+            os.remove(tmp_dest)
+        size_note = f", read {bytes_read}/{expected_size} bytes" if expected_size is not None else f", read {bytes_read} bytes"
+        last_err = f"SHA-1 mismatch: expected {h}, got {got_hash}{size_note}"
+        if attempt < max_retries:
+            print(f"WARNING: {name} download incomplete or corrupted (attempt {attempt}/{max_retries}): {last_err}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+
+    if not ok:
+        if os.path.exists(tmp_dest):
+            os.remove(tmp_dest)
+        print(f"ERROR: failed to download {name} after {max_retries} attempts: {last_err}", file=sys.stderr)
         sys.exit(1)
     downloaded += 1
 
@@ -190,11 +273,40 @@ fetch_ubuntu_snapshot() {
   echo "Attempting Ubuntu snapshot/Launchpad download for ${pkg} ${ver}..."
 
   python3 -c '
-import sys, json, urllib.request, urllib.parse, shutil, os
+import sys, json, urllib.request, urllib.parse, urllib.error, http.client, os, time
 
 pkg = sys.argv[1]
 ver = sys.argv[2]
 out_dir = os.path.realpath(sys.argv[3])
+max_retries = max(1, int(os.environ.get("SNAPSHOT_MAX_RETRIES", "5")))
+retry_delay = max(0.0, float(os.environ.get("SNAPSHOT_RETRY_DELAY", "2")))
+
+def sleep_backoff(attempt):
+    if retry_delay > 0:
+        time.sleep(min(retry_delay * (2 ** (attempt - 1)), 30.0))
+
+def is_retryable_http_error(err):
+    return err.code in (408, 429) or err.code >= 500
+
+def fetch_json_with_retries(url, label):
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            if not is_retryable_http_error(e) or attempt == max_retries:
+                print(f"Launchpad API request failed for {label}: HTTP {e.code} {e.reason}", file=sys.stderr)
+                return None
+            print(f"WARNING: Launchpad API HTTP {e.code} for {label} (attempt {attempt}/{max_retries}); retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError) as e:
+            if attempt == max_retries:
+                print(f"Launchpad API request failed for {label}: {e}", file=sys.stderr)
+                return None
+            print(f"WARNING: Launchpad API request failed for {label} (attempt {attempt}/{max_retries}): {e}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+    return None
 
 def is_trusted_launchpad_host(host):
     host = (host or "").lower()
@@ -212,15 +324,9 @@ query = urllib.parse.urlencode({
     "version": ver,
 })
 url = f"https://api.launchpad.net/1.0/ubuntu/+archive/primary?{query}"
-req = urllib.request.Request(url, headers={"User-Agent": "pod-migration-gpl-source-packager"})
 
-entries = []
-try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.load(resp)
-        entries = data.get("entries", [])
-except Exception as e:
-    print(f"Launchpad API request failed for {pkg} {ver}: {e}", file=sys.stderr)
+data = fetch_json_with_retries(url, f"{pkg} {ver}")
+entries = data.get("entries", []) if isinstance(data, dict) else []
 
 file_urls = []
 for entry in entries:
@@ -230,15 +336,10 @@ for entry in entries:
     parsed_pub = urllib.parse.urlparse(pub_url)
     if parsed_pub.scheme != "https" or parsed_pub.netloc.lower() != "api.launchpad.net":
         continue
-    req_files = urllib.request.Request(f"{pub_url}?ws.op=sourceFileUrls", headers={"User-Agent": "pod-migration-gpl-source-packager"})
-    try:
-        with urllib.request.urlopen(req_files, timeout=30) as f_resp:
-            urls = json.load(f_resp)
-            if urls:
-                file_urls = urls
-                break
-    except Exception:
-        continue
+    urls = fetch_json_with_retries(f"{pub_url}?ws.op=sourceFileUrls", f"{pkg} {ver} sourceFileUrls")
+    if urls:
+        file_urls = urls
+        break
 
 if not file_urls:
     print(f"ERROR: no source files found on Launchpad for {pkg} {ver}", file=sys.stderr)
@@ -258,10 +359,68 @@ for u in file_urls:
     if os.path.dirname(dest) != out_dir:
         print(f"ERROR: destination path escapes output directory: {name!r}", file=sys.stderr)
         sys.exit(1)
-    print(f"Downloading {name} from {u}...")
-    req_dl = urllib.request.Request(u, headers={"User-Agent": "pod-migration-gpl-source-packager"})
-    with urllib.request.urlopen(req_dl, timeout=60) as f_in, open(dest, "wb") as f_out:
-        shutil.copyfileobj(f_in, f_out)
+    tmp_dest = dest + ".tmp"
+    ok = False
+    last_err = ""
+    for attempt in range(1, max_retries + 1):
+        print(f"Downloading {name} from {u} (attempt {attempt}/{max_retries})...")
+        req_dl = urllib.request.Request(
+            u,
+            headers={
+                "User-Agent": "pod-migration-gpl-source-packager",
+                "Connection": "close",
+            },
+        )
+        bytes_read = 0
+        expected_len = None
+        try:
+            with urllib.request.urlopen(req_dl, timeout=60) as f_in, open(tmp_dest, "wb") as f_out:
+                cl_hdr = f_in.headers.get("Content-Length")
+                if cl_hdr and cl_hdr.isdigit():
+                    expected_len = int(cl_hdr)
+                while True:
+                    chunk = f_in.read(65536)
+                    if not chunk:
+                        break
+                    f_out.write(chunk)
+                    bytes_read += len(chunk)
+        except urllib.error.HTTPError as e:
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
+            last_err = f"HTTP {e.code}: {e.reason}"
+            if not is_retryable_http_error(e) or attempt == max_retries:
+                break
+            print(f"WARNING: download failed for {name} (attempt {attempt}/{max_retries}): {last_err}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+            continue
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
+            last_err = str(e)
+            if attempt == max_retries:
+                break
+            print(f"WARNING: download failed for {name} (attempt {attempt}/{max_retries}): {last_err}; retrying...", file=sys.stderr)
+            sleep_backoff(attempt)
+            continue
+
+        if expected_len is not None and bytes_read != expected_len:
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
+            last_err = f"truncated download: read {bytes_read}/{expected_len} bytes"
+            if attempt < max_retries:
+                print(f"WARNING: {name} {last_err} (attempt {attempt}/{max_retries}); retrying...", file=sys.stderr)
+                sleep_backoff(attempt)
+            continue
+
+        os.replace(tmp_dest, dest)
+        ok = True
+        break
+
+    if not ok:
+        if os.path.exists(tmp_dest):
+            os.remove(tmp_dest)
+        print(f"ERROR: failed to download {name} after {max_retries} attempts: {last_err}", file=sys.stderr)
+        sys.exit(1)
     downloaded += 1
 
 if downloaded == 0:
@@ -632,6 +791,11 @@ printf '%s\n' "${DEBIAN_PACKAGES[@]}" > "${TMP_DIR}/sources/debian/packages.txt"
       "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp" \
       "Check-Valid-Until: no" \
       >/etc/apt/sources.list.d/debian.sources
+    printf "%s\n" \
+      "Acquire::Retries \"5\";" \
+      "Acquire::http::Timeout \"30\";" \
+      "Acquire::https::Timeout \"30\";" \
+      >/etc/apt/apt.conf.d/80retries
     apt-get update --error-on=any
     apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates python3
     /scripts/package_gpl_sources.sh --internal-fetch-distro debian --manifest /out/packages.txt --out-dir /out
@@ -646,6 +810,11 @@ printf '%s\n' "${UBUNTU_PACKAGES[@]}" > "${TMP_DIR}/sources/ubuntu/packages.txt"
   -v "${SCRIPT_DIR}:/scripts:ro" \
   ubuntu:24.04 bash -c "
     set -eux
+    printf '%s\n' \
+      'Acquire::Retries \"5\";' \
+      'Acquire::http::Timeout \"30\";' \
+      'Acquire::https::Timeout \"30\";' \
+      >/etc/apt/apt.conf.d/80retries
     sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || \
       sed -i 's/^deb /deb-src /' /etc/apt/sources.list 2>/dev/null || true
     apt-get update
