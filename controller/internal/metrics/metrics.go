@@ -110,6 +110,13 @@ var (
 		Help: "Total number of pod migrations initiated due to spot VM preemption.",
 	})
 
+	// VPAResizeTriggeredTotal counts pods for which a warm live migration was initiated
+	// due to a VPA eviction on an infeasible in-place upsize (#349).
+	VPAResizeTriggeredTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "pod_migration_vpa_resize_triggered_total",
+		Help: "Total number of warm pod migrations initiated due to VPA eviction with an infeasible upsize.",
+	})
+
 	// SpotPreemptionSkippedTotal counts pods skipped on spot preemption by reason.
 	// Reasons: ineligible | unfenced_engine | no_policy | unknown_memory |
 	// no_replica_key | ambiguous_replica_key | budget_exceeded
@@ -159,7 +166,7 @@ var (
 	// live migration by canonical reason and engine (by decision).
 	// Reasons: not_opted_in | unsupported_runtime | multi_container | host_network |
 	// node_not_ready | no_ready_policy | unfenced_engine | readiness_gates_unsatisfied |
-	// pdb_timed_out | no_replica_key | ambiguous_replica_key | already_restored |
+	// pdb_timed_out | vpa_resize_eviction | no_replica_key | ambiguous_replica_key | already_restored |
 	// missing_command | unknown_memory | budget_exceeded | ineligible
 	// Engines: gke-pod-snapshots | criu | none
 	SkippedMigrationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -212,6 +219,7 @@ func init() {
 		ActiveMigrations,
 		InvariantViolationsTotal,
 		SpotPreemptionTriggeredTotal,
+		VPAResizeTriggeredTotal,
 		SpotPreemptionSkippedTotal,
 		BudgetChecksTotal,
 		FenceWebhookRequestsTotal,
@@ -224,6 +232,12 @@ func init() {
 		MigratableCoverageRatio,
 		ApplicationDowntimeSeconds,
 	)
+}
+
+// RecordVPAResizeTriggered increments the counter for warm live migrations initiated
+// for VPA evictions with infeasible in-place upsizes (#349).
+func RecordVPAResizeTriggered() {
+	VPAResizeTriggeredTotal.Inc()
 }
 
 // RecordMigrationSkipped increments the counter for skipped pod live migrations.

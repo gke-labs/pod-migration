@@ -378,3 +378,234 @@ func TestPodMigrationJobReconciler_Pending_SourceNodeSurvivesBudgetWait(t *testi
 	}
 	recorded(t, got)
 }
+
+func TestPodMigrationJobReconciler_RecordSourcePodResources(t *testing.T) {
+	r := &PodMigrationJobReconciler{}
+	job := &pmv1alpha1.PodMigrationJob{}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("250m"),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+			InitContainers: []corev1.Container{
+				{
+					Name: "sidecar",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "app",
+					// In-place resized resources enacted on the container
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("750m"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	r.recordSourcePodResources(job, pod)
+	if len(job.Status.OriginContainerResources) != 2 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 2", len(job.Status.OriginContainerResources))
+	}
+	appRec := job.Status.OriginContainerResources[0]
+	if appRec.Name != "app" {
+		t.Errorf("record[0].Name = %q, want 'app'", appRec.Name)
+	}
+	// Verify it picked up status.ContainerStatuses resources over spec (#332)
+	if appRec.Requests[corev1.ResourceCPU] != resource.MustParse("750m") {
+		t.Errorf("record[0].Requests[cpu] = %v, want 750m (from status.containerStatuses)", appRec.Requests[corev1.ResourceCPU])
+	}
+	if appRec.Requests[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("record[0].Requests[memory] = %v, want 2Gi (from status.containerStatuses)", appRec.Requests[corev1.ResourceMemory])
+	}
+	if appRec.Limits[corev1.ResourceMemory] != resource.MustParse("4Gi") {
+		t.Errorf("record[0].Limits[memory] = %v, want 4Gi (from status.containerStatuses)", appRec.Limits[corev1.ResourceMemory])
+	}
+
+	// Verify init container was recorded
+	sidecarRec := job.Status.OriginContainerResources[1]
+	if sidecarRec.Name != "sidecar" {
+		t.Errorf("record[1].Name = %q, want 'sidecar'", sidecarRec.Name)
+	}
+	if sidecarRec.Requests[corev1.ResourceCPU] != resource.MustParse("50m") {
+		t.Errorf("record[1].Requests[cpu] = %v, want 50m", sidecarRec.Requests[corev1.ResourceCPU])
+	}
+
+	// Calling again does not overwrite
+	pod2 := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("1000m"),
+						},
+					},
+				},
+			},
+		},
+	}
+	r.recordSourcePodResources(job, pod2)
+	if job.Status.OriginContainerResources[0].Requests[corev1.ResourceCPU] != resource.MustParse("750m") {
+		t.Errorf("re-recording overwrote OriginContainerResources")
+	}
+}
+
+func TestPodMigrationJobReconciler_RecordSourcePodResources_PreservesExtendedAndEphemeralResources(t *testing.T) {
+	r := &PodMigrationJobReconciler{}
+	job := &pmv1alpha1.PodMigrationJob{}
+
+	gpuResource := corev1.ResourceName("nvidia.com/gpu")
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gpu-pod",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:              resource.MustParse("500m"),
+							corev1.ResourceMemory:           resource.MustParse("1Gi"),
+							corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+							gpuResource:                     resource.MustParse("1"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory:           resource.MustParse("2Gi"),
+							corev1.ResourceEphemeralStorage: resource.MustParse("20Gi"),
+							gpuResource:                     resource.MustParse("1"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "worker",
+					// Status reports CPU/memory updated by VPA in-place resize, but omits non-resizable GPU/ephemeral-storage
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1500m"),
+							corev1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("8Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	r.recordSourcePodResources(job, pod)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	// Verify resized CPU and memory were updated from status
+	if rec.Requests[corev1.ResourceCPU] != resource.MustParse("1500m") {
+		t.Errorf("Requests[cpu] = %v, want 1500m", rec.Requests[corev1.ResourceCPU])
+	}
+	if rec.Requests[corev1.ResourceMemory] != resource.MustParse("4Gi") {
+		t.Errorf("Requests[memory] = %v, want 4Gi", rec.Requests[corev1.ResourceMemory])
+	}
+	if rec.Limits[corev1.ResourceMemory] != resource.MustParse("8Gi") {
+		t.Errorf("Limits[memory] = %v, want 8Gi", rec.Limits[corev1.ResourceMemory])
+	}
+	// Verify extended resources and ephemeral storage from spec were preserved
+	if rec.Requests[gpuResource] != resource.MustParse("1") {
+		t.Errorf("Requests[gpu] = %v, want 1 (preserved from spec)", rec.Requests[gpuResource])
+	}
+	if rec.Limits[gpuResource] != resource.MustParse("1") {
+		t.Errorf("Limits[gpu] = %v, want 1 (preserved from spec)", rec.Limits[gpuResource])
+	}
+	if rec.Requests[corev1.ResourceEphemeralStorage] != resource.MustParse("10Gi") {
+		t.Errorf("Requests[ephemeral-storage] = %v, want 10Gi (preserved from spec)", rec.Requests[corev1.ResourceEphemeralStorage])
+	}
+	if rec.Limits[corev1.ResourceEphemeralStorage] != resource.MustParse("20Gi") {
+		t.Errorf("Limits[ephemeral-storage] = %v, want 20Gi (preserved from spec)", rec.Limits[corev1.ResourceEphemeralStorage])
+	}
+}
+
+// TestPodMigrationJobReconciler_RecordSourcePodResources_NilContainerStatusResourcesWithAllocatedResources
+// verifies that recordSourcePodResources does not panic when cs.Resources is nil but AllocatedResources is populated (#332 item 3).
+func TestPodMigrationJobReconciler_RecordSourcePodResources_NilContainerStatusResourcesWithAllocatedResources(t *testing.T) {
+	r := &PodMigrationJobReconciler{}
+	job := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-job", Namespace: "default"},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("500m"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:      "worker",
+					Resources: nil, // cs.Resources is nil
+					AllocatedResources: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1000m"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+
+	// Must not panic on nil cs.Resources
+	r.recordSourcePodResources(job, pod)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	if rec.Requests[corev1.ResourceCPU] != resource.MustParse("1000m") {
+		t.Errorf("Requests[cpu] = %v, want 1000m (from AllocatedResources)", rec.Requests[corev1.ResourceCPU])
+	}
+	if rec.Requests[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("Requests[memory] = %v, want 2Gi (from AllocatedResources)", rec.Requests[corev1.ResourceMemory])
+	}
+}

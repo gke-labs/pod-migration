@@ -20,17 +20,20 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
 	"github.com/gke-labs/pod-migration/controller/internal/util"
 )
@@ -314,9 +317,48 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 
-	// If the pod was already gated and assigned to this PMJ, and neither scrubbing
-	// nor readiness-delay clearing required mutation, reinvocation is a clean no-op.
-	if alreadyGatedAndAssigned && !scrubbed && cleared == 0 {
+	var pmj *pmv1alpha1.PodMigrationJob
+	jobObj := &pmv1alpha1.PodMigrationJob{}
+	if err := a.Client.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: assignedPMJ}, jobObj); err == nil {
+		pmj = jobObj
+	} else if apierrors.IsNotFound(err) && a.APIReader != nil {
+		if errReader := a.APIReader.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: assignedPMJ}, jobObj); errReader == nil {
+			pmj = jobObj
+		}
+	}
+	restoredResources := 0
+	// Only restore origin container resources if the PMJ is warm-restoring a completed snapshot (#332).
+	// If the migration failed or completed without restore, the replacement is released cold and should
+	// retain the workload's latest resource specs rather than being pinned to old sizes.
+	if pmj != nil &&
+		(pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseEvicting || pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseRestoring) &&
+		pmj.Status.SnapshotRef != "" &&
+		len(pmj.Status.OriginContainerResources) > 0 {
+
+		engineName := engine.GKEPodSnapshotsName
+		if pmj.Annotations != nil {
+			if ann, ok := pmj.Annotations[engine.AnnotationEngine]; ok && strings.TrimSpace(ann) != "" {
+				engineName = strings.TrimSpace(ann)
+			}
+		}
+		isGKEEngine := (engineName == engine.GKEPodSnapshotsName)
+
+		if isGKEEngine && canAdoptVPAUpsize(pod, pmj.Status.OriginContainerResources) {
+			logger.Info("Preserving VPA upsized container resources on warm replacement pod",
+				"pmj", assignedPMJ)
+		} else {
+			restoredResources = restoreOriginContainerResources(pod, pmj.Status.OriginContainerResources)
+			if restoredResources > 0 {
+				logger.Info("Preserved origin container resources from PodMigrationJob onto warm replacement pod",
+					"pmj", assignedPMJ, "containers", restoredResources)
+			}
+		}
+	}
+
+	// If the pod was already gated and assigned to this PMJ, and neither scrubbing,
+	// readiness-delay clearing, nor origin container resource restoration required mutation,
+	// reinvocation is a clean no-op.
+	if alreadyGatedAndAssigned && !scrubbed && cleared == 0 && restoredResources == 0 {
 		logger.Info("Pod already has the scheduling gate and PMJ assignment, bypassing")
 		return admission.Allowed("scheduling gate already present")
 	}
@@ -340,6 +382,223 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 	}
 
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
+}
+
+// canAdoptVPAUpsize reports whether a warm replacement pod on GKE Pod Snapshots
+// can adopt VPA's new recommended resource sizes instead of being pinned to
+// origin allocations (#349).
+//
+// Invariants:
+// 1. No container or init container in the pod may specify resizePolicy: RestartContainer for CPU or Memory.
+// 2. Across all containers and init containers matching an origin record, and pod-level resources:
+//   - If origin had a limit, the replacement limit must be at least origin limit (and at least origin request).
+//   - If origin had no limit (unlimited), the replacement must not specify a limit (no new limit added, fail closed).
+//   - Neither memory nor CPU request has decreased below origin request.
+//   - If origin had an init/sidecar container or pod-level record, it must not shrink.
+// 3. At least one resource limit or request grew across the containers, init containers, or pod-level resources.
+func canAdoptVPAUpsize(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) bool {
+	if pod == nil || len(originResources) == 0 {
+		return false
+	}
+
+	// 1. Invariant: no container or init container may specify resizePolicy: RestartContainer.
+	for _, c := range pod.Spec.Containers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+
+	byName := make(map[string]pmv1alpha1.ContainerResourceRecord, len(originResources))
+	for _, rec := range originResources {
+		byName[rec.Name] = rec
+	}
+
+	hasGrowth := false
+
+	// Helper to check resource upsize rules between replacement and origin:
+	checkResources := func(newReq, newLim, origReq, origLim corev1.ResourceList) (growth bool, ok bool) {
+		for _, res := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			origLimVal, hasOrigLim := origLim[res]
+			newLimVal, hasNewLim := newLim[res]
+			origHasLim := hasOrigLim && !origLimVal.IsZero()
+			newHasLim := hasNewLim && !newLimVal.IsZero()
+
+			if origHasLim {
+				if !newHasLim || newLimVal.Cmp(origLimVal) < 0 {
+					return false, false // limit removed or shrank below origin limit
+				}
+				if newLimVal.Cmp(origLimVal) > 0 {
+					growth = true
+				}
+			} else {
+				// Origin had no limit (unlimited). Adding a limit constrains the container (fail closed, #349).
+				if newHasLim {
+					return false, false
+				}
+			}
+
+			origReqVal, hasOrigReq := origReq[res]
+			newReqVal, hasNewReq := newReq[res]
+			origHasReq := hasOrigReq && !origReqVal.IsZero()
+			newHasReq := hasNewReq && !newReqVal.IsZero()
+
+			if origHasReq {
+				// New limit cannot be less than origin request
+				if newHasLim && newLimVal.Cmp(origReqVal) < 0 {
+					return false, false
+				}
+				if !newHasReq || newReqVal.Cmp(origReqVal) < 0 {
+					return false, false // request removed or shrank below origin request
+				}
+				if newReqVal.Cmp(origReqVal) > 0 {
+					growth = true
+				}
+			} else {
+				if newHasReq {
+					growth = true
+				}
+			}
+		}
+		return growth, true
+	}
+
+	for _, c := range pod.Spec.Containers {
+		rec, ok := byName[c.Name]
+		if !ok {
+			continue
+		}
+		growth, ok := checkResources(c.Resources.Requests, c.Resources.Limits, rec.Requests, rec.Limits)
+		if !ok {
+			return false
+		}
+		if growth {
+			hasGrowth = true
+		}
+	}
+
+	for _, c := range pod.Spec.InitContainers {
+		rec, ok := byName[c.Name]
+		if !ok {
+			continue
+		}
+		growth, ok := checkResources(c.Resources.Requests, c.Resources.Limits, rec.Requests, rec.Limits)
+		if !ok {
+			return false
+		}
+		if growth {
+			hasGrowth = true
+		}
+	}
+
+	if podRec, ok := byName[""]; ok {
+		var specReq, specLim corev1.ResourceList
+		if pod.Spec.Resources != nil {
+			specReq = pod.Spec.Resources.Requests
+			specLim = pod.Spec.Resources.Limits
+		}
+		growth, ok := checkResources(specReq, specLim, podRec.Requests, podRec.Limits)
+		if !ok {
+			return false
+		}
+		if growth {
+			hasGrowth = true
+		}
+	} else if pod.Spec.Resources != nil {
+		for _, res := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			if lim, has := pod.Spec.Resources.Limits[res]; has && !lim.IsZero() {
+				return false // newly added pod-level limit
+			}
+		}
+	}
+
+	return hasGrowth
+}
+
+// resourceListsEqual compares two ResourceLists by quantity value (.Cmp) rather than reflect.DeepEqual (#332).
+func resourceListsEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.Cmp(vb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreOriginContainerResources restores the recorded source pod container requests
+// and limits onto the replacement pod's matching containers (#332). This guarantees that
+// even if downstream mutating webhooks (such as Vertical Pod Autoscaler) size new pods from
+// their current recommendations, warm replacement pods preserve the exact resource allocations
+// under which their checkpoints were taken.
+func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) int {
+	if pod == nil || len(originResources) == 0 {
+		return 0
+	}
+	byName := make(map[string]pmv1alpha1.ContainerResourceRecord, len(originResources))
+	for _, rec := range originResources {
+		byName[rec.Name] = rec
+	}
+	restored := 0
+
+	applyToContainer := func(c *corev1.Container) {
+		rec, ok := byName[c.Name]
+		if !ok {
+			return
+		}
+		mutated := false
+		if len(rec.Requests) > 0 && !resourceListsEqual(c.Resources.Requests, rec.Requests) {
+			c.Resources.Requests = rec.Requests.DeepCopy()
+			mutated = true
+		}
+		if len(rec.Limits) > 0 && !resourceListsEqual(c.Resources.Limits, rec.Limits) {
+			c.Resources.Limits = rec.Limits.DeepCopy()
+			mutated = true
+		}
+		if mutated {
+			restored++
+		}
+	}
+
+	for i := range pod.Spec.Containers {
+		applyToContainer(&pod.Spec.Containers[i])
+	}
+	for i := range pod.Spec.InitContainers {
+		applyToContainer(&pod.Spec.InitContainers[i])
+	}
+
+	if podRec, ok := byName[""]; ok {
+		if pod.Spec.Resources == nil && (len(podRec.Requests) > 0 || len(podRec.Limits) > 0) {
+			pod.Spec.Resources = &corev1.ResourceRequirements{}
+		}
+		if pod.Spec.Resources != nil {
+			mutated := false
+			if len(podRec.Requests) > 0 && !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
+				pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
+				mutated = true
+			}
+			if len(podRec.Limits) > 0 && !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
+				pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
+				mutated = true
+			}
+			if mutated {
+				restored++
+			}
+		}
+	}
+
+	return restored
 }
 
 // clearReadinessInitialDelay sets readinessProbe.initialDelaySeconds to 0 on

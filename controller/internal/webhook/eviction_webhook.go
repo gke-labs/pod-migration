@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -93,7 +94,24 @@ type EvictionGate struct {
 	// its policy for the pod. Optional: nil selects GKE Pod Snapshots, built
 	// from Client, for every pod Eligibility allows.
 	Engines *engine.Registry
-	decoder admission.Decoder
+	// VPAUpdaterCallers specifies usernames / service accounts of Vertical Pod
+	// Autoscaler updater callers whose eviction requests are allowed directly
+	// without creating a PodMigrationJob (#332).
+	VPAUpdaterCallers []string
+	decoder           admission.Decoder
+}
+
+// isVPAUpdaterCaller checks whether the eviction requester is a recognized VPA updater caller.
+func (a *EvictionGate) isVPAUpdaterCaller(username string) bool {
+	if username == "" || len(a.VPAUpdaterCallers) == 0 {
+		return false
+	}
+	for _, caller := range a.VPAUpdaterCallers {
+		if strings.TrimSpace(caller) == username {
+			return true
+		}
+	}
+	return false
 }
 
 // engineFor returns the snapshot engine for pod, given pm, the active
@@ -282,6 +300,30 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		metrics.RecordMigrationSkipped("unsupported_runtime", "none")
 		return admission.Allowed(fmt.Sprintf("No snapshot engine serves runtime class %s, skipping migration", runtimeClass))
 	}
+
+	// Allow evictions from VPA updater callers to proceed cold without creating a
+	// PodMigrationJob (#332), UNLESS the pod is on GKE Pod Snapshots and has an
+	// infeasible in-place upsize that can be relocated warm to a larger node (#349).
+	// Placed after the existing-job and restoring-job checks so a VPA eviction cannot
+	// cut into an active migration or gate a replacement mid-flight.
+	isVPAResizeMigration := false
+	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
+		_, isGKE := eng.(*engine.GKEPodSnapshots)
+		if isGKE && hasInfeasibleUpsize(pod) {
+			logger.Info("Eviction requested by VPA updater with infeasible upsize on GKE Pod Snapshots; allowing live migration to larger node",
+				"caller", req.UserInfo.Username, "pod", req.Name)
+			isVPAResizeMigration = true
+		} else {
+			logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
+				"caller", req.UserInfo.Username, "pod", req.Name)
+			metrics.RecordMigrationSkipped("vpa_resize_eviction", engineNameForPod())
+			if a.Recorder != nil {
+				a.Recorder.Eventf(pod, corev1.EventTypeWarning, "MigrationSkippedVPAResize",
+					"Eviction requested by VPA updater caller %s; allowing cold eviction with new resource sizes", req.UserInfo.Username)
+			}
+			return admission.Allowed("skipping migration: eviction requested by VPA updater")
+		}
+	}
 	var sourceNode *corev1.Node
 	if _, isGKE := eng.(*engine.GKEPodSnapshots); !isGKE && pod.Spec.NodeName != "" {
 		n := &corev1.Node{}
@@ -437,6 +479,14 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		return denied429("failed to create migration job, retrying")
 	}
 
+	if isVPAResizeMigration {
+		metrics.RecordVPAResizeTriggered()
+		if a.Recorder != nil {
+			a.Recorder.Eventf(pod, corev1.EventTypeNormal, "MigrationInitiatedVPAResize",
+				"Eviction requested by VPA updater caller %s with infeasible in-place upsize; initiating warm live migration to a larger node", req.UserInfo.Username)
+		}
+	}
+
 	if restartedAfterBudgetWait && a.Recorder != nil {
 		a.Recorder.Event(pod, corev1.EventTypeNormal, "MigrationRestartedAfterBudgetWait",
 			"The previous migration job timed out waiting for the PodDisruptionBudget without a checkpoint; started a new one")
@@ -564,11 +614,130 @@ func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 	return nil
 }
 
+// hasInfeasibleUpsize reports whether pod has an Infeasible in-place resize
+// where the requested spec is strictly larger than current status allocations (#349).
+// Deferred resizes are excluded so the pod does not sit fenced waiting on a resize
+// that may never land on the capacity-constrained node.
+func hasInfeasibleUpsize(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+
+	// 1. Invariant: no container or init container may specify resizePolicy: RestartContainer for CPU/Memory.
+	for _, c := range pod.Spec.Containers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		for _, pol := range c.ResizePolicy {
+			if pol.RestartPolicy == corev1.RestartContainer {
+				return false
+			}
+		}
+	}
+
+	// 2. Check for Infeasible status/condition only (#349).
+	isInfeasible := false
+	if pod.Status.Resize == corev1.PodResizeStatusInfeasible {
+		isInfeasible = true
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodResizePending && cond.Status == corev1.ConditionTrue {
+			if cond.Reason == "Infeasible" {
+				isInfeasible = true
+			}
+		}
+	}
+	if !isInfeasible {
+		return false
+	}
+
+	// 3. Verify that spec is an upsize compared to status allocations (no downscales).
+	statusByName := make(map[string]corev1.ContainerStatus, len(pod.Status.ContainerStatuses)+len(pod.Status.InitContainerStatuses))
+	for _, cs := range pod.Status.ContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+
+	hasGrowth := false
+
+	checkSpecVsStatus := func(c corev1.Container) bool {
+		cs, ok := statusByName[c.Name]
+		if !ok || cs.Resources == nil {
+			return true
+		}
+		for _, res := range []corev1.ResourceName{corev1.ResourceMemory, corev1.ResourceCPU} {
+			curLim, hasCurLim := cs.Resources.Limits[res]
+			specLim, hasSpecLim := c.Resources.Limits[res]
+			curHasLim := hasCurLim && !curLim.IsZero()
+			specHasLim := hasSpecLim && !specLim.IsZero()
+
+			if curHasLim {
+				if !specHasLim || specLim.Cmp(curLim) < 0 {
+					return false // limit removed or shrank
+				}
+				if specLim.Cmp(curLim) > 0 {
+					hasGrowth = true
+				}
+			} else {
+				// Current status had no limit (unlimited). Introducing a limit fails closed (#349).
+				if specHasLim {
+					return false
+				}
+			}
+
+			curReq, hasCurReq := cs.Resources.Requests[res]
+			specReq, hasSpecReq := c.Resources.Requests[res]
+			curHasReq := hasCurReq && !curReq.IsZero()
+			specHasReq := hasSpecReq && !specReq.IsZero()
+
+			if curHasReq {
+				if specHasLim && specLim.Cmp(curReq) < 0 {
+					return false
+				}
+				if !specHasReq || specReq.Cmp(curReq) < 0 {
+					return false // request shrank
+				}
+				if specReq.Cmp(curReq) > 0 {
+					hasGrowth = true
+				}
+			} else {
+				if specHasReq {
+					hasGrowth = true
+				}
+			}
+		}
+		return true
+	}
+
+	for _, c := range pod.Spec.Containers {
+		if !checkSpecVsStatus(c) {
+			return false
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if !checkSpecVsStatus(c) {
+			return false
+		}
+	}
+
+	return hasGrowth
+}
+
 // SetupEvictionWebhookWithManager registers the webhook on the manager.
 // runtimeClasses selects which pods are migrated; nil means gVisor only.
 // engines provides the snapshot engine for each pod; nil means GKE Pod
 // Snapshots for every pod runtimeClasses allows.
-func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, defaultTimeout time.Duration, runtimeClasses *eligibility.RuntimeClassPolicy, engines *engine.Registry) error {
+func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, defaultTimeout time.Duration, runtimeClasses *eligibility.RuntimeClassPolicy, engines *engine.Registry, vpaUpdaterCallers ...[]string) error {
+	var callers []string
+	if len(vpaUpdaterCallers) > 0 {
+		callers = vpaUpdaterCallers[0]
+	}
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
 		"/validate-v1-pod-eviction",
@@ -579,6 +748,7 @@ func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, 
 			DefaultMigrationTimeout: defaultTimeout,
 			Eligibility:             runtimeClasses,
 			Engines:                 engines,
+			VPAUpdaterCallers:       callers,
 			decoder:                 dec,
 		}),
 	)
