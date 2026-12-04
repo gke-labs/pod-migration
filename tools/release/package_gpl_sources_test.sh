@@ -355,48 +355,12 @@ if ! grep -q "apt-get source -d libnl3=3.12.0-2" "${MOCK_LOG}"; then
   exit 1
 fi
 
-# 10. Test snapshot fallback is invoked when apt-get source fails, and fails cleanly when package is missing
-MOCK_FAIL_BIN="${TMP_TEST_DIR}/mock-fail-bin"
-mkdir -p "${MOCK_FAIL_BIN}"
-MOCK_FAIL_LOG="${TMP_TEST_DIR}/mock_fail_apt.log"
-
-cat <<EOF > "${MOCK_FAIL_BIN}/apt-get"
-#!/usr/bin/env bash
-echo "apt-get \$*" >> "${MOCK_FAIL_LOG}"
-exit 1
-EOF
-chmod +x "${MOCK_FAIL_BIN}/apt-get"
-
-MOCK_FAIL_MANIFEST="${TMP_TEST_DIR}/missing_pkg.txt"
-cat <<'EOF' > "${MOCK_FAIL_MANIFEST}"
-nonexistent-pkg 999.0.0
-EOF
-
-if PATH="${MOCK_FAIL_BIN}:${PATH}" "${TARGET_SCRIPT}" \
-  --internal-fetch-distro debian \
-  --manifest "${MOCK_FAIL_MANIFEST}" \
-  --out-dir "${MOCK_OUT_DIR}" >/dev/null 2>&1; then
-  echo "FAIL: expected fetch to fail when both apt-get and snapshot fail" >&2
-  exit 1
-fi
-
-if ! grep -q "apt-get source -d nonexistent-pkg=999.0.0" "${MOCK_FAIL_LOG}"; then
-  echo "FAIL: expected apt-get call before fallback" >&2
-  exit 1
-fi
-
-# 11. Test Debian snapshot fallback retries transient HTTP 503 and truncated/SHA-1-mismatched downloads
-RETRY_OUT_DIR="${TMP_TEST_DIR}/retry_out"
-mkdir -p "${RETRY_OUT_DIR}"
-RETRY_MANIFEST="${TMP_TEST_DIR}/retry_pkg.txt"
-cat <<'EOF' > "${RETRY_MANIFEST}"
-gnutls28 3.8.13-1
-EOF
-
 # Start a local mock snapshot server that fails metadata once with 503 and truncates the
 # tarball twice (causing SHA-1 mismatches) before serving the full payload on attempt 3.
 SERVER_PORT_FILE="${TMP_TEST_DIR}/mock_server.port"
-python3 - "${SERVER_PORT_FILE}" <<'PYEOF' &
+SERVER_HITS_FILE="${TMP_TEST_DIR}/mock_server.hits"
+: > "${SERVER_HITS_FILE}"
+python3 - "${SERVER_PORT_FILE}" "${SERVER_HITS_FILE}" <<'PYEOF' &
 import hashlib, http.server, json, sys
 
 port_file = sys.argv[1]
@@ -413,6 +377,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        with open(sys.argv[2], "a") as hits:
+            hits.write(self.path + "\n")
         if self.path == "/mr/package/gnutls28/3.8.13-1/srcfiles?fileinfo=1":
             counts["meta"] += 1
             if counts["meta"] == 1:
@@ -483,9 +449,63 @@ for _ in $(seq 1 50); do
   [[ -s "${SERVER_PORT_FILE}" ]] && break
   sleep 0.05
 done
+if [[ ! -s "${SERVER_PORT_FILE}" ]]; then
+  echo "FAIL: mock snapshot server did not start" >&2
+  exit 1
+fi
 MOCK_PORT="$(cat "${SERVER_PORT_FILE}")"
 
-# Pre-seed an already-valid .dsc to verify reuse-without-redownload as well.
+# 10. Test snapshot fallback is invoked when apt-get source fails, and fails cleanly when package is missing
+MOCK_FAIL_BIN="${TMP_TEST_DIR}/mock-fail-bin"
+mkdir -p "${MOCK_FAIL_BIN}"
+MOCK_FAIL_LOG="${TMP_TEST_DIR}/mock_fail_apt.log"
+
+cat <<EOF > "${MOCK_FAIL_BIN}/apt-get"
+#!/usr/bin/env bash
+echo "apt-get \$*" >> "${MOCK_FAIL_LOG}"
+exit 1
+EOF
+chmod +x "${MOCK_FAIL_BIN}/apt-get"
+
+MOCK_FAIL_MANIFEST="${TMP_TEST_DIR}/missing_pkg.txt"
+cat <<'EOF' > "${MOCK_FAIL_MANIFEST}"
+nonexistent-pkg 999.0.0
+EOF
+
+if PATH="${MOCK_FAIL_BIN}:${PATH}" \
+  DEBIAN_SNAPSHOT_BASE_URL="http://127.0.0.1:${MOCK_PORT}" \
+  SNAPSHOT_RETRY_DELAY=0 \
+  "${TARGET_SCRIPT}" \
+  --internal-fetch-distro debian \
+  --manifest "${MOCK_FAIL_MANIFEST}" \
+  --out-dir "${MOCK_OUT_DIR}" >/dev/null 2>&1; then
+  echo "FAIL: expected fetch to fail when both apt-get and snapshot fail" >&2
+  exit 1
+fi
+
+if ! grep -q "apt-get source -d nonexistent-pkg=999.0.0" "${MOCK_FAIL_LOG}"; then
+  echo "FAIL: expected apt-get call before fallback" >&2
+  exit 1
+fi
+if [[ "$(grep -c '^/mr/package/nonexistent-pkg/' "${SERVER_HITS_FILE}")" -ne 1 ]]; then
+  echo "FAIL: expected exactly one metadata request for a 404 (non-retryable), got: $(cat "${SERVER_HITS_FILE}")" >&2
+  exit 1
+fi
+: > "${SERVER_HITS_FILE}"
+
+# 11. Test Debian snapshot fallback retries transient HTTP 503 and truncated/SHA-1-mismatched downloads
+RETRY_OUT_DIR="${TMP_TEST_DIR}/retry_out"
+mkdir -p "${RETRY_OUT_DIR}"
+RETRY_MANIFEST="${TMP_TEST_DIR}/retry_pkg.txt"
+cat <<'EOF' > "${RETRY_MANIFEST}"
+gnutls28 3.8.13-1
+EOF
+
+
+# Pre-seed an already-valid .dsc (must be reused without a re-download) and a corrupt same-named
+# tarball, as an interrupted `apt-get source -d` can leave behind (must be replaced).
+printf 'Format: 3.0 (quilt)\nSource: gnutls28\nVersion: 3.8.13-1\n' > "${RETRY_OUT_DIR}/gnutls28_3.8.13-1.dsc"
+echo "partial" > "${RETRY_OUT_DIR}/gnutls28_3.8.13.orig.tar.xz"
 PATH="${MOCK_FAIL_BIN}:${PATH}" \
   DEBIAN_SNAPSHOT_BASE_URL="http://127.0.0.1:${MOCK_PORT}" \
   SNAPSHOT_MAX_RETRIES=4 \
@@ -497,6 +517,19 @@ PATH="${MOCK_FAIL_BIN}:${PATH}" \
 
 if [[ ! -s "${RETRY_OUT_DIR}/gnutls28_3.8.13-1.dsc" || ! -s "${RETRY_OUT_DIR}/gnutls28_3.8.13.orig.tar.xz" ]]; then
   echo "FAIL: expected gnutls28 files to be downloaded after snapshot retries" >&2
+  exit 1
+fi
+DSC_SHA1="$(sha1sum "${RETRY_OUT_DIR}/gnutls28_3.8.13-1.dsc" | cut -d' ' -f1)"
+if grep -Fqx "/file/${DSC_SHA1}" "${SERVER_HITS_FILE}"; then
+  echo "FAIL: pre-seeded, already-valid .dsc was downloaded again instead of being reused" >&2
+  exit 1
+fi
+if [[ "$(wc -c < "${RETRY_OUT_DIR}/gnutls28_3.8.13.orig.tar.xz")" -ne 3600 ]]; then
+  echo "FAIL: corrupt pre-seeded tarball was not replaced by the full verified download" >&2
+  exit 1
+fi
+if [[ "$(grep -c '^/file/' "${SERVER_HITS_FILE}")" -ne 3 ]]; then
+  echo "FAIL: expected exactly 3 tarball attempts (2 truncated + 1 full), got: $(cat "${SERVER_HITS_FILE}")" >&2
   exit 1
 fi
 if find "${RETRY_OUT_DIR}" -name '*.tmp' | grep -q .; then
