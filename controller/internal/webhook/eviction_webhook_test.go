@@ -23,6 +23,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1898,5 +1899,182 @@ func TestEvictionGate_OperatorOwned_InFlightReplicaKey_Refused(t *testing.T) {
 		}
 	default:
 		t.Errorf("Expected MigrationSkippedAmbiguousReplicaKey event, but none was recorded")
+	}
+}
+
+func TestEvictionGate_VPAUpdaterCaller(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	podName := "vpa-evicted-pod"
+	gvisorRuntime := "gvisor"
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      podName,
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app":                          "worker",
+				"pod-migration.gke.io/enabled": "true",
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorRuntime,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	recorder := record.NewFakeRecorder(10)
+	handler := &EvictionGate{
+		Client:            fakeClient,
+		APIReader:         fakeClient,
+		Recorder:          recorder,
+		VPAUpdaterCallers: []string{"system:serviceaccount:kube-system:vpa-updater", "custom-vpa-sa", "system:vpa-updater"},
+		decoder:           admission.NewDecoder(scheme),
+	}
+
+	// 1. Caller matches VPAUpdaterCallers: allowed cold without creating a PMJ (#332).
+	resp := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        podName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+
+	if !resp.Allowed {
+		t.Fatalf("Expected VPA eviction to be allowed directly, got refused: %v", resp.Result)
+	}
+	if !strings.Contains(resp.Result.Message, "VPA updater") {
+		t.Errorf("Expected response message to mention VPA updater, got: %q", resp.Result.Message)
+	}
+
+	// Verify no PMJ was created
+	pmjList := &pmv1alpha1.PodMigrationJobList{}
+	if err := fakeClient.List(context.Background(), pmjList); err != nil {
+		t.Fatalf("Failed to list PMJs: %v", err)
+	}
+	if len(pmjList.Items) != 0 {
+		t.Errorf("Expected 0 PMJs created for VPA updater eviction, got %d", len(pmjList.Items))
+	}
+
+	// Verify MigrationSkippedVPAResize warning event was emitted (#332)
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "MigrationSkippedVPAResize") {
+			t.Errorf("Expected MigrationSkippedVPAResize event, got: %q", event)
+		}
+	default:
+		t.Errorf("Expected MigrationSkippedVPAResize event to be emitted on VPA bypass")
+	}
+
+	// 2. Caller does not bypass when a migration job is already in progress (#332 item 2).
+	inProgressJobName := util.FormatPMJName(pod.Name, string(pod.UID))
+	inProgressJob := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      inProgressJobName,
+			Namespace: namespace,
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase: pmv1alpha1.PodMigrationJobPhaseSnapshotting,
+		},
+	}
+	if err := fakeClient.Create(context.Background(), inProgressJob); err != nil {
+		t.Fatalf("failed to create in-progress PMJ: %v", err)
+	}
+
+	respInProgress := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        podName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if respInProgress.Allowed {
+		t.Errorf("Expected VPA eviction to be rejected with 429 when PMJ is in Snapshotting, got allowed")
+	}
+	if respInProgress.Result.Code != http.StatusTooManyRequests {
+		t.Errorf("Expected 429 TooManyRequests, got %d: %v", respInProgress.Result.Code, respInProgress.Result.Message)
+	}
+
+	// 3. Caller does not bypass when a replacement pod is still being restored by its migration job (#162 / #332 item 2).
+	restoringPodName := "restoring-replacement-pod"
+	restoringJobName := "pmj-restoring-origin"
+	restoringPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      restoringPodName,
+			Namespace: namespace,
+			UID:       types.UID("restoring-pod-uid-456"),
+			Annotations: map[string]string{
+				util.AnnotationAssignedPMJ: restoringJobName,
+			},
+			Labels: map[string]string{
+				"app":                          "worker",
+				"pod-migration.gke.io/enabled": "true",
+			},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &gvisorRuntime,
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+		},
+	}
+	restoringPMJ := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      restoringJobName,
+			Namespace: namespace,
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase: pmv1alpha1.PodMigrationJobPhaseRestoring,
+		},
+	}
+	if err := fakeClient.Create(context.Background(), restoringPod); err != nil {
+		t.Fatalf("failed to create restoring pod: %v", err)
+	}
+	if err := fakeClient.Create(context.Background(), restoringPMJ); err != nil {
+		t.Fatalf("failed to create restoring PMJ: %v", err)
+	}
+
+	respRestoring := handler.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace:   namespace,
+			Name:        restoringPodName,
+			SubResource: "eviction",
+			UserInfo: authenticationv1.UserInfo{
+				Username: "system:serviceaccount:kube-system:vpa-updater",
+			},
+		},
+	})
+	if respRestoring.Allowed {
+		t.Errorf("Expected VPA eviction of restoring replacement pod to be rejected with 429, got allowed")
+	}
+	if respRestoring.Result.Code != http.StatusTooManyRequests {
+		t.Errorf("Expected 429 TooManyRequests for restoring pod eviction, got %d: %v", respRestoring.Result.Code, respRestoring.Result.Message)
+	}
+	if !strings.Contains(respRestoring.Result.Message, "still being restored by migration job") {
+		t.Errorf("Expected response message to mention pod is still being restored, got: %q", respRestoring.Result.Message)
+	}
+
+	// 4. Different user does NOT match VPAUpdaterCallers.
+	if handler.isVPAUpdaterCaller("system:serviceaccount:kube-system:generic-drainer") {
+		t.Errorf("isVPAUpdaterCaller returned true for generic-drainer, want false")
+	}
+	if !handler.isVPAUpdaterCaller("custom-vpa-sa") {
+		t.Errorf("isVPAUpdaterCaller returned false for custom-vpa-sa, want true")
+	}
+	if !handler.isVPAUpdaterCaller("system:vpa-updater") {
+		t.Errorf("isVPAUpdaterCaller returned false for system:vpa-updater, want true")
 	}
 }

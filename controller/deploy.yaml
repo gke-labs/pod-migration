@@ -715,6 +715,47 @@ spec:
   policyName: pod-migration-restore-order-on-bind
   validationActions: ["Deny"]
 ---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pod-migration-reject-fenced-resize
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/resize"]
+        scope: Namespaced
+    namespaceSelector:
+      matchLabels:
+        pod-migration.gke.io/managed: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - pod-migration-system
+            - kube-system
+  matchConditions:
+    - name: pod-is-fenced
+      expression: >-
+        has(oldObject.metadata.labels) &&
+        'pod-migration.gke.io/fenced' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['pod-migration.gke.io/fenced'] == 'true'
+  validations:
+    - expression: "false"
+      message: "in-place resize cannot be applied while pod migration is in progress (pod is fenced)"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pod-migration-reject-fenced-resize
+spec:
+  policyName: pod-migration-reject-fenced-resize
+  validationActions: ["Deny"]
+---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

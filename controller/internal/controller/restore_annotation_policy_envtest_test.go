@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -87,7 +88,7 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "tenant-pod-editor"},
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups: []string{""},
-			Resources: []string{"pods"},
+			Resources: []string{"pods", "pods/resize"},
 			Verbs:     []string{"get", "list", "create", "update", "patch"},
 		}},
 	}
@@ -139,9 +140,11 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 	statusPolicy, statusBinding := admissionPolicy(t, criuManifestPath(), restoreStatusPolicyName)
 	orderOnBindPolicy, orderOnBindBinding := admissionPolicy(t, controllerManifestPath(), restoreOrderOnBindPolicyName)
 	statusOnBindPolicy, statusOnBindBinding := admissionPolicy(t, criuManifestPath(), restoreStatusOnBindPolicyName)
+	fencedResizePolicy, fencedResizeBinding := admissionPolicy(t, controllerManifestPath(), rejectFencedResizePolicyName)
 	for _, obj := range []client.Object{
 		orderPolicy, orderBinding, statusPolicy, statusBinding,
 		orderOnBindPolicy, orderOnBindBinding, statusOnBindPolicy, statusOnBindBinding,
+		fencedResizePolicy, fencedResizeBinding,
 	} {
 		if err := admin.Create(ctx, obj); err != nil {
 			t.Fatalf("creating %T %s: %v", obj, obj.GetName(), err)
@@ -194,7 +197,17 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: labels, Annotations: initialAnnotations},
 			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "app", Image: "registry.example.com/app:1", Command: []string{"/app"}}},
+				Containers: []corev1.Container{{
+					Name:    "app",
+					Image:   "registry.example.com/app:1",
+					Command: []string{"/app"},
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("128Mi"),
+						},
+					},
+				}},
 			},
 		}
 		if err := admin.Create(ctx, pod); err != nil {
@@ -350,10 +363,61 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
+
+	patchResize := func(t *testing.T, c client.Client, pod *corev1.Pod, mutate func(*corev1.Pod)) error {
+		t.Helper()
+		current := &corev1.Pod{}
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(pod), current); err != nil {
+			t.Fatalf("reading pod %s: %v", pod.Name, err)
+		}
+		base := current.DeepCopy()
+		mutate(current)
+		return c.SubResource("resize").Patch(ctx, current, client.MergeFrom(base))
+	}
+	resizeContainer := func(name string, cpuReq, memReq string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			for i := range p.Spec.Containers {
+				if p.Spec.Containers[i].Name == name {
+					if p.Spec.Containers[i].Resources.Requests == nil {
+						p.Spec.Containers[i].Resources.Requests = corev1.ResourceList{}
+					}
+					if cpuReq != "" {
+						p.Spec.Containers[i].Resources.Requests[corev1.ResourceCPU] = resource.MustParse(cpuReq)
+					}
+					if memReq != "" {
+						p.Spec.Containers[i].Resources.Requests[corev1.ResourceMemory] = resource.MustParse(memReq)
+					}
+				}
+			}
+		}
+	}
+	waitResizeEnforced := func() {
+		t.Helper()
+		probe := newPod(t, ns, "probe-"+rejectFencedResizePolicyName, map[string]string{
+			optInLabel:       "true",
+			util.LabelFenced: "true",
+		}, nil)
+		deadline := time.Now().Add(60 * time.Second)
+		for i := 0; ; i++ {
+			err := patchResize(t, tenant, probe, resizeContainer("app", fmt.Sprintf("%dm", 200+i), ""))
+			if deniedBy(err, rejectFencedResizePolicyName) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("probing %s: %v", rejectFencedResizePolicyName, err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s still doesn't deny resize on fenced pod after 60s", rejectFencedResizePolicyName)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+
 	waitBindEnforced(restoreOrderOnBindPolicyName, gkeOrder)
 	waitBindEnforced(restoreStatusOnBindPolicyName, status)
+	waitResizeEnforced()
 
-	// From here on all four policies are enforced. A mistake in one of their
+	// From here on all five policies are enforced. A mistake in one of their
 	// expressions would deny every matching request (failurePolicy: Fail), so
 	// the allowed cases below also show that the expressions evaluate.
 
@@ -898,6 +962,38 @@ func TestRestoreAnnotationPolicies_Envtest(t *testing.T) {
 				})
 			})
 		}
+	})
+
+	t.Run("fenced resize", func(t *testing.T) {
+		t.Run("rejects in-place resize on a fenced pod", func(t *testing.T) {
+			fencedPod := newPod(t, ns, "resize-fenced", map[string]string{
+				optInLabel:       "true",
+				util.LabelFenced: "true",
+			}, nil)
+			err := patchResize(t, tenant, fencedPod, resizeContainer("app", "500m", "512Mi"))
+			wantDenied(t, err, rejectFencedResizePolicyName, "in-place resize on a fenced pod")
+		})
+
+		t.Run("allows in-place resize on an unfenced pod", func(t *testing.T) {
+			unfencedPod := newPod(t, ns, "resize-unfenced", optedIn, nil)
+			err := patchResize(t, tenant, unfencedPod, resizeContainer("app", "500m", "512Mi"))
+			wantAllowed(t, err, "in-place resize on an unfenced pod")
+		})
+
+		t.Run("allows normal updates and unfencing on a fenced pod", func(t *testing.T) {
+			fencedPod := newPod(t, ns, "resize-fenced-unfence", map[string]string{
+				optInLabel:       "true",
+				util.LabelFenced: "true",
+			}, nil)
+			// Annotation patch
+			wantAllowed(t, patch(t, tenant, fencedPod, set("example.com/note", "test")), "annotation patch on a fenced pod")
+			// Controller unfence patch (removing pod-migration.gke.io/fenced label)
+			wantAllowed(t, patch(t, controller, fencedPod, func(p *corev1.Pod) {
+				delete(p.Labels, util.LabelFenced)
+			}), "unfencing the pod")
+			// Status patch
+			wantAllowed(t, patchStatus(t, statusWriter, fencedPod, setCondition("Kubelet")), "status patch on a fenced pod")
+		})
 	})
 
 	// Break glass, as the README describes it: with the binding's action set to

@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -369,6 +370,345 @@ func TestFenceSource_FencesBeforeTheTrigger(t *testing.T) {
 		if strings.HasPrefix(w, "pod ") {
 			t.Errorf("second pass wrote %q to the source; the fence should be done", w)
 		}
+	}
+}
+
+// TestFenceSource_RecordsOriginContainerResourcesAtFenceTime verifies that
+// fenceSource records OriginContainerResources on job.Status from status.containerStatuses[].resources
+// before triggering the checkpoint (#332). Dropping this call leaves OriginContainerResources unrecorded.
+func TestFenceSource_RecordsOriginContainerResourcesAtFenceTime(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("250m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	}
+	// Status reflects in-place resize enacted by VPA / kubelet
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("750m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
+		},
+	}
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+	f.provider.onEnsure = func() {
+		job := f.job(t)
+		if len(job.Status.OriginContainerResources) != 1 {
+			t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+		}
+		rec := job.Status.OriginContainerResources[0]
+		if rec.Name != "app" {
+			t.Errorf("record.Name = %q, want 'app'", rec.Name)
+		}
+		if rec.Requests[corev1.ResourceCPU] != resource.MustParse("750m") {
+			t.Errorf("record.Requests[cpu] = %v, want 750m", rec.Requests[corev1.ResourceCPU])
+		}
+		if rec.Requests[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+			t.Errorf("record.Requests[memory] = %v, want 2Gi", rec.Requests[corev1.ResourceMemory])
+		}
+		if rec.Limits[corev1.ResourceMemory] != resource.MustParse("4Gi") {
+			t.Errorf("record.Limits[memory] = %v, want 4Gi", rec.Limits[corev1.ResourceMemory])
+		}
+	}
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1", f.provider.ensureCalls)
+	}
+}
+
+// TestFenceSource_WaitsForInProgressResize verifies that fenceSource pauses and waits
+// when an in-place resize has been accepted but not yet enacted by the kubelet (#332 item 3).
+func TestFenceSource_WaitsForInProgressResize(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("2000m"),
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+		},
+	}
+	// Status still reflects old pre-resize sizes (spec ahead of status)
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+	}
+	source.Status.Resize = corev1.PodResizeStatusInProgress
+	source.Status.Conditions = append(source.Status.Conditions, corev1.PodCondition{
+		Type:   corev1.PodResizeInProgress,
+		Status: corev1.ConditionTrue,
+	})
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+	// First pass: must fail with wait error and NOT trigger checkpoint
+	_, err := f.reconcile(t)
+	if err == nil {
+		t.Fatal("expected reconcile to fail waiting for in-progress resize, got nil")
+	}
+	if !strings.Contains(err.Error(), "waiting for pending or in-progress resize") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if f.provider.ensureCalls != 0 {
+		t.Fatalf("EnsureTrigger calls = %d, want 0 while resize is in progress", f.provider.ensureCalls)
+	}
+
+	// Now simulate kubelet finishing actuation: update status to match spec and clear resize status
+	pod := f.pod(t)
+	pod.Status.Resize = ""
+	for i := range pod.Status.Conditions {
+		if pod.Status.Conditions[i].Type == corev1.PodResizeInProgress {
+			pod.Status.Conditions[i].Status = corev1.ConditionFalse
+		}
+	}
+	pod.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("2000m"),
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+		},
+	}
+	if err := f.client.Status().Update(context.Background(), pod); err != nil {
+		t.Fatalf("failed to update pod status: %v", err)
+	}
+
+	// Second pass: now succeeds and captures the enacted 2000m / 8Gi
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("second Reconcile failed: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	cpu := rec.Requests[corev1.ResourceCPU]
+	mem := rec.Requests[corev1.ResourceMemory]
+	if cpu.Cmp(resource.MustParse("2000m")) != 0 {
+		t.Errorf("record.Requests[cpu] = %v, want 2000m", cpu)
+	}
+	if mem.Cmp(resource.MustParse("8Gi")) != 0 {
+		t.Errorf("record.Requests[memory] = %v, want 8Gi", mem)
+	}
+}
+
+// TestFenceSource_CapturesResizeAdmittedInGap verifies that re-reading the source pod
+// after labeling it fenced captures a resize admitted right before the fence was applied (#332 item 3).
+func TestFenceSource_CapturesResizeAdmittedInGap(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"),
+		},
+	}
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"),
+		},
+	}
+
+	gapResizeEnacted := false
+	f := newFenceFixture(t, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			err := c.Patch(ctx, obj, patch, opts...)
+			// When the source pod receives the fenced label in applyFence, simulate
+			// an in-place resize having just been admitted and enacted in status in that gap.
+			if pod, isPod := obj.(*corev1.Pod); isPod && pod.Labels[util.LabelFenced] == "true" && !gapResizeEnacted {
+				gapResizeEnacted = true
+				pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1200m")
+				pod.Status.ContainerStatuses[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1200m")
+				_ = c.Status().Update(ctx, pod)
+			}
+			return err
+		},
+	}, source, fenceTestSnapshottingJob())
+
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	cpu := rec.Requests[corev1.ResourceCPU]
+	if cpu.Cmp(resource.MustParse("1200m")) != 0 {
+		t.Errorf("record.Requests[cpu] = %v, want 1200m (captured via re-read after fence)", cpu)
+	}
+}
+
+// TestFenceSource_InfeasibleResizeProceedsWithoutWait verifies that a source pod with a
+// PodResizePending condition marked Infeasible (e.g. spec 64 CPU, status 500m) does not
+// wait for the resize or fail cold at the fence cap, but proceeds immediately to record
+// the running status resources (#332 item 2).
+func TestFenceSource_InfeasibleResizeProceedsWithoutWait(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("64"),
+			corev1.ResourceMemory: resource.MustParse("128Gi"),
+		},
+	}
+	// Status reflects the actual running allocations
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+	}
+	source.Status.Conditions = append(source.Status.Conditions, corev1.PodCondition{
+		Type:   corev1.PodResizePending,
+		Status: corev1.ConditionTrue,
+		Reason: "Infeasible",
+	})
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+	// Reconcile must succeed immediately and trigger checkpoint without waiting
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile failed on infeasible resize: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1 for infeasible resize", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	cpu := rec.Requests[corev1.ResourceCPU]
+	if cpu.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("record.Requests[cpu] = %v, want 500m (running status resource)", cpu)
+	}
+}
+
+// TestFenceSource_DeferredResizeWaits verifies that a source pod with a Deferred
+// resize (via PodResizePending condition or status.resize) waits for the resize to
+// settle before triggering checkpoint (#332).
+func TestFenceSource_DeferredResizeWaits(t *testing.T) {
+	for name, mutate := range map[string]func(*corev1.Pod){
+		"PodResizePending condition Deferred": func(p *corev1.Pod) {
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{
+				Type:   corev1.PodResizePending,
+				Status: corev1.ConditionTrue,
+				Reason: "Deferred",
+			})
+		},
+		"status.resize Deferred": func(p *corev1.Pod) {
+			p.Status.Resize = corev1.PodResizeStatusDeferred
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := fenceTestSource(fenceTestCID, 0)
+			source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("16Gi"),
+				},
+			}
+			source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("2"),
+					corev1.ResourceMemory: resource.MustParse("4Gi"),
+				},
+			}
+			mutate(source)
+
+			f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+			_, err := f.reconcile(t)
+			if err == nil || !strings.Contains(err.Error(), "waiting for pending or in-progress resize") {
+				t.Fatalf("Reconcile error = %v, want waiting for pending or in-progress resize to be enacted", err)
+			}
+			if f.provider.ensureCalls != 0 {
+				t.Fatalf("EnsureTrigger calls = %d, want 0 while resize is Deferred", f.provider.ensureCalls)
+			}
+		})
+	}
+}
+
+// TestFenceSource_LegacyResizeInfeasibleExemption verifies that on 1.30-1.32 clusters
+// reporting status.resize: Infeasible, the controller captures running status resources
+// and triggers checkpoint immediately without waiting out the fence cap (#332).
+func TestFenceSource_LegacyResizeInfeasibleExemption(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("64"),
+			corev1.ResourceMemory: resource.MustParse("128Gi"),
+		},
+	}
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+	}
+	source.Status.Resize = corev1.PodResizeStatusInfeasible
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile failed on status.resize Infeasible: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1 for legacy infeasible resize", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	cpu := rec.Requests[corev1.ResourceCPU]
+	if cpu.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("record.Requests[cpu] = %v, want 500m (running status resource)", cpu)
+	}
+}
+
+// TestFenceSource_AllocatedExtendedResourcesNotTreatedAsPending verifies that non-resizable
+// extended resources (such as nvidia.com/gpu) present in AllocatedResources but omitted from
+// status resources do not cause a pod to appear continuously pending (#332 item 3).
+func TestFenceSource_AllocatedExtendedResourcesNotTreatedAsPending(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("500m"),
+			"nvidia.com/gpu":   resource.MustParse("1"),
+		},
+	}
+	source.Status.ContainerStatuses[0].AllocatedResources = corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("500m"),
+		"nvidia.com/gpu":   resource.MustParse("1"),
+	}
+	// Status resources contain cgroup resources only (cpu/memory) and omit nvidia.com/gpu
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("500m"),
+		},
+	}
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("Reconcile failed for GPU pod with allocated resources: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
 	}
 }
 
