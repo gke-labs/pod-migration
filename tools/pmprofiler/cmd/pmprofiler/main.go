@@ -20,6 +20,7 @@
 //	pmprofiler check   --run runs/s1 --name "nonce survived" --pass --group redis
 //	pmprofiler analyze --run runs/s1 --out runs/s1/run.json
 //	pmprofiler report  --out report.html --title "Round 2" runs/*/run.json
+//	pmprofiler report  --out "" --markdown-out table.md --require-trials 10 runs/*/run.json
 package main
 
 import (
@@ -30,6 +31,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -82,10 +85,13 @@ func cmdCollect(args []string) error {
 	fs.DurationVar(&o.MetricsEvery, "metrics-interval", 15*time.Second, "resource-metrics sampling interval")
 	fs.DurationVar(&o.GCSEvery, "gcs-interval", 60*time.Second, "GCS size sampling interval")
 	fs.StringVar(&o.Scenario, "scenario", "", "scenario tag stored in meta.json")
+	snapshotGroups := fs.String("snapshot-groups", strings.Join(collect.DefaultSnapshotGroups, ","),
+		"comma-separated snapshot engine API groups to watch (GKE Pod Snapshots and CRIU by default)")
 	_ = fs.Parse(args) // ExitOnError: never returns an error
 	if o.RunDir == "" {
 		return fmt.Errorf("--run is required")
 	}
+	o.SnapshotGroups = splitList(*snapshotGroups)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(os.Stderr, "collecting into %s (ctrl-c to stop)\n", o.RunDir)
@@ -294,12 +300,40 @@ func cmdAnalyze(args []string) error {
 
 func cmdReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
-	out := fs.String("out", "report.html", "output HTML path")
+	out := fs.String("out", "report.html", "output HTML path (\"\" = no HTML report)")
 	title := fs.String("title", "Pod migration benchmark report", "report title")
 	findings := fs.String("findings", "", "markdown file rendered as an Engineering-findings section")
+	mdOut := fs.String("markdown-out", "", "also write the engine x scenario comparison table as markdown to this path")
+	requireTrials := fs.Int("require-trials", 0, "publish gate: every engine x scenario row must have exactly N measured trials from a recorded engine, none failed, N state checks (N write-continuity checks when any are recorded), no more failed checks than cold starts, checkpoint/pause/end-to-end for every completed trial, no mixed-engine run, and zero invariant violations backed by a /metrics scrape; nothing is written otherwise (0 = off)")
+	requireEngines := fs.String("require-engines", "", "publish gate (needs --require-trials): comma-separated engines (e.g. criu,gke-pod-snapshots) that must each have a row for every scenario, and the only engines allowed")
+	requireContinuity := fs.String("require-continuity", "", "publish gate (needs --require-trials): comma-separated scenario name prefixes (e.g. B2) whose rows must have N write-continuity checks")
+	envFile := fs.String("environment", "", "JSON object of strings or nested objects (e.g. the benchmark's environment.json) listed under Environment in the markdown table")
 	_ = fs.Parse(args) // ExitOnError: never returns an error
 	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: pmprofiler report --out report.html <run.json> [more run.json]")
+		return fmt.Errorf("usage: pmprofiler report --out report.html [--markdown-out table.md] <run.json> [more run.json]")
+	}
+	if *out == "" && *mdOut == "" {
+		return fmt.Errorf("nothing to write: set --out and/or --markdown-out")
+	}
+	engines := splitList(*requireEngines)
+	if (*requireTrials > 0 || len(engines) > 0) && *mdOut == "" {
+		return fmt.Errorf("--require-trials and --require-engines gate --markdown-out, which is not set")
+	}
+	continuity := splitList(*requireContinuity)
+	if (len(engines) > 0 || len(continuity) > 0) && *requireTrials <= 0 {
+		return fmt.Errorf("--require-engines and --require-continuity need --require-trials")
+	}
+	var extraEnv []string
+	if *envFile != "" {
+		raw, err := os.ReadFile(*envFile)
+		if err != nil {
+			return err
+		}
+		var env map[string]any
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return fmt.Errorf("%s: %w", *envFile, err)
+		}
+		extraEnv = flattenEnv("", env)
 	}
 	var runs []*analyze.Run
 	for _, path := range fs.Args() {
@@ -313,17 +347,69 @@ func cmdReport(args []string) error {
 		}
 		runs = append(runs, &r)
 	}
-	var findingsMD string
-	if *findings != "" {
-		raw, err := os.ReadFile(*findings)
-		if err != nil {
+	rows := report.BenchmarkRows(runs)
+	if *requireTrials > 0 {
+		if err := report.CheckPublishable(rows, report.PublishRequirements{Trials: *requireTrials, Engines: engines, ContinuityScenarios: continuity}); err != nil {
 			return err
 		}
-		findingsMD = string(raw)
 	}
-	if err := report.Generate(*out, *title, runs, findingsMD); err != nil {
-		return err
+	if *out != "" {
+		var findingsMD string
+		if *findings != "" {
+			raw, err := os.ReadFile(*findings)
+			if err != nil {
+				return err
+			}
+			findingsMD = string(raw)
+		}
+		if err := report.Generate(*out, *title, runs, findingsMD); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s (%d scenarios)\n", *out, len(runs))
 	}
-	fmt.Fprintf(os.Stderr, "wrote %s (%d scenarios)\n", *out, len(runs))
+	if *mdOut != "" {
+		if err := report.WriteBenchmarkFile(*mdOut, *title, runs, rows, extraEnv); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "wrote %s (%d engine x scenario rows)\n", *mdOut, len(rows))
+	}
 	return nil
+}
+
+// flattenEnv renders a JSON object as sorted "key.path: `value`" lines,
+// skipping empty values.
+func flattenEnv(prefix string, m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, k := range keys {
+		name := k
+		if prefix != "" {
+			name = prefix + "." + k
+		}
+		switch v := m[k].(type) {
+		case map[string]any:
+			out = append(out, flattenEnv(name, v)...)
+		case nil:
+		default:
+			if s := fmt.Sprint(v); s != "" {
+				out = append(out, fmt.Sprintf("%s: `%s`", name, s))
+			}
+		}
+	}
+	return out
+}
+
+// splitList splits a comma-separated flag value, dropping empty items.
+func splitList(s string) []string {
+	var out []string
+	for _, item := range strings.Split(s, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }

@@ -26,11 +26,13 @@ The project publishes four container images across its controllers and the CRIU 
 - **Runtime Components**:
   - `/manager` (compiled Go binary): `Apache-2.0`
 - **Go Direct Module Dependencies**:
-  - `k8s.io/api`, `k8s.io/apimachinery`, `k8s.io/client-go`, `k8s.io/component-helpers`: `Apache-2.0`
+  - `k8s.io/api`, `k8s.io/apiextensions-apiserver`, `k8s.io/apimachinery`, `k8s.io/client-go`, `k8s.io/component-helpers`, `k8s.io/utils`: `Apache-2.0`
   - `sigs.k8s.io/controller-runtime`: `Apache-2.0`
   - `github.com/evanphx/json-patch/v5`: `BSD-3-Clause`
+  - `github.com/go-logr/logr`: `Apache-2.0`
   - `github.com/prometheus/client_golang`, `github.com/prometheus/client_model`: `Apache-2.0`
   - `gomodules.xyz/jsonpatch/v2`: `Apache-2.0`
+  - `gopkg.in/yaml.v3`: `MIT` and `Apache-2.0`
 - **In-Image License Disclosures**:
   - Go runtime and all compiled third-party Go module `LICENSE` / `NOTICE` files (plus `go-modules.txt`): `/THIRD_PARTY_NOTICES/`
   - Distroless base license notices (`/usr/share/doc/*/copyright`).
@@ -160,7 +162,7 @@ apt-get source -d criu=<version>
 
 ### 4.3 Release Source Bundles
 
-For each tagged project release publishing container images (e.g. `v0.1.0-alpha`), a complete standalone source code archive (`criu-gpl-source-<version>.tar.gz`) containing the exact upstream source code and distribution patches corresponding to the bundled CRIU binary and libraries is packaged and attached directly to the GitHub Release.
+For each tagged project release publishing container images (e.g. `v0.1.0-alpha`), a complete standalone source code archive (`pod-migration-gpl-sources-<version>.tar.gz`), manifest (`pod-migration-gpl-sources-<version>.manifest.txt`), and checksum (`pod-migration-gpl-sources-<version>.sha256`) containing the exact upstream source code and distribution patches corresponding to the bundled CRIU binary and libraries is packaged and attached directly to the GitHub Release.
 
 A script (`tools/release/package_gpl_sources.sh`) is provided in this repository to automate the generation and cryptographic checksum verification of this archive, supporting build-time package version manifests (`package-versions.txt`).
 

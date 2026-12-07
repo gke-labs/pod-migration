@@ -139,6 +139,7 @@ func TestEvictionGate(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{
 					RuntimeClassName: &gvisorRuntime,
+					NodeName:         cordonedTestNode,
 				},
 			},
 			initObjects: []client.Object{
@@ -340,6 +341,7 @@ func TestEvictionGate(t *testing.T) {
 					},
 					UID: "test-uid-12345",
 				},
+				Spec: corev1.PodSpec{NodeName: cordonedTestNode},
 			},
 			runtimeClasses: "gvisor,@default",
 			initObjects: []client.Object{
@@ -513,6 +515,7 @@ func TestEvictionGate(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{
 					RuntimeClassName: &gvisorRuntime,
+					NodeName:         cordonedTestNode,
 				},
 			},
 			initObjects: []client.Object{
@@ -540,6 +543,7 @@ func TestEvictionGate(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{
 					RuntimeClassName: &gvisorRuntime,
+					NodeName:         cordonedTestNode,
 					Containers: []corev1.Container{
 						{
 							Name: "redis",
@@ -580,6 +584,7 @@ func TestEvictionGate(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{
 					RuntimeClassName: &gvisorRuntime,
+					NodeName:         cordonedTestNode,
 					Containers: []corev1.Container{
 						{
 							Name: "redis",
@@ -614,7 +619,7 @@ func TestEvictionGate(t *testing.T) {
 			_ = batchv1.AddToScheme(scheme)
 			_ = pmv1alpha1.AddToScheme(scheme)
 
-			initObjs := append(tt.initObjects, tt.pod)
+			initObjs := append(tt.initObjects, tt.pod, cordonedNode(cordonedTestNode))
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjs...).Build()
 			recorder := record.NewFakeRecorder(10)
 
@@ -743,6 +748,7 @@ func TestEvictionGate_APIReaderFallback(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{
 			RuntimeClassName: &gvisorRuntime,
+			NodeName:         cordonedTestNode,
 		},
 	}
 
@@ -836,7 +842,7 @@ func TestEvictionGate_APIReaderFallback(t *testing.T) {
 	})
 
 	t.Run("Create race condition with IsAlreadyExists", func(t *testing.T) {
-		clientWithRace := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, psp).WithInterceptorFuncs(interceptor.Funcs{
+		clientWithRace := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, psp, cordonedNode(cordonedTestNode)).WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if _, ok := obj.(*pmv1alpha1.PodMigrationJob); ok {
 					return apierrors.NewAlreadyExists(schema.GroupResource{Group: "podmigration.gke.io", Resource: "podmigrationjobs"}, obj.GetName())
@@ -887,9 +893,10 @@ func TestEvictionGate_PropagatesControllerRevisionHashLabel(t *testing.T) {
 			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
-					Kind: "StatefulSet",
-					Name: "sts-web",
-					UID:  types.UID("uid-sts-parent"),
+					Kind:       "StatefulSet",
+					Name:       "sts-web",
+					UID:        types.UID("uid-sts-parent"),
+					Controller: ptr(true),
 				},
 			},
 		},

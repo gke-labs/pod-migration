@@ -17,11 +17,17 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -29,6 +35,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/gke-labs/pod-migration/controller/internal/controller"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
@@ -208,5 +216,73 @@ func TestNewPodGateReconcilerReadsThroughTheJobReconciler(t *testing.T) {
 	got.SetGroupVersionKind(gvk)
 	if err := gate.ReadForInvariants(context.Background(), types.NamespacedName{Namespace: "default", Name: "snap-b"}, got); err != nil {
 		t.Fatalf("ReadForInvariants: %v; want the job reconciler's read (only its client has the snapshot)", err)
+	}
+}
+
+// TestWebhookServerServesHTTP1Only starts the webhook server with the
+// manager's options: a client that offers only HTTP/2 is refused, and one
+// that offers HTTP/2 and HTTP/1.1, as Go's default HTTP client does, gets
+// HTTP/1.1.
+func TestWebhookServerServesHTTP1Only(t *testing.T) {
+	// envtest only makes a serving certificate and picks a free port here;
+	// it starts no API server.
+	certs := &envtest.WebhookInstallOptions{LocalServingHost: "127.0.0.1"}
+	if err := certs.PrepWithoutInstalling(); err != nil {
+		t.Fatalf("preparing serving certificates: %v", err)
+	}
+	t.Cleanup(func() { _ = certs.Cleanup() })
+
+	opts := webhookServerOptions()
+	if opts.Port != 9443 || opts.CertDir != "" {
+		t.Errorf("webhook server on port %d with certificates in %q, want 9443 and the default directory, which deploy.yaml mounts", opts.Port, opts.CertDir)
+	}
+	opts.Host, opts.Port, opts.CertDir = certs.LocalServingHost, certs.LocalServingPort, certs.LocalServingCertDir
+	server := webhook.NewServer(opts)
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-stopped; err != nil {
+			t.Errorf("webhook server: %v", err)
+		}
+	})
+	started := server.StartedChecker()
+	for deadline := time.Now().Add(10 * time.Second); started(nil) != nil; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("webhook server didn't start: %v", started(nil))
+		}
+	}
+
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(certs.LocalServingCAData)
+	url := "https://" + net.JoinHostPort(opts.Host, strconv.Itoa(opts.Port)) + "/"
+	get := func(http1 bool) (*http.Response, error) {
+		var protocols http.Protocols
+		protocols.SetHTTP1(http1)
+		protocols.SetHTTP2(true)
+		client := &http.Client{
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, Protocols: &protocols, DisableKeepAlives: true},
+			Timeout:   10 * time.Second,
+		}
+		return client.Get(url)
+	}
+
+	resp, err := get(true)
+	if err != nil {
+		t.Fatalf("client offering HTTP/2 and HTTP/1.1: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.ProtoMajor != 1 {
+		t.Errorf("client offering HTTP/2 and HTTP/1.1 got %s, want HTTP/1.1", resp.Proto)
+	}
+
+	resp, err = get(false)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("client offering only HTTP/2 got a %s response, want its TLS handshake refused", resp.Proto)
+	}
+	if !strings.Contains(err.Error(), "no application protocol") {
+		t.Errorf("client offering only HTTP/2: %v; want the handshake refused for lack of a common protocol", err)
 	}
 }

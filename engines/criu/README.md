@@ -41,7 +41,7 @@
 >   projected service account token at Google's Security Token Service
 >   instead of using the node's VM service account. R5 holds only for a
 >   bucket that only the CRIU engine uses and that grants object access to
->   those two alone (`patches/setup-criu-storage.sh`, see
+>   those two alone, by UID (`patches/setup-criu-storage.sh`, see
 >   [Storage credentials](#storage-credentials)). A namespace that both
 >   engines serve has one storage location for both, on a bucket that also
 >   grants GKE Pod Snapshots' workloads, so its CRIU archives don't meet R5.
@@ -318,7 +318,12 @@ The CRIU snapshot engine consists of three binaries built from this Go module
      (`system:serviceaccount:pod-migration-criu-system:pod-migrate-agent`):
      an install with another namespace or service account name must change
      it in the policy too, or the agent's own write is denied.
-   - **Pod immutability (`pod-migrate-psengine-pod-immutability`):** A second
+     A pod binding copies its annotations onto the pod without a pod
+     update, so another policy, `pod-migrate-psengine-restore-status-on-bind`,
+     denies a Binding (`pods/binding` or the older `bindings` resource) that
+     carries either annotation, for everyone: the agent never creates a
+     Binding. Its binding has the same `Audit` override.
+   - **Pod immutability (`pod-migrate-psengine-pod-immutability`):** Another
      `ValidatingAdmissionPolicy` in `deploy/deploy.yaml` denies in-place
      container or init container image changes and new ephemeral containers
      (`pods/ephemeralcontainers`) on running pods in
@@ -666,7 +671,7 @@ until the node is replaced.
 
 Because CRIU checkpoint archives contain complete, unencrypted process address spaces (including in-memory tokens, TLS keys, and credentials), storage backends must be secured with the same rigor as Kubernetes Secrets:
 
-1. **A Bucket for the CRIU Engine Alone:** Use a checkpoint bucket that only the CRIU engine uses, and that grants object access to the engine's two Kubernetes service accounts and to nobody else, not to the nodes' VM service account either (see [Storage credentials](#storage-credentials); `patches/setup-criu-storage.sh` sets one up). Don't share GKE Pod Snapshots' bucket, which grants its workloads' service accounts. The engine controller needs object create, get and delete for its storage probe and archive garbage collection (#107); without delete, archives are left behind, reported only by events.
+1. **A Bucket for the CRIU Engine Alone:** Use a checkpoint bucket that only the CRIU engine uses, and that grants object access to the engine's two Kubernetes service accounts, by UID, and to nobody else, not to the nodes' VM service account either (see [Storage credentials](#storage-credentials); `patches/setup-criu-storage.sh` sets one up). Don't share GKE Pod Snapshots' bucket, which grants its workloads' service accounts. The engine controller needs object create, get and delete for its storage probe and archive garbage collection (#107); without delete, archives are left behind, reported only by events.
 2. **Avoid the Default Compute Engine SA:** Do **not** run nodes as the default Compute Engine service account (`<project-number>-compute@developer.gserviceaccount.com`), which often carries broad Project Editor permissions, and don't grant it, or any other node service account, on the bucket.
 3. **CMEK Encryption:** Configure Cloud KMS Customer-Managed Encryption Keys (CMEK) on the checkpoint bucket.
 4. **Lifecycle Retention:** Apply GCS Object Lifecycle Management rules to automatically delete checkpoint archives after **1 to 7 days**, preventing cold archives from lingering. The engine deletes a job's archive when its `PodSnapshot` is deleted (see Archive garbage collection below); keep the rule as a backstop for archives it leaves behind (including temporary composite upload parts matching `checkpoint.tar.part-*`).
@@ -733,21 +738,32 @@ not anyone from reading one. That rules out:
   (`roles/storage.legacyBucketReader` and `roles/storage.legacyObjectReader`)
   through the project convenience values.
 
-`patches/setup-criu-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION]` sets one
-up. It creates the bucket (by default `<PROJECT_ID>-criu-snapshots`, with
+`CRIU_KUBE_CONTEXT=<CONTEXT> patches/setup-criu-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION]`
+sets one up, with `<CONTEXT>` the kubectl context of the cluster that runs the
+engine. It grants the bucket to the engine's two service accounts by UID (see
+**Bucket principals** below), so it reads their UIDs in that cluster first:
+apply `deploy/deploy.yaml`, which creates them, before you run it. It prints
+the cluster and the two UIDs, and exits without changing anything if the
+service accounts don't exist or the context's cluster is in another project
+(if it can't read the cluster's service account issuer, it warns and goes on).
+It creates the bucket (by default `<PROJECT_ID>-criu-snapshots`, with
 uniform bucket-level access and no soft delete), or checks an existing one
 first: if that bucket doesn't use uniform bucket-level access (object ACLs
-could still grant access), or grants anyone but the two principals below and
-the legacy convenience bindings, such as a namespace's service accounts, the
-GKE service agent or the nodes' service account, the script says why, prints
-what would fix it, and exits without changing anything. It
-never strips a shared bucket. Otherwise it grants the two principals,
-removes the four legacy convenience bindings after printing them (leaving
-for last the one through which project Editors may change the bucket's IAM
-policy), checks that the bucket grants nobody else, and warns about what the
-bucket's own policy can't keep out (below). Run it as a project Owner or
-Storage Admin. Then point the PodMigration of each namespace that only CRIU
-serves at the bucket (`spec.storage.location: gs://<BUCKET_NAME>/<namespace>/snapshots`
+could still grant access), or grants anyone but the two service accounts (by
+UID, or by namespace and name as earlier versions of the script granted them)
+and the legacy convenience bindings, such as a namespace's service accounts,
+the GKE service agent, the nodes' service account or a service account UID
+that is no longer the engine's, the script says why, prints what would fix
+it, and exits without changing anything. It never strips a shared bucket.
+Otherwise it grants the two service accounts by UID, removes the grants by
+name of earlier versions and the four legacy convenience bindings after
+printing them (leaving for last the one through which project Editors may
+change the bucket's IAM policy), checks that the bucket grants nobody else,
+and warns about what the bucket's own policy can't keep out (below). Run it
+as a project Owner or Storage Admin who can also read the engine's service
+accounts in the cluster. Give each cluster a bucket of its own: a bucket
+grants one cluster's service accounts. Then point the PodMigration of each
+namespace that only CRIU serves at the bucket (`spec.storage.location: gs://<BUCKET_NAME>/<namespace>/snapshots`
 or another path starting with `<namespace>/`, as required by the controller's multi-tenant scoping guardrails).
 
 A namespace that both engines serve (its runtime classes routed partly to
@@ -757,13 +773,38 @@ its CRIU archives can't meet R5 today: anyone that bucket grants can read
 them. Serve such a namespace with one engine, or accept that risk until each
 engine can have a storage location of its own (a follow-up).
 
-**Bucket principals.** Grant each of them `roles/storage.objectUser` and
-`roles/storage.bucketViewer` on the CRIU bucket (`patches/setup-criu-storage.sh`
-does this), with `<PROJECT_NUMBER>` the number of the project that hosts the
-cluster:
+**Bucket principals.** Grant each of the engine's two service accounts
+`roles/storage.objectUser` and `roles/storage.bucketViewer` on the CRIU bucket,
+by its UID (`patches/setup-criu-storage.sh` does this), with
+`<PROJECT_NUMBER>` the number of the project that hosts the cluster:
 
-- `principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/pod-migration-criu-system/sa/pod-migrate-agent`
-- `principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/pod-migration-criu-system/sa/pod-migrate-psengine-controller`
+- `principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/kubernetes.serviceaccount.uid/<SERVICE_ACCOUNT_UID>`,
+  with `<SERVICE_ACCOUNT_UID>` from `kubectl --context=<CONTEXT> -n pod-migration-criu-system get serviceaccount pod-migrate-agent -o jsonpath='{.metadata.uid}'`,
+  and the same for `pod-migrate-psengine-controller`.
+
+The script grants principals of the project's own pool,
+`<PROJECT_ID>.svc.id.goog`, the `WORKLOAD_POOL` of the install steps. For a
+cluster that uses its fleet host project's pool instead, grant them yourself,
+with that project's number and pool.
+
+Not by namespace and name
+(`.../subject/ns/pod-migration-criu-system/sa/pod-migrate-agent`): every GKE
+cluster of the project shares the project's Workload Identity pool (with fleet
+Workload Identity Federation, every cluster of the fleet shares the fleet host
+project's), and a principal by name matches the same-named service account in
+each of them
+([identity sameness](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity#identity_sameness)).
+Any cluster in the pool that has a `pod-migration-criu-system/pod-migrate-agent`,
+such as another install of this engine with the default names, could then use
+the bucket. A UID belongs to one service account in one cluster. In turn,
+deleting and creating either service account again, as reinstalling the
+engine, recreating its namespace or `kubectl replace --force` does, gives it a
+new UID: the engine can't use the bucket until you run the script again (see
+**Upgrading from grants by name** below for what it asks you to remove first).
+Until then, checkpoints fail when they upload, the engine controller can't
+delete archives, and once it reconciles a PodSnapshotPolicy, as it does when it
+starts, the policy turns `Ready=False` with reason `StorageUnwritable` and
+evictions go ahead cold.
 
 An install in another namespace, or with other service account names, grants
 those instead (the script takes `CRIU_NAMESPACE`, `CRIU_AGENT_SA` and
@@ -781,7 +822,10 @@ run as either of the engine's service accounts and get its token. The same
 goes for anyone with Kubernetes RBAC to create pods, or workloads that create
 them, in that namespace, and for the nodes' service account if it has such a
 role: the default Compute Engine service account often has Editor. Run CRIU
-nodes as a service account without one.
+nodes as a service account without one. The grants by UID keep out the
+project's other clusters as long as each of them issues service account
+tokens only through a control plane that GKE runs (see section 4 of the
+[threat model](../../docs/threat-model-criu.md#4-archive-storage-iam-and-data-protection)).
 
 **Flags.** Each falls back to the environment variable in parentheses:
 
@@ -799,6 +843,9 @@ and exits at startup: it never falls back to the node's service account. It
 then gets a first access token in the background, and logs
 `checkpoint bucket credentials work: got an access token`, or why not; a
 failure doesn't stop it, so an STS outage doesn't crash-loop every agent.
+That line means STS accepted the agent's token, not that the bucket grants
+the agent: with a bucket that doesn't (one granted to an earlier UID, say),
+checkpoints fail when they upload.
 Before each checkpoint freezes its source, the agent makes sure it holds a
 token that stays usable for 15 minutes, longer than the orchestrator waits
 for a checkpoint (`--migration-timeout`, 10 minutes by default), so no
@@ -828,14 +875,19 @@ the nodes that keep the agent, and drain the ones you leave unlabeled, as in
 
 1. Let in-flight CRIU migrations finish.
 2. Set up a bucket for the CRIU engine alone with
-   `patches/setup-criu-storage.sh`. For a bucket that only the CRIU engine
-   already uses, you can grant the two principals yourself instead, and
-   remove its legacy convenience bindings as the script does:
+   `CRIU_KUBE_CONTEXT=<CONTEXT> patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME> <REGION>`.
+   The engine's two service accounts exist from the earlier install, so the
+   script can read their UIDs before you apply the new `deploy/deploy.yaml` in
+   step 4. For a bucket that only the CRIU engine already uses, you can grant
+   the two service accounts yourself instead, by UID, and remove its legacy
+   convenience bindings, and any grants to them by name, as the script does:
    ```bash
    for sa in pod-migrate-agent pod-migrate-psengine-controller; do
+     uid=$(kubectl --context=<CONTEXT> -n pod-migration-criu-system get serviceaccount "${sa}" -o jsonpath='{.metadata.uid}')
+     [ -n "${uid}" ] || { echo "can't read the UID of ${sa}" >&2; break; }
      for role in roles/storage.objectUser roles/storage.bucketViewer; do
        gcloud storage buckets add-iam-policy-binding gs://<BUCKET_NAME> --role="${role}" --condition=None \
-         --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/pod-migration-criu-system/sa/${sa}"
+         --member="principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/kubernetes.serviceaccount.uid/${uid}"
      done
    done
    ```
@@ -865,6 +917,39 @@ the nodes that keep the agent, and drain the ones you leave unlabeled, as in
    for each role that `gcloud storage buckets get-iam-policy gs://<OLD_BUCKET>`
    shows for the nodes' service account, run
    `gcloud storage buckets remove-iam-policy-binding gs://<OLD_BUCKET> --member=serviceAccount:<NODE_SERVICE_ACCOUNT> --role=<ROLE> --all`.
+
+**Upgrading from grants by name.** Earlier versions of
+`patches/setup-criu-storage.sh`, and the manual steps in earlier versions of
+this README, granted the engine's service accounts by namespace and name,
+which same-named service accounts in the project's other clusters match too
+(see **Bucket principals** above). Run the current script on such a bucket,
+with `CRIU_KUBE_CONTEXT` set to the engine's cluster: it grants the two
+service accounts by UID first and then removes the grants by name, so the
+engine shouldn't lose access in between. Any other cluster of the project
+that used the bucket through those grants, such as a second install with the
+default names, does lose it: give each such cluster a bucket of its own
+first. If the script refuses because the bucket grants others too, it isn't
+a bucket for the CRIU engine alone: move the engine to one, as in
+**Upgrading** above, or at least grant the two service accounts by UID as in
+its step 2, then remove each grant by name with
+`gcloud storage buckets remove-iam-policy-binding gs://<BUCKET_NAME> --member=principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/pod-migration-criu-system/sa/<SERVICE_ACCOUNT> --role=<ROLE> --all`.
+
+IAM takes up to a few minutes to apply a change everywhere
+([access change propagation](https://cloud.google.com/iam/docs/access-change-propagation)).
+The engine controller probes the bucket only when it reconciles a
+PodSnapshotPolicy, so once the change has applied and no CRIU migration is in
+flight, restart it to see its access right away:
+`kubectl --context=<CONTEXT> -n pod-migration-criu-system rollout restart deploy/pod-migrate-psengine`.
+Then check the bucket with the test migration and garbage collection checks
+of step 5 above.
+
+Run the script the same way whenever either service account is deleted and
+created again: it lists the grants to the old UID, with the commands that
+remove them, and exits without changing anything. Run it again once they're
+gone, and it grants the new UID. Then check that the policies are Ready again
+(`kubectl --context=<CONTEXT> get podsnapshotpolicies.criu.podmigration.gke.io -A`);
+if one still shows `StorageUnwritable` once the grants apply, restart the
+engine controller as above.
 
 ## Archive signing
 
@@ -1388,6 +1473,15 @@ read, delete or corrupt the checkpoint archives.
 
 ## Installing on a Test Cluster
 
+To install or upgrade from a release, follow Track B or C of the root
+README's [Installation & Upgrade Guide](../../README.md#installation--upgrade-guide):
+it applies the release's `criu-engine-install.yaml`, which bundles the CRIU
+CRDs and deployment with release-pinned images. The steps below install from
+source instead: they apply `deploy/crds.yaml` and `deploy/deploy.yaml` with
+images that you build and push yourself (see
+[Building & Testing](#building--testing)). The node labeling below applies
+to both.
+
 Label the nodes that should run CRIU migrations with
 `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true`. The
 `pod-migrate-agent` DaemonSet schedules only onto Linux, non-`gVisor` nodes
@@ -1466,13 +1560,13 @@ Apply the `criu.podmigration.gke.io` CRDs, create the archive signing key
 (see [Archive signing](#archive-signing)), then deploy the engine, agent, and
 webhook. On a fresh install, the order of the last two doesn't matter, since
 the agent's pods wait for the key. On an existing install, create the key
-first (see Upgrading under [Archive signing](#archive-signing)). Set up a
-bucket for the CRIU engine alone, which grants the engine's two service
-accounts and nobody else, and set `WORKLOAD_POOL` and `IDENTITY_PROVIDER` to
-your cluster's values (see [Storage credentials](#storage-credentials)):
+first (see Upgrading under [Archive signing](#archive-signing)). Set
+`WORKLOAD_POOL` and `IDENTITY_PROVIDER` to your cluster's values, and once
+`deploy/deploy.yaml` has created the engine's service accounts, set up a
+bucket for the CRIU engine alone, which grants those two service accounts, by
+UID, and nobody else (see [Storage credentials](#storage-credentials)):
 
 ```bash
-./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME> <REGION>
 WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
 IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
 kubectl apply -f engines/criu/deploy/crds.yaml
@@ -1486,8 +1580,16 @@ sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|${ENGINE_IMG}|g" \
     -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
     -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
     engines/criu/deploy/deploy.yaml | kubectl apply -f -
+# The cluster you just applied deploy.yaml to:
+CRIU_KUBE_CONTEXT="$(kubectl config current-context)" ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME> <REGION>
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
 ```
+
+IAM can take a few minutes to apply the new grants. The engine controller
+probes the bucket when it reconciles a namespace's PodSnapshotPolicy: if a
+policy still shows `Ready=False` with reason `StorageUnwritable` once the
+grants apply, restart the engine controller
+(`kubectl -n pod-migration-criu-system rollout restart deploy/pod-migrate-psengine`).
 
 Then point the PodMigration of each namespace that only CRIU serves at that
 bucket (`spec.storage.location: gs://<BUCKET_NAME>/<namespace>/snapshots`

@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"maps"
@@ -93,6 +94,18 @@ func newPodGateReconciler(mgr ctrl.Manager, recorder record.EventRecorder, invar
 		Engines:           engines,
 		RestorePlacement:  restorePlacement,
 		ReadForInvariants: jobs.ReadForInvariants,
+	}
+}
+
+// webhookServerOptions returns the webhook server's options: port 9443, and
+// HTTP/1.1 only, as in the kubebuilder scaffold. The API server already calls
+// webhooks over HTTP/1.1, so the server doesn't need to offer HTTP/2.
+func webhookServerOptions() webhook.Options {
+	return webhook.Options{
+		Port: 9443,
+		TLSOpts: []func(*tls.Config){func(c *tls.Config) {
+			c.NextProtos = []string{"http/1.1"}
+		}},
 	}
 }
 
@@ -315,8 +328,8 @@ func main() {
 				},
 			},
 		},
-		// Webhook server is on :9443 by default.
-		WebhookServer: webhook.NewServer(webhook.Options{Port: 9443}),
+		// Webhook server is on :9443, HTTP/1.1 only.
+		WebhookServer: webhook.NewServer(webhookServerOptions()),
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
