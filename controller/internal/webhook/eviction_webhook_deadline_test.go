@@ -54,8 +54,9 @@ func deadlineTestScheme() *runtime.Scheme {
 	return scheme
 }
 
-// deadlineTestObjects returns an opted-in gVisor pod plus a Ready manual+stop
-// PodSnapshotPolicy selecting it, so an eviction takes the PMJ-creation path.
+// deadlineTestObjects returns an opted-in gVisor pod on a cordoned node plus a
+// Ready manual+stop PodSnapshotPolicy selecting it, so an eviction takes the
+// PMJ-creation path.
 func deadlineTestObjects() []client.Object {
 	runtimeClass := "gvisor"
 	pod := &corev1.Pod{
@@ -65,7 +66,7 @@ func deadlineTestObjects() []client.Object {
 			UID:       types.UID(deadlineTestPodUID),
 			Labels:    map[string]string{"pod-migration.gke.io/enabled": "true"},
 		},
-		Spec: corev1.PodSpec{RuntimeClassName: &runtimeClass},
+		Spec: corev1.PodSpec{RuntimeClassName: &runtimeClass, NodeName: cordonedTestNode},
 	}
 
 	psp := &unstructured.Unstructured{}
@@ -81,7 +82,7 @@ func deadlineTestObjects() []client.Object {
 	psp.Object["status"] = map[string]interface{}{
 		"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True"}},
 	}
-	return []client.Object{pod, psp}
+	return []client.Object{pod, psp, cordonedNode(cordonedTestNode)}
 }
 
 // evictionReviewRequest builds the AdmissionReview POST the API server sends for

@@ -223,10 +223,10 @@ func TestEvictionGate_UsesThePodEngine(t *testing.T) {
 					UID:       "test-uid-12345",
 					Labels:    map[string]string{"pod-migration.gke.io/enabled": "true"},
 				},
-				Spec: corev1.PodSpec{RuntimeClassName: &class},
+				Spec: corev1.PodSpec{RuntimeClassName: &class, NodeName: cordonedTestNode},
 			}
 			// No PodSnapshotPolicy: only the engine can supply a policy.
-			objects := []client.Object{pod}
+			objects := []client.Object{pod, cordonedNode(cordonedTestNode)}
 			if tt.podMigrationRoutes != "" {
 				objects = append(objects, &pmv1alpha1.PodMigration{ObjectMeta: metav1.ObjectMeta{
 					Namespace:   "default",
@@ -452,9 +452,9 @@ func TestEvictionGate_UnfencedEngineRequiresPodOptIn(t *testing.T) {
 					Labels:      map[string]string{"pod-migration.gke.io/enabled": "true"},
 					Annotations: tt.annotations,
 				},
-				Spec: corev1.PodSpec{RuntimeClassName: &class},
+				Spec: corev1.PodSpec{RuntimeClassName: &class, NodeName: cordonedTestNode},
 			}
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, cordonedNode(cordonedTestNode)).Build()
 			recorder := record.NewFakeRecorder(10)
 			reg := evictionTestRegistry("gvisor=eviction-test-engine", engineWithFencing(tt.fencing))(t)
 			gate := &EvictionGate{Client: c, APIReader: c, Recorder: recorder, Engines: reg}
