@@ -442,6 +442,23 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		return admission.Allowed("skipping migration: no valid manual+stop policy found")
 	}
 
+	// A pod without a controller has nothing to recreate it, so starting a
+	// migration evicts it for good. Do that only when its node is cordoned or
+	// being drained, so the pod is leaving the node anyway. On any other node,
+	// let the eviction go ahead without a migration.
+	if metav1.GetControllerOf(pod) == nil {
+		draining, err := a.nodeIsDraining(ctx, pod.Spec.NodeName)
+		if err != nil {
+			logger.Error(err, "Failed to read the pod's node", "node", pod.Spec.NodeName)
+			return denied429("transient error reading the pod's node, retrying")
+		}
+		if !draining {
+			logger.Info("Pod has no controller and its node is not cordoned or draining, allowing eviction without a migration", "node", pod.Spec.NodeName)
+			metrics.RecordMigrationSkipped("bare_pod_not_draining", eng.Name())
+			return admission.Allowed("skipping migration: pod has no controller and its node is not cordoned or draining")
+		}
+	}
+
 	// Create new PodMigrationJob
 	logger.Info("Creating PodMigrationJob", "job", jobName)
 	jobLabels, jobAnnotations := util.BuildPMJLabelsAndAnnotationsForPolicy(
@@ -492,6 +509,57 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 			"The previous migration job timed out waiting for the PodDisruptionBudget without a checkpoint; started a new one")
 	}
 	return denied429("migration job spawned")
+}
+
+// taintToBeDeletedByClusterAutoscaler is the taint the cluster autoscaler puts
+// on a node it is about to remove. It then evicts the node's pods without
+// cordoning the node.
+const taintToBeDeletedByClusterAutoscaler = "ToBeDeletedByClusterAutoscaler"
+
+// nodeIsDraining reports whether the node named nodeName is cordoned or the
+// cluster autoscaler is draining it. A pod on no node, or on a node that is
+// gone, isn't on a draining node.
+func (a *EvictionGate) nodeIsDraining(ctx context.Context, nodeName string) (bool, error) {
+	if nodeName == "" {
+		return false, nil
+	}
+	key := types.NamespacedName{Name: nodeName}
+	cached := &corev1.Node{}
+	err := a.Client.Get(ctx, key, cached)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	if err == nil && isDraining(cached) {
+		return true, nil
+	}
+	// A drain cordons the node just before it asks for the evictions, so the
+	// cache may not have the cordon yet. Ask the API server before the pod is
+	// evicted without a migration.
+	if a.APIReader == nil {
+		return false, nil
+	}
+	live := &corev1.Node{}
+	if err := a.APIReader.Get(ctx, key, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return isDraining(live), nil
+}
+
+// isDraining reports whether node is cordoned or tainted for removal by the
+// cluster autoscaler.
+func isDraining(node *corev1.Node) bool {
+	if node.Spec.Unschedulable {
+		return true
+	}
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == taintToBeDeletedByClusterAutoscaler {
+			return true
+		}
+	}
+	return false
 }
 
 const staleOriginDrainPostCompletionWindow = 15 * time.Second

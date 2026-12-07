@@ -355,6 +355,106 @@ if ! grep -q "apt-get source -d libnl3=3.12.0-2" "${MOCK_LOG}"; then
   exit 1
 fi
 
+# Start a local mock snapshot server that fails metadata once with 503 and truncates the
+# tarball twice (causing SHA-1 mismatches) before serving the full payload on attempt 3.
+SERVER_PORT_FILE="${TMP_TEST_DIR}/mock_server.port"
+SERVER_HITS_FILE="${TMP_TEST_DIR}/mock_server.hits"
+: > "${SERVER_HITS_FILE}"
+python3 - "${SERVER_PORT_FILE}" "${SERVER_HITS_FILE}" <<'PYEOF' &
+import hashlib, http.server, json, sys
+
+port_file = sys.argv[1]
+dsc_bytes = b"Format: 3.0 (quilt)\nSource: gnutls28\nVersion: 3.8.13-1\n"
+tar_bytes = b"full-gnutls28-source-archive-payload" * 100
+dsc_sha1 = hashlib.sha1(dsc_bytes).hexdigest()
+tar_sha1 = hashlib.sha1(tar_bytes).hexdigest()
+
+counts = {"meta": 0, "tar": 0, "always_bad": 0}
+bad_sha1 = "a" * 40
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        with open(sys.argv[2], "a") as hits:
+            hits.write(self.path + "\n")
+        if self.path == "/mr/package/gnutls28/3.8.13-1/srcfiles?fileinfo=1":
+            counts["meta"] += 1
+            if counts["meta"] == 1:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"Service Unavailable")
+                return
+            payload = json.dumps({
+                "fileinfo": {
+                    dsc_sha1: [{"name": "gnutls28_3.8.13-1.dsc", "size": len(dsc_bytes)}],
+                    tar_sha1: [{"name": "gnutls28_3.8.13.orig.tar.xz", "size": len(tar_bytes)}],
+                }
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if self.path == "/mr/package/corrupt-pkg/1.0-1/srcfiles?fileinfo=1":
+            payload = json.dumps({
+                "fileinfo": {
+                    bad_sha1: [{"name": "corrupt-pkg_1.0-1.dsc", "size": 100}],
+                }
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if self.path == f"/file/{dsc_sha1}":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(dsc_bytes)))
+            self.end_headers()
+            self.wfile.write(dsc_bytes)
+            return
+
+        if self.path == f"/file/{tar_sha1}":
+            counts["tar"] += 1
+            body = tar_bytes[:20] if counts["tar"] < 3 else tar_bytes
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if self.path == f"/file/{bad_sha1}":
+            counts["always_bad"] += 1
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"truncated-or-corrupt")
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+PYEOF
+MOCK_SERVER_PID=$!
+trap 'kill "${MOCK_SERVER_PID}" 2>/dev/null || true; rm -rf "${TMP_TEST_DIR}"' EXIT
+
+for _ in $(seq 1 50); do
+  [[ -s "${SERVER_PORT_FILE}" ]] && break
+  sleep 0.05
+done
+if [[ ! -s "${SERVER_PORT_FILE}" ]]; then
+  echo "FAIL: mock snapshot server did not start" >&2
+  exit 1
+fi
+MOCK_PORT="$(cat "${SERVER_PORT_FILE}")"
+
 # 10. Test snapshot fallback is invoked when apt-get source fails, and fails cleanly when package is missing
 MOCK_FAIL_BIN="${TMP_TEST_DIR}/mock-fail-bin"
 mkdir -p "${MOCK_FAIL_BIN}"
@@ -372,7 +472,10 @@ cat <<'EOF' > "${MOCK_FAIL_MANIFEST}"
 nonexistent-pkg 999.0.0
 EOF
 
-if PATH="${MOCK_FAIL_BIN}:${PATH}" "${TARGET_SCRIPT}" \
+if PATH="${MOCK_FAIL_BIN}:${PATH}" \
+  DEBIAN_SNAPSHOT_BASE_URL="http://127.0.0.1:${MOCK_PORT}" \
+  SNAPSHOT_RETRY_DELAY=0 \
+  "${TARGET_SCRIPT}" \
   --internal-fetch-distro debian \
   --manifest "${MOCK_FAIL_MANIFEST}" \
   --out-dir "${MOCK_OUT_DIR}" >/dev/null 2>&1; then
@@ -382,6 +485,79 @@ fi
 
 if ! grep -q "apt-get source -d nonexistent-pkg=999.0.0" "${MOCK_FAIL_LOG}"; then
   echo "FAIL: expected apt-get call before fallback" >&2
+  exit 1
+fi
+if [[ "$(grep -c '^/mr/package/nonexistent-pkg/' "${SERVER_HITS_FILE}")" -ne 1 ]]; then
+  echo "FAIL: expected exactly one metadata request for a 404 (non-retryable), got: $(cat "${SERVER_HITS_FILE}")" >&2
+  exit 1
+fi
+: > "${SERVER_HITS_FILE}"
+
+# 11. Test Debian snapshot fallback retries transient HTTP 503 and truncated/SHA-1-mismatched downloads
+RETRY_OUT_DIR="${TMP_TEST_DIR}/retry_out"
+mkdir -p "${RETRY_OUT_DIR}"
+RETRY_MANIFEST="${TMP_TEST_DIR}/retry_pkg.txt"
+cat <<'EOF' > "${RETRY_MANIFEST}"
+gnutls28 3.8.13-1
+EOF
+
+
+# Pre-seed an already-valid .dsc (must be reused without a re-download) and a corrupt same-named
+# tarball, as an interrupted `apt-get source -d` can leave behind (must be replaced).
+printf 'Format: 3.0 (quilt)\nSource: gnutls28\nVersion: 3.8.13-1\n' > "${RETRY_OUT_DIR}/gnutls28_3.8.13-1.dsc"
+echo "partial" > "${RETRY_OUT_DIR}/gnutls28_3.8.13.orig.tar.xz"
+PATH="${MOCK_FAIL_BIN}:${PATH}" \
+  DEBIAN_SNAPSHOT_BASE_URL="http://127.0.0.1:${MOCK_PORT}" \
+  SNAPSHOT_MAX_RETRIES=4 \
+  SNAPSHOT_RETRY_DELAY=0 \
+  "${TARGET_SCRIPT}" \
+  --internal-fetch-distro debian \
+  --manifest "${RETRY_MANIFEST}" \
+  --out-dir "${RETRY_OUT_DIR}" >/dev/null
+
+if [[ ! -s "${RETRY_OUT_DIR}/gnutls28_3.8.13-1.dsc" || ! -s "${RETRY_OUT_DIR}/gnutls28_3.8.13.orig.tar.xz" ]]; then
+  echo "FAIL: expected gnutls28 files to be downloaded after snapshot retries" >&2
+  exit 1
+fi
+DSC_SHA1="$(sha1sum "${RETRY_OUT_DIR}/gnutls28_3.8.13-1.dsc" | cut -d' ' -f1)"
+if grep -Fqx "/file/${DSC_SHA1}" "${SERVER_HITS_FILE}"; then
+  echo "FAIL: pre-seeded, already-valid .dsc was downloaded again instead of being reused" >&2
+  exit 1
+fi
+if [[ "$(wc -c < "${RETRY_OUT_DIR}/gnutls28_3.8.13.orig.tar.xz")" -ne 3600 ]]; then
+  echo "FAIL: corrupt pre-seeded tarball was not replaced by the full verified download" >&2
+  exit 1
+fi
+if [[ "$(grep -c '^/file/' "${SERVER_HITS_FILE}")" -ne 3 ]]; then
+  echo "FAIL: expected exactly 3 tarball attempts (2 truncated + 1 full), got: $(cat "${SERVER_HITS_FILE}")" >&2
+  exit 1
+fi
+if find "${RETRY_OUT_DIR}" -name '*.tmp' | grep -q .; then
+  echo "FAIL: unexpected leftover .tmp files in ${RETRY_OUT_DIR}" >&2
+  exit 1
+fi
+
+# 12. Test persistent SHA-1 mismatch still fails cleanly without leaving corrupt files
+CORRUPT_OUT_DIR="${TMP_TEST_DIR}/corrupt_out"
+mkdir -p "${CORRUPT_OUT_DIR}"
+CORRUPT_MANIFEST="${TMP_TEST_DIR}/corrupt_pkg.txt"
+cat <<'EOF' > "${CORRUPT_MANIFEST}"
+corrupt-pkg 1.0-1
+EOF
+
+if PATH="${MOCK_FAIL_BIN}:${PATH}" \
+  DEBIAN_SNAPSHOT_BASE_URL="http://127.0.0.1:${MOCK_PORT}" \
+  SNAPSHOT_MAX_RETRIES=2 \
+  SNAPSHOT_RETRY_DELAY=0 \
+  "${TARGET_SCRIPT}" \
+  --internal-fetch-distro debian \
+  --manifest "${CORRUPT_MANIFEST}" \
+  --out-dir "${CORRUPT_OUT_DIR}" >/dev/null 2>&1; then
+  echo "FAIL: expected persistent SHA-1 mismatch to fail" >&2
+  exit 1
+fi
+if [[ -e "${CORRUPT_OUT_DIR}/corrupt-pkg_1.0-1.dsc" || -e "${CORRUPT_OUT_DIR}/corrupt-pkg_1.0-1.dsc.tmp" ]]; then
+  echo "FAIL: corrupt or temporary file left behind after failed snapshot download" >&2
   exit 1
 fi
 
