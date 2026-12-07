@@ -131,3 +131,14 @@ spec:
             summary: "Pod migration controller is down"
             description: "No pod-migration-controller instances are reporting healthy status to Prometheus (assumes Prometheus scrape job 'pod-migration-controller' targeting port 8080; see monitoring/prometheus-service.yaml). Active migrations will stall and replacement pod scheduling gates will remain wedged."
             runbook_url: "https://github.com/gke-labs/pod-migration/blob/main/docs/runbooks/pmj-phase-stuck.md"
+
+        - alert: PodMigrationWebhookRequestsRejected
+          expr: (sum(increase(pod_migration_webhook_rejected_requests_total[15m])) > 0) and (sum(increase(controller_runtime_webhook_requests_total{job="pod-migration-controller", code="200"}[15m])) == 0)
+          for: 5m
+          labels:
+            severity: warning
+            component: controller
+          annotations:
+            summary: "Webhook requests fail on a path without the webhook path secret"
+            description: "In the last 15 minutes the controller answered 404 to webhook requests whose path does not end with the webhook path secret, and no webhook request succeeded. The webhook configurations most likely don't match the secret the controller started with, so webhook calls fail: gVisor Pod creation in managed namespaces is refused, and evictions go ahead without a migration (assumes Prometheus scrape job 'pod-migration-controller')."
+            runbook_url: "https://github.com/gke-labs/pod-migration/blob/main/docs/runbooks/webhook-path-secret-rotation.md"

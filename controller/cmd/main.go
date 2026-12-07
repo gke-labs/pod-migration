@@ -137,6 +137,7 @@ func main() {
 		allowBucketRootStorage  bool
 		bucketRootBindingsRaw   string
 		showVersion             bool
+		webhookPathSecretFile   string
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "")
@@ -164,6 +165,7 @@ func main() {
 	flag.StringVar(&bucketRootBindingsRaw, "allow-bucket-root-storage-namespaces", "", "Comma-separated <namespace>=<bucket> entries, e.g. team-a=team-a-snapshots. Each entry lets that namespace's PodMigrations use the root of that bucket (gs://bucket or gs://bucket/) as their storage location, without namespace path scoping, and reserves the bucket for the namespace: PodMigrations in every other namespace are refused any location on it (BucketReservedForRootStorage). Only appropriate when exactly one namespace can create PodMigrations on that bucket; a bucket bound to two namespaces is refused at startup. Every other bucket keeps the gs://<bucket>/<namespace>/... requirement. The pod-migration-storage-location admission policy rejects the bucket root regardless. Empty (the default) binds nothing.")
 	flag.BoolVar(&allowBucketRootStorage, "allow-bucket-root-storage", false, "Deprecated: use --allow-bucket-root-storage-namespaces. No longer allows any namespace by itself; when true, --allow-bucket-root-storage-namespaces must bind at least one namespace to its bucket or the controller refuses to start. Only appropriate when exactly one namespace can create PodMigrations on that bucket.")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit.")
+	flag.StringVar(&webhookPathSecretFile, "webhook-path-secret-file", "", "File that holds the webhook path secret. Every webhook is served only at its path followed by /<secret>, and any other path answers 404, so a caller needs the webhook configurations, which hold the same secret, to call the webhooks. Required: the controller refuses to start if the file is missing, empty, or isn't 32 to 128 lowercase letters, digits and '-' (the API server only accepts such webhook paths). Generate the secret with `openssl rand -hex 32` (see the install guide).")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -278,6 +280,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	webhookPathSecret, err := pmwebhook.LoadWebhookPathSecret(webhookPathSecretFile)
+	if err != nil {
+		setupLog.Error(err, "unable to load the webhook path secret")
+		os.Exit(1)
+	}
+
 	restConfig := ctrl.GetConfigOrDie()
 	restConfig.QPS = float32(clientGoQPS)
 	restConfig.Burst = clientGoBurst
@@ -328,8 +336,9 @@ func main() {
 				},
 			},
 		},
-		// Webhook server is on :9443, HTTP/1.1 only.
-		WebhookServer: webhook.NewServer(webhookServerOptions()),
+		// Webhook server is on :9443, HTTP/1.1 only, and serves each webhook
+		// only at its path followed by /<webhook path secret>.
+		WebhookServer: pmwebhook.NewSecretPathServer(webhookServerOptions(), webhookPathSecret),
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")

@@ -168,6 +168,14 @@ var (
 		Help: "Total number of migration trigger evaluations that skipped live migration (by decision), labeled by canonical reason and engine.",
 	}, []string{"reason", "engine"})
 
+	// WebhookRejectedRequestsTotal counts requests to the webhook server that
+	// were answered 404 because their path doesn't end with the webhook path
+	// secret. It has no labels, so it never records a path.
+	WebhookRejectedRequestsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "pod_migration_webhook_rejected_requests_total",
+		Help: "Requests to the webhook server answered 404 because their path doesn't end with the webhook path secret.",
+	})
+
 	// MigratableCoveredRunningPods tracks the number of running pods in a migratable
 	// namespace covered by a Ready migration policy and eligible runtime.
 	MigratableCoveredRunningPods = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -220,6 +228,7 @@ func init() {
 		SourceFencedSeconds,
 		RestoreVerdictsTotal,
 		SkippedMigrationsTotal,
+		WebhookRejectedRequestsTotal,
 		MigratableCoveredRunningPods,
 		MigratableTotalRunningPods,
 		MigratableCoverageRatio,

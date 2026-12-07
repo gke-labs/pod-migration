@@ -303,7 +303,7 @@ kubectl apply --dry-run=client -f criu-engine-install.yaml
 kubectl apply --dry-run=client -f install.yaml
 ```
 
-Note that `criu-engine-install.yaml` and `install.yaml` intentionally retain the Workload Identity pool and identity provider placeholders, which operators substitute with their cluster values at deploy time (see [`README.md`](../README.md#step-4-deploy-the-criu-engine-tracks-b-and-c)). For end-to-end cluster install validation (Tracks A, B, and C), follow the Fresh Installation steps in [`README.md`](../README.md#fresh-installation).
+Note that `criu-engine-install.yaml` and `install.yaml` intentionally retain the Workload Identity pool and identity provider placeholders, and `controller-install.yaml` and `install.yaml` retain the `<YOUR_WEBHOOK_PATH_SECRET>` placeholder, which operators substitute with their cluster values at deploy time (see [Step 3](../README.md#step-3-deploy-the-pod-migration-controller) and [Step 4](../README.md#step-4-deploy-the-criu-engine-tracks-b-and-c) in `README.md`). For end-to-end cluster install validation (Tracks A, B, and C), follow the Fresh Installation steps in [`README.md`](../README.md#fresh-installation).
 
 #### 4. Lift the Alpha Release Freeze (First `v0.1.0-alpha` Cut Only)
 
@@ -337,4 +337,4 @@ If a critical defect or security issue is found in an already-published alpha re
 1. **Cut a fixed replacement tag** (e.g., `v0.1.0-alpha.1`) following Section 4.
 2. **Mark the bad GitHub Release as yanked**: Edit the bad release's title and description to include a prominent warning banner stating that the release is yanked/superseded and linking to the replacement release. Ensure it remains marked as a pre-release and not Latest.
 3. **Preserve provenance**: Leave the Git tag and GHCR digests intact unless a security incident explicitly requires removing the container package versions from GHCR (which requires org/repository admin action in GitHub Packages).
-4. **Cluster rollback**: Operators rolling back a cluster deployment should re-apply the previous known-good release's `controller-install.yaml` and `criu-engine-install.yaml` following the upgrade guidance in [`README.md`](../README.md#installation--upgrade-guide).
+4. **Cluster rollback**: Operators rolling back a cluster deployment should re-apply the previous known-good release's `controller-install.yaml` and `criu-engine-install.yaml` following the upgrade guidance in [`README.md`](../README.md#installation--upgrade-guide). Rolling back to a release that predates the webhook path secret moves the webhooks back to their plain paths, with the same brief window of failed webhook calls as the upgrade.

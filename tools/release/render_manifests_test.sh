@@ -43,8 +43,8 @@ verify_checksum() {
 # 2. Tag-only rendering with default registry (ignoring exported REGISTRY/IMAGE_REGISTRY) and determinism check
 TAG_OUT_1="${TMP_TEST_DIR}/tag-out-1"
 TAG_OUT_2="${TMP_TEST_DIR}/tag-out-2"
-REGISTRY="gke-labs" IMAGE_REGISTRY="gke-labs" "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_1}" >/dev/null
-env -u REGISTRY -u IMAGE_REGISTRY "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_2}" >/dev/null
+env -u WEBHOOK_PATH_SECRET REGISTRY="gke-labs" IMAGE_REGISTRY="gke-labs" "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_1}" >/dev/null
+env -u REGISTRY -u IMAGE_REGISTRY -u WEBHOOK_PATH_SECRET "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${TAG_OUT_2}" >/dev/null
 
 for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
   [[ -f "${TAG_OUT_1}/${f}" ]] || { echo "FAIL: missing ${f}" >&2; exit 1; }
@@ -67,6 +67,30 @@ done
 if ! grep -Fq '<YOUR_WORKLOAD_POOL>' "${TAG_OUT_1}/criu-engine-install.yaml" || \
    ! grep -Fq '<YOUR_IDENTITY_PROVIDER>' "${TAG_OUT_1}/criu-engine-install.yaml"; then
   echo "FAIL: expected <YOUR_WORKLOAD_POOL> and <YOUR_IDENTITY_PROVIDER> to remain by default" >&2
+  exit 1
+fi
+
+# Without WEBHOOK_PATH_SECRET, the controller manifests keep the webhook path
+# secret placeholder: in the Secret and in all 5 webhook paths.
+for f in controller-install.yaml install.yaml; do
+  count="$(grep -o '<YOUR_WEBHOOK_PATH_SECRET>' "${TAG_OUT_1}/${f}" | wc -l | tr -d ' ')"
+  if [[ "${count}" != "6" ]]; then
+    echo "FAIL: expected 6 <YOUR_WEBHOOK_PATH_SECRET> placeholders in ${f} by default, found ${count}" >&2
+    exit 1
+  fi
+done
+if grep -Fq '<YOUR_WEBHOOK_PATH_SECRET>' "${TAG_OUT_1}/criu-engine-install.yaml"; then
+  echo "FAIL: unexpected <YOUR_WEBHOOK_PATH_SECRET> in criu-engine-install.yaml" >&2
+  exit 1
+fi
+
+# A WEBHOOK_PATH_SECRET that is merely set in the environment doesn't reach the
+# manifests: only --webhook-path-secret-from-env renders it.
+AMBIENT_OUT="${TMP_TEST_DIR}/ambient-out"
+WEBHOOK_PATH_SECRET="9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
+  "${TARGET_SCRIPT}" --version v0.2.0-alpha.1 --output-dir "${AMBIENT_OUT}" >/dev/null 2>&1
+if ! cmp -s "${TAG_OUT_1}/controller-install.yaml" "${AMBIENT_OUT}/controller-install.yaml"; then
+  echo "FAIL: WEBHOOK_PATH_SECRET in the environment changed controller-install.yaml without --webhook-path-secret-from-env" >&2
   exit 1
 fi
 
@@ -97,21 +121,44 @@ pod-migration-criu-holder=${D_HLD}
 EOF
 
 DIGEST_OUT="${TMP_TEST_DIR}/digest-out"
-"${TARGET_SCRIPT}" \
+DIGEST_LOG="${TMP_TEST_DIR}/digest-run.log"
+TEST_WEBHOOK_PATH_SECRET="9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
+WEBHOOK_PATH_SECRET="${TEST_WEBHOOK_PATH_SECRET}" "${TARGET_SCRIPT}" \
   --version v1.2.3 \
+  --webhook-path-secret-from-env \
   --registry us-docker.pkg.dev/example-proj/pod-migration \
   --digests-file "${DIGESTS_FILE}" \
   --workload-pool example-proj.svc.id.goog \
   --identity-provider https://container.googleapis.com/v1/projects/example-proj/locations/us-central1/clusters/demo \
-  --output-dir "${DIGEST_OUT}" >/dev/null
+  --output-dir "${DIGEST_OUT}" >"${DIGEST_LOG}" 2>&1
 
 for f in install.yaml controller-install.yaml criu-engine-install.yaml; do
   verify_checksum "${DIGEST_OUT}" "${f}"
   if grep -q '<YOUR_' "${DIGEST_OUT}/${f}"; then
-    echo "FAIL: unexpected <YOUR_ placeholder in ${f} when workload identity flags are set" >&2
+    echo "FAIL: unexpected <YOUR_ placeholder in ${f} when workload identity flags and WEBHOOK_PATH_SECRET are set" >&2
     exit 1
   fi
 done
+
+# WEBHOOK_PATH_SECRET lands in the Secret and in every webhook path, and the
+# script never prints it.
+for expected in \
+  "secret: \"${TEST_WEBHOOK_PATH_SECRET}\"" \
+  "path: /validate-v1-pod-eviction/${TEST_WEBHOOK_PATH_SECRET}" \
+  "path: /mutate-v1-pod-scheduling-gate/${TEST_WEBHOOK_PATH_SECRET}" \
+  "path: /mutate-v1-pod-status/${TEST_WEBHOOK_PATH_SECRET}" \
+  "path: /mutate-v1-pod-fence/${TEST_WEBHOOK_PATH_SECRET}"; do
+  for f in controller-install.yaml install.yaml; do
+    if ! grep -Fq -- "${expected}" "${DIGEST_OUT}/${f}"; then
+      echo "FAIL: ${f} missing the rendered webhook path secret in: ${expected%%/*}" >&2
+      exit 1
+    fi
+  done
+done
+if grep -Fq "${TEST_WEBHOOK_PATH_SECRET}" "${DIGEST_LOG}"; then
+  echo "FAIL: render_manifests.sh printed WEBHOOK_PATH_SECRET" >&2
+  exit 1
+fi
 
 for expected in \
   "image: us-docker.pkg.dev/example-proj/pod-migration/pod-migration-controller:v1.2.3@${D_CTRL}" \
@@ -194,7 +241,39 @@ if "${TARGET_SCRIPT}" --version v0.1.0-alpha --workload-pool "" --identity-provi
   exit 1
 fi
 
-# 8. Failure when digests file is missing one of the 4 images
+# 8. Failure on a WEBHOOK_PATH_SECRET the controller can't use, without printing it
+for bad_secret in \
+  "" \
+  "0123456789abcdef0123456789abcde" \
+  "$(printf 'a%.0s' {1..129})" \
+  "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c/b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
+  "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c%2Fb2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
+  "9F2C4E6A8B0D1F3E5A7C9B1D3F5E7A9C0B2D4F6E8A1C3E5B7D9F0A2C4E6B8D1F" \
+  "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c_b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
+  "-f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
+  "<YOUR_WEBHOOK_PATH_SECRET>"; do
+  BAD_SECRET_LOG="${TMP_TEST_DIR}/bad-secret.log"
+  if WEBHOOK_PATH_SECRET="${bad_secret}" "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secret-from-env \
+    --output-dir "${TMP_TEST_DIR}/bad-secret-out" >"${BAD_SECRET_LOG}" 2>&1; then
+    echo "FAIL: expected render_manifests.sh to reject an invalid WEBHOOK_PATH_SECRET (${#bad_secret} characters)" >&2
+    exit 1
+  fi
+  if [[ ${#bad_secret} -ge 16 ]] && grep -Fq -- "${bad_secret}" "${BAD_SECRET_LOG}"; then
+    echo "FAIL: render_manifests.sh printed the rejected WEBHOOK_PATH_SECRET" >&2
+    exit 1
+  fi
+done
+if [[ -e "${TMP_TEST_DIR}/bad-secret-out/controller-install.yaml" ]]; then
+  echo "FAIL: expected no manifests written for an invalid WEBHOOK_PATH_SECRET" >&2
+  exit 1
+fi
+if env -u WEBHOOK_PATH_SECRET "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secret-from-env \
+  --output-dir "${TMP_TEST_DIR}/no-secret-out" >/dev/null 2>&1; then
+  echo "FAIL: expected --webhook-path-secret-from-env to fail without WEBHOOK_PATH_SECRET" >&2
+  exit 1
+fi
+
+# 9. Failure when digests file is missing one of the 4 images
 INCOMPLETE_DIGESTS="${TMP_TEST_DIR}/incomplete-digests.txt"
 cat > "${INCOMPLETE_DIGESTS}" <<EOF
 pod-migration-controller=${D_CTRL}
