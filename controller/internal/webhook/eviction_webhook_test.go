@@ -936,7 +936,22 @@ func TestEvictionGate_PropagatesControllerRevisionHashLabel(t *testing.T) {
 		},
 	}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, psp).Build()
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "sts-web",
+			UID:       types.UID("uid-sts-parent"),
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"app": "sts-web",
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, sts, psp).Build()
 
 	handler := &EvictionGate{
 		Client:    fakeClient,
