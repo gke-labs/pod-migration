@@ -308,7 +308,7 @@ func WriteBenchmarkMarkdown(w io.Writer, title string, runs []*analyze.Run, rows
 - **Archive size**: the largest single snapshot object the collector's GCS sampling (` + "`collect --gcs-bucket`" + `) saw with the snapshot's name in its path (for CRIU, ` + "`checkpoint.tar`" + `). An engine that splits a snapshot into several objects is understated. ` + "`n/r`" + ` when no sample matched.
 - **App pause**: the job's ` + "`status.applicationPauseDuration`" + `, recorded by the controller: traffic stopped on the source until the replacement was first Ready.
 - **End-to-end**: job creation to the replacement pod's ` + "`Ready`" + ` condition.
-- **State survival** and **Write continuity**: passing driver checks over recorded checks (` + "`pmprofiler check`" + `, ` + "`pmprofiler continuity`" + `), one per trial.
+- **State survival** and **Write continuity**: passing driver checks over recorded checks (` + "`pmprofiler check`" + `, ` + "`pmprofiler continuity`" + `), one per trial. The continuity probe reads only pods that are Running with their Ready condition True, the pods a Service routes to, so a fenced source is skipped even while it runs.
 - **Cold fallback**: completed trials whose replacement started cold, over completed trials.
 - **Invariant violations**: the highest ` + "`pod_migration_invariant_violations_total`" + ` each controller pod reported (cumulative since that pod started, across the cluster, not only this row), or InvariantViolation events seen during the run, whichever is higher. A count is only meaningful when the controller runs with ` + "`--invariant-mode=observe`" + ` or ` + "`strict`" + `.
 `)
