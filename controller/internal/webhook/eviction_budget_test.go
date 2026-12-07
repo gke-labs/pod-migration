@@ -59,9 +59,10 @@ func budgetTestObjects(job *pmv1alpha1.PodMigrationJob) []client.Object {
 				UID:       types.UID(budgetTestUID),
 				Labels:    map[string]string{"pod-migration.gke.io/enabled": "true"},
 			},
-			Spec: corev1.PodSpec{RuntimeClassName: &gvisor},
+			Spec: corev1.PodSpec{RuntimeClassName: &gvisor, NodeName: cordonedTestNode},
 		},
 		psp,
+		cordonedNode(cordonedTestNode),
 	}
 	if job != nil {
 		objs = append(objs, job)
