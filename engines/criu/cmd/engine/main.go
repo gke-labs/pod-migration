@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
@@ -43,6 +44,20 @@ const preflightTimeout = 30 * time.Second
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+}
+
+// webhookServerOptions returns the webhook server's options: port 9443, the
+// serving certificate in certDir, and HTTP/1.1 only, as in the kubebuilder
+// scaffold. The API server already calls webhooks over HTTP/1.1, so the
+// server doesn't need to offer HTTP/2.
+func webhookServerOptions(certDir string) webhook.Options {
+	return webhook.Options{
+		Port:    9443,
+		CertDir: certDir,
+		TLSOpts: []func(*tls.Config){func(c *tls.Config) {
+			c.NextProtos = []string{"http/1.1"}
+		}},
+	}
 }
 
 func main() {
@@ -92,10 +107,7 @@ func main() {
 		LeaderElectionID:       "psengine.pod-migrate.io",
 	}
 	if enableWebhooks {
-		mgrOpts.WebhookServer = webhook.NewServer(webhook.Options{
-			Port:    9443,
-			CertDir: webhookCertDir,
-		})
+		mgrOpts.WebhookServer = webhook.NewServer(webhookServerOptions(webhookCertDir))
 	}
 
 	cfg := ctrl.GetConfigOrDie()

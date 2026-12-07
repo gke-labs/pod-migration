@@ -19,8 +19,9 @@
 #
 # Usage:
 #   tools/release/sign_images.sh --mode sign --digests-file <file> [--bundle-dir <dir>] [--dry-run]
+#   tools/release/sign_images.sh --mode verify --digests-file <file> --version <tag> [--dry-run]
 #   tools/release/sign_images.sh --mode verify --digests-file <file> \
-#     --cert-identity-regexp <regex> --cert-oidc-issuer <issuer> [--dry-run]
+#     --cert-identity-regexp <regex> [--cert-oidc-issuer <issuer>] [--allow-unsafe-verify] [--dry-run]
 
 set -euo pipefail
 
@@ -28,11 +29,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tools/release/images.env disable=SC1091 # Sibling images.env is sourced at runtime; pass -x to follow
 source "${SCRIPT_DIR}/images.env"
 
+DEFAULT_CERT_OIDC_ISSUER="https://token.actions.githubusercontent.com"
+
 MODE=""
 DIGESTS_FILE=""
+VERIFY_VERSION=""
 CERT_IDENTITY_REGEXP=""
 CERT_OIDC_ISSUER=""
 BUNDLE_DIR=""
+ALLOW_UNSAFE_VERIFY=0
 DRY_RUN=0
 
 CANONICAL_IMAGES=(
@@ -59,13 +64,20 @@ by immutable digest using keyless Cosign (GitHub OIDC).
 Options:
   --mode <sign|verify>             Operation mode (required)
   --digests-file <file>            File containing immutable image digest refs (required)
-  --cert-identity-regexp <regex>   Expected OIDC certificate identity regexp (required in verify mode)
-  --cert-oidc-issuer <issuer>      Expected OIDC certificate issuer URL (required in verify mode)
+  --version <tag>                  Release SemVer tag (verify mode; derives the pinned release.yaml identity regexp)
+  --cert-identity-regexp <regex>   Expected OIDC certificate identity regexp (verify mode; required unless --version is set)
+  --cert-oidc-issuer <issuer>      Expected OIDC certificate issuer URL (verify mode; default: ${DEFAULT_CERT_OIDC_ISSUER})
+  --allow-unsafe-verify            Explicitly allow non-default OIDC issuers, unanchored regexps, or wildcard patterns in verify mode
   --bundle-dir <dir>               Optional directory to write per-image Sigstore bundle files (sign mode only; requires Cosign >= v3.0.3)
   --dry-run                        Validate inputs and print exact cosign commands without executing
   -h, --help                       Show this help message
 EOF
   exit "${code}"
+}
+
+escape_regex() {
+  # shellcheck disable=SC2016 # $ is a literal regex character inside single quotes
+  printf '%s' "$1" | sed -e 's/[.[\*^$()+?{|}\\]/\\&/g'
 }
 
 die() {
@@ -103,6 +115,11 @@ parse_args() {
         DIGESTS_FILE="$2"
         shift 2
         ;;
+      --version)
+        require_value "$1" "$#" "${2:-}"
+        VERIFY_VERSION="$2"
+        shift 2
+        ;;
       --cert-identity-regexp)
         require_value "$1" "$#" "${2:-}"
         CERT_IDENTITY_REGEXP="$2"
@@ -112,6 +129,10 @@ parse_args() {
         require_value "$1" "$#" "${2:-}"
         CERT_OIDC_ISSUER="$2"
         shift 2
+        ;;
+      --allow-unsafe-verify)
+        ALLOW_UNSAFE_VERIFY=1
+        shift
         ;;
       --bundle-dir)
         require_value "$1" "$#" "${2:-}"
@@ -154,11 +175,17 @@ parse_args() {
   fi
 
   if [[ "${MODE}" == "sign" ]]; then
+    if [[ -n "${VERIFY_VERSION}" ]]; then
+      die "--version is only supported in verify mode"
+    fi
     if [[ -n "${CERT_IDENTITY_REGEXP}" ]]; then
       die "--cert-identity-regexp is only supported in verify mode"
     fi
     if [[ -n "${CERT_OIDC_ISSUER}" ]]; then
       die "--cert-oidc-issuer is only supported in verify mode"
+    fi
+    if [[ "${ALLOW_UNSAFE_VERIFY}" -eq 1 ]]; then
+      die "--allow-unsafe-verify is only supported in verify mode"
     fi
   fi
 
@@ -166,11 +193,43 @@ parse_args() {
     if [[ -n "${BUNDLE_DIR}" ]]; then
       die "--bundle-dir is only supported in sign mode (cosign verify does not accept --bundle)"
     fi
-    if [[ -z "${CERT_IDENTITY_REGEXP}" ]]; then
-      die "--cert-identity-regexp is required in verify mode"
+    if [[ -n "${VERIFY_VERSION}" && -n "${CERT_IDENTITY_REGEXP}" ]]; then
+      die "--version and --cert-identity-regexp cannot be used together; pass one or the other"
     fi
+
+    local escaped_source expected_prefix escaped_version
+    escaped_source="$(escape_regex "${OCI_IMAGE_SOURCE%/}")"
+    expected_prefix="^${escaped_source}/\\.github/workflows/release\\.yaml@refs/tags/v"
+
+    if [[ -n "${VERIFY_VERSION}" ]]; then
+      if [[ ! "${VERIFY_VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
+        die "invalid --version '${VERIFY_VERSION}': must match ${IMAGE_TAG_REGEX}"
+      fi
+      escaped_version="$(escape_regex "${VERIFY_VERSION}")"
+      CERT_IDENTITY_REGEXP="^${escaped_source}/\\.github/workflows/release\\.yaml@refs/tags/${escaped_version}\$"
+    fi
+
+    if [[ -z "${CERT_IDENTITY_REGEXP}" ]]; then
+      die "either --version or --cert-identity-regexp is required in verify mode"
+    fi
+
     if [[ -z "${CERT_OIDC_ISSUER}" ]]; then
-      die "--cert-oidc-issuer is required in verify mode"
+      CERT_OIDC_ISSUER="${DEFAULT_CERT_OIDC_ISSUER}"
+    fi
+
+    if [[ "${ALLOW_UNSAFE_VERIFY}" -ne 1 ]]; then
+      if [[ "${CERT_OIDC_ISSUER}" != "${DEFAULT_CERT_OIDC_ISSUER}" ]]; then
+        die "unsafe --cert-oidc-issuer '${CERT_OIDC_ISSUER}': expected '${DEFAULT_CERT_OIDC_ISSUER}' (pass --allow-unsafe-verify to override)"
+      fi
+      if [[ "${CERT_IDENTITY_REGEXP}" != \^* || "${CERT_IDENTITY_REGEXP}" != *\$ ]]; then
+        die "unsafe --cert-identity-regexp '${CERT_IDENTITY_REGEXP}': must be anchored with '^' and '\$' (pass --allow-unsafe-verify to override)"
+      fi
+      if [[ "${CERT_IDENTITY_REGEXP}" == *".*"* || "${CERT_IDENTITY_REGEXP}" == *".+"* || "${CERT_IDENTITY_REGEXP}" == *"|"* ]]; then
+        die "unsafe --cert-identity-regexp '${CERT_IDENTITY_REGEXP}': wildcards '.*'/'.+' and '|' alternation are refused (pass --allow-unsafe-verify to override)"
+      fi
+      if [[ "${CERT_IDENTITY_REGEXP}" != "${expected_prefix}"* ]]; then
+        die "unsafe --cert-identity-regexp '${CERT_IDENTITY_REGEXP}': must target '${expected_prefix}...' (pass --allow-unsafe-verify to override)"
+      fi
     fi
   fi
 }

@@ -19,7 +19,7 @@
 set -euo pipefail
 
 # Isolate from caller environment overrides so tests are hermetic.
-unset REGISTRY IMAGE_REGISTRY CONTROLLER_IMAGE_NAME CRIU_ENGINE_IMAGE_NAME CRIU_AGENT_IMAGE_NAME CRIU_HOLDER_IMAGE_NAME
+unset REGISTRY IMAGE_REGISTRY OCI_IMAGE_SOURCE CONTROLLER_IMAGE_NAME CRIU_ENGINE_IMAGE_NAME CRIU_AGENT_IMAGE_NAME CRIU_HOLDER_IMAGE_NAME
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_SCRIPT="${SCRIPT_DIR}/sign_images.sh"
@@ -143,7 +143,7 @@ ghcr.io/gke-labs/pod-migration-criu-agent@${DIGEST_AGT}
 ghcr.io/gke-labs/pod-migration-criu-holder@${DIGEST_HLD}
 EOF
 
-CERT_ID_REGEX='^https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v.*$'
+CERT_ID_REGEX='^https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v0\.1\.0-alpha$'
 CERT_ISSUER='https://token.actions.githubusercontent.com'
 
 fail() {
@@ -256,6 +256,44 @@ EOF
 STAGING_OUT="$(REGISTRY="us-docker.pkg.dev/staging-proj/repo" PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
   "${TARGET_SCRIPT}" --mode sign --digests-file "${STAGING_DIGESTS}" --dry-run)"
 [[ "${STAGING_OUT}" == *"us-docker.pkg.dev/staging-proj/repo/pod-migration-controller@${DIGEST_CTRL}"* ]] || fail "expected staging registry dry-run to pass, got: ${STAGING_OUT}"
+
+# 4d. Verify mode with --version derives pinned identity regexp and defaults OIDC issuer to GitHub Actions
+: > "${COSIGN_LOG}"
+VERIFY_VER_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify \
+  --digests-file "${VALID_DIGESTS}" \
+  --version v0.1.0-alpha)"
+[[ "${VERIFY_VER_OUT}" == *"[OK] Verified 4 release image digests."* ]] || fail "unexpected --version verify output: ${VERIFY_VER_OUT}"
+[[ "$(wc -l < "${COSIGN_LOG}")" -eq 4 ]] || fail "expected 4 cosign verify invocations for --version"
+for img in \
+  "pod-migration-controller@${DIGEST_CTRL}" \
+  "pod-migration-criu-engine@${DIGEST_ENG}" \
+  "pod-migration-criu-agent@${DIGEST_AGT}" \
+  "pod-migration-criu-holder@${DIGEST_HLD}"; do
+  expected="cosign verify --certificate-identity-regexp ${CERT_ID_REGEX} --certificate-oidc-issuer ${CERT_ISSUER} -- ghcr.io/gke-labs/${img}"
+  if ! grep -Fxq "${expected}" "${COSIGN_LOG}"; then
+    fail "expected '${expected}' in --version cosign log, got: $(cat "${COSIGN_LOG}")"
+  fi
+done
+
+# 4e. Verify mode defaults --cert-oidc-issuer when only --cert-identity-regexp is supplied
+: > "${COSIGN_LOG}"
+VERIFY_DEF_ISSUER_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify \
+  --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp "${CERT_ID_REGEX}")"
+[[ "${VERIFY_DEF_ISSUER_OUT}" == *"[OK] Verified 4 release image digests."* ]] || fail "unexpected default-issuer verify output: ${VERIFY_DEF_ISSUER_OUT}"
+grep -Fq -- "--certificate-oidc-issuer ${CERT_ISSUER}" "${COSIGN_LOG}" || fail "expected default GitHub OIDC issuer in cosign log"
+
+# 4f. --allow-unsafe-verify explicitly permits custom issuer / regexp for deliberate testing
+: > "${COSIGN_LOG}"
+VERIFY_UNSAFE_OUT="$(PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify \
+  --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp '.*' \
+  --cert-oidc-issuer 'https://custom-oidc.example' \
+  --allow-unsafe-verify)"
+[[ "${VERIFY_UNSAFE_OUT}" == *"[OK] Verified 4 release image digests."* ]] || fail "expected --allow-unsafe-verify override to succeed, got: ${VERIFY_UNSAFE_OUT}"
 
 # 5. Reject mutable tag-only reference (asserts invalid image reference error, not missing canonical)
 TAG_ONLY_DIGESTS="${TMP_TEST_DIR}/tag_only.txt"
@@ -372,14 +410,53 @@ assert_fails_with "duplicate image entry" "duplicate image entry" \
   env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
   "${TARGET_SCRIPT}" --mode sign --digests-file "${DUP_DIGESTS}" --dry-run
 
-# 10. Reject verify mode without required OIDC flags, or with --bundle-dir
-assert_fails_with "--cert-identity-regexp is required" "verify without identity regexp" \
+# 10. Reject verify mode without identity/--version, with unsafe patterns/issuers, or with --bundle-dir
+: > "${COSIGN_LOG}"
+assert_fails_with "either --version or --cert-identity-regexp is required" "verify without identity or --version" \
   env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
   "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --cert-oidc-issuer "${CERT_ISSUER}"
 
-assert_fails_with "--cert-oidc-issuer is required" "verify without oidc issuer" \
+assert_fails_with "cannot be used together" "verify with both --version and --cert-identity-regexp" \
   env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
-  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --cert-identity-regexp "${CERT_ID_REGEX}"
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --version v0.1.0-alpha --cert-identity-regexp "${CERT_ID_REGEX}"
+
+assert_fails_with "invalid --version" "verify with non-SemVer --version" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" --version not-a-version
+
+assert_fails_with "unsafe --cert-oidc-issuer" "verify with non-GitHub OIDC issuer" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp "${CERT_ID_REGEX}" --cert-oidc-issuer "https://evil.example"
+
+assert_fails_with "must be anchored" "verify with unanchored identity regexp" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp 'https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v0\.1\.0-alpha'
+
+assert_fails_with "wildcards '.*'/'.+' and '|' alternation are refused" "verify with wildcard '.*'" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp '^https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v.*$'
+
+assert_fails_with "wildcards '.*'/'.+' and '|' alternation are refused" "verify with bare '^.*$'" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp '^.*$'
+
+assert_fails_with "wildcards '.*'/'.+' and '|' alternation are refused" "verify with '|' alternation bypass" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp '^https://github\.com/gke-labs/pod-migration/\.github/workflows/release\.yaml@refs/tags/v0\.1\.0-alpha|https://evil\.example$'
+
+assert_fails_with "must target" "verify with foreign repo identity" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode verify --digests-file "${VALID_DIGESTS}" \
+  --cert-identity-regexp '^https://github\.com/evil/pod-migration/\.github/workflows/release\.yaml@refs/tags/v0\.1\.0-alpha$'
+
+if [[ -s "${COSIGN_LOG}" ]]; then
+  fail "expected zero cosign invocations when verify safety checks fail, got: $(cat "${COSIGN_LOG}")"
+fi
 
 assert_fails_with "--bundle-dir is only supported in sign mode" "verify with --bundle-dir" \
   env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
@@ -416,6 +493,14 @@ assert_fails_with "--cert-oidc-issuer is only supported in verify mode" "oidc is
 assert_fails_with "--cert-identity-regexp is only supported in verify mode" "identity regexp in sign mode" \
   env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
   "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --cert-identity-regexp "${CERT_ID_REGEX}" --dry-run
+
+assert_fails_with "--version is only supported in verify mode" "--version in sign mode" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --version v0.1.0-alpha --dry-run
+
+assert_fails_with "--allow-unsafe-verify is only supported in verify mode" "--allow-unsafe-verify in sign mode" \
+  env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
+  "${TARGET_SCRIPT}" --mode sign --digests-file "${VALID_DIGESTS}" --allow-unsafe-verify --dry-run
 
 assert_fails_with "unsupported --mode" "bad --mode" \
   env PATH="${MOCK_BIN_DIR}:${PATH}" COSIGN_LOG="${COSIGN_LOG}" \
