@@ -733,6 +733,9 @@ spec:
 # webhook, and the webhook's own API calls queue behind them until the webhook
 # times out and fails open. A dedicated, non-lendable level keeps those calls
 # moving. (GKE rejects user FlowSchemas that reference workload-high.)
+# Keep the PriorityLevelConfiguration before the FlowSchema: GKE rejects a
+# FlowSchema whose priority level doesn't exist yet, and the README's Track B/C
+# kustomization applies the resources in this order (sortOptions: fifo).
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: PriorityLevelConfiguration
 metadata:
