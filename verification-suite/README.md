@@ -105,7 +105,11 @@ with `pmprofiler`:
 Each engine x scenario runs 1 warmup trial (not measured) and then N measured
 trials (default 10), each on a fresh pod: the script drains the pod's node with
 a pod selector, waits for the PodMigrationJob and the Ready replacement,
-uncordons the node, and records the app checks. Each cell has its own namespace,
+uncordons the node, and records the app checks. Each trial first deletes the
+migration descriptors the one before left in the namespace (jobs, triggers and
+snapshots of both engines): it recreates its StatefulSet under the same name,
+and a job left behind would name the new StatefulSet's pod, which the
+controller's invariant check reports (I6). Each cell has its own namespace,
 `<prefix>-<engine>-<scenario>` (for example `pm-bench-gvisor-b1`), deleted when
 the cell ends, and its own storage location, `gs://<bucket>/<namespace>[/<prefix>]`
 from `--<engine>-location gs://<bucket>[/<prefix>]`: the controller and the
