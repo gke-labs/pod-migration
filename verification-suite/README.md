@@ -132,6 +132,10 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   also routes its namespace explicitly with the
   `pod-migration.gke.io/runtime-class-engines` annotation, and each trial
   checks the job's `pod-migration.gke.io/engine`.
+- No controller pod that started before the CRIU CRDs were created: the
+  controller picks the snapshot CRDs it watches when it starts, and such a pod
+  polls the CRIU snapshots every 30 s instead, which adds up to 30 s to every
+  CRIU pause. Restart the controller after installing the CRIU engine.
 - A gVisor pool with Pod Snapshots enabled and a CRIU pool labeled
   `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` (and
   `pod-migrate.io/criu-ready=true` from the node agent), with 2+ Ready nodes

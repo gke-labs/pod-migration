@@ -342,6 +342,19 @@ daemonset_image_ids() {
          | unique | join(",")' <<<"$1"
 }
 
+# stale_controller_pods <pods-json> <crd-creation-time>: the running pods,
+# space-separated, with a container that started before the CRD was created.
+# The controller picks the snapshot CRDs it watches when it starts, so such a
+# pod polls the CRIU snapshots every 30 s instead of watching them, which adds
+# up to 30 s to every CRIU pause.
+stale_controller_pods() {
+  jq -r --arg created "$2" '($created | fromdateiso8601) as $c
+    | [.items[] | select(.status.phase == "Running")
+       | select(any(.status.containerStatuses[]?; (.state.running.startedAt // "") != ""
+                    and (.state.running.startedAt | fromdateiso8601) < $c))
+       | .metadata.name] | join(" ")' <<<"$1"
+}
+
 # controller_flag <flag> <deployments-json>: the value of --<flag> on the
 # controller Deployments' containers (--flag=value or --flag value), empty
 # when no container sets it.
@@ -690,6 +703,12 @@ preflight() {
     fi
     agent_images="$(daemonset_image_ids "${pods}")"
     [[ -n "${agent_images}" ]] || problems+=("no running CRIU node agent image digest in ${CRIU_NS}")
+    local crd_created stale
+    crd_created="$(k get crd "podsnapshots.${CRIU_API_GROUP}" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)"
+    if [[ -n "${crd_created}" ]]; then
+      stale="$(stale_controller_pods "$(k -n "${CONTROLLER_NS}" get pods -o json)" "${crd_created}")"
+      [[ -z "${stale}" ]] || problems+=("controller pod(s) ${stale} started before CRD podsnapshots.${CRIU_API_GROUP} was created, so they poll CRIU snapshots every 30 s instead of watching them: restart them (kubectl -n ${CONTROLLER_NS} rollout restart deployment)")
+    fi
   fi
   if ((${#problems[@]} > 0)); then
     printf '  - %s\n' "${problems[@]}" >&2
@@ -1172,6 +1191,15 @@ run_self_test() {
     "${problems}" == *"doesn't register the CRIU engine"* && "${problems}" != *"doesn't migrate gvisor"* ]] ||
     fail "self-test: stock controller problems:"$'\n'"${problems}"
   st_ok "preflight requires invariant evaluation and a controller that migrates and routes CRIU pods"
+  local cpods
+  cpods='{"items":[
+    {"metadata":{"name":"ctl-old"},"status":{"phase":"Running","containerStatuses":[{"state":{"running":{"startedAt":"2026-12-07T17:29:36Z"}}}]}},
+    {"metadata":{"name":"ctl-new"},"status":{"phase":"Running","containerStatuses":[{"state":{"running":{"startedAt":"2026-12-07T17:51:10Z"}}}]}},
+    {"metadata":{"name":"ctl-done"},"status":{"phase":"Succeeded","containerStatuses":[{"state":{"terminated":{"startedAt":"2026-12-07T17:00:00Z"}}}]}}]}'
+  [[ "$(stale_controller_pods "${cpods}" 2026-12-07T17:30:14Z)" == ctl-old &&
+    -z "$(stale_controller_pods "${cpods}" 2026-12-07T17:00:00Z)" ]] ||
+    fail "self-test: stale_controller_pods: '$(stale_controller_pods "${cpods}" 2026-12-07T17:30:14Z)'"
+  st_ok "preflight refuses a controller that started before the CRIU CRDs and so polls them"
 
   # 3. Manifests.
   local y
