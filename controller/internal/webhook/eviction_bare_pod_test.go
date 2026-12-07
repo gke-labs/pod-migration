@@ -201,6 +201,115 @@ func TestEvictionGate_BarePodMigratesOnlyOffDrainingNodes(t *testing.T) {
 	}
 }
 
+// TestEvictionGate_OrphanedPodMigratesOnlyOffDrainingNodes: a pod whose
+// controller: true owner reference does not resolve to a live parent workload
+// (controller deleted with --cascade=orphan, UID-mismatched, direct Deployment
+// reference, or detached from the controller's selector) has nothing to
+// recreate it and follows the same draining-node guard as a bare pod.
+func TestEvictionGate_OrphanedPodMigratesOnlyOffDrainingNodes(t *testing.T) {
+	schedulable := schedulableNode(barePodTestNode)
+	autoscalerDraining := schedulableNode(barePodTestNode)
+	autoscalerDraining.Spec.Taints = []corev1.Taint{{Key: "ToBeDeletedByClusterAutoscaler", Value: "1765000000", Effect: corev1.TaintEffectNoSchedule}}
+
+	rsRef := []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "solo-db-rs", UID: "solo-db-rs-uid", Controller: ptr(true),
+	}}
+	stsRef := []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: "solo-db-sts", UID: "solo-db-sts-uid", Controller: ptr(true),
+	}}
+	directDeployRef := []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "Deployment", Name: "solo-db-deploy", UID: "solo-db-deploy-uid", Controller: ptr(true),
+	}}
+
+	matchingRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "solo-db-rs", UID: "solo-db-rs-uid"},
+		Spec:       appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"pod-migration.gke.io/enabled": "true"}}},
+	}
+	recreatedRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "solo-db-rs", UID: "different-rs-uid"},
+		Spec:       appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"pod-migration.gke.io/enabled": "true"}}},
+	}
+	nonMatchingSelectorRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "solo-db-rs", UID: "solo-db-rs-uid"},
+		Spec:       appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "other"}}},
+	}
+
+	tests := map[string]struct {
+		node    *corev1.Node
+		owners  []metav1.OwnerReference
+		parent  client.Object
+		wantJob bool
+	}{
+		"deleted ReplicaSet (--cascade=orphan), schedulable node": {
+			node:   schedulable,
+			owners: rsRef,
+		},
+		"deleted ReplicaSet (--cascade=orphan), cordoned node": {
+			node:    cordonedNode(barePodTestNode),
+			owners:  rsRef,
+			wantJob: true,
+		},
+		"deleted ReplicaSet (--cascade=orphan), cluster autoscaler draining node": {
+			node:    autoscalerDraining,
+			owners:  rsRef,
+			wantJob: true,
+		},
+		"deleted StatefulSet, schedulable node": {
+			node:   schedulable,
+			owners: stsRef,
+		},
+		"ReplicaSet UID mismatch, schedulable node": {
+			node:   schedulable,
+			owners: rsRef,
+			parent: recreatedRS,
+		},
+		"pod detached from ReplicaSet selector, schedulable node": {
+			node:   schedulable,
+			owners: rsRef,
+			parent: nonMatchingSelectorRS,
+		},
+		"direct Deployment ownerRef, schedulable node": {
+			node:   schedulable,
+			owners: directDeployRef,
+		},
+		"live matching ReplicaSet, schedulable node": {
+			node:    schedulable,
+			owners:  rsRef,
+			parent:  matchingRS,
+			wantJob: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			objs := append(barePodTestObjects(barePodTestNode, tc.owners), tc.node)
+			if tc.parent != nil {
+				objs = append(objs, tc.parent)
+			}
+			before := barePodSkips()
+
+			resp, c := handleBarePodEviction(t, objs, nil)
+
+			if tc.wantJob {
+				if resp.Allowed || resp.Result == nil || resp.Result.Code != 429 || resp.Result.Message != "migration job spawned" {
+					t.Fatalf("expected a 429 that spawns a job, got allowed=%t result=%+v", resp.Allowed, resp.Result)
+				}
+			} else if !resp.Allowed || resp.Result == nil || resp.Result.Message != barePodSkipped {
+				t.Fatalf("expected the eviction to be allowed with %q, got allowed=%t result=%+v", barePodSkipped, resp.Allowed, resp.Result)
+			}
+			if got := barePodJobExists(t, c); got != tc.wantJob {
+				t.Errorf("job created = %t, want %t", got, tc.wantJob)
+			}
+			wantSkips := 1.0
+			if tc.wantJob {
+				wantSkips = 0
+			}
+			if got := barePodSkips() - before; got != wantSkips {
+				t.Errorf("pod_migration_skipped_total{reason=\"bare_pod_not_draining\"} rose by %v, want %v", got, wantSkips)
+			}
+		})
+	}
+}
+
 // TestEvictionGate_BarePodCordonNotYetCached: a drain cordons the node just
 // before it asks for the eviction. When the cache hasn't seen the cordon yet,
 // the webhook asks the API server, and the pod is still migrated.

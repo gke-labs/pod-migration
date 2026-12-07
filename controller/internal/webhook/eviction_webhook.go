@@ -400,11 +400,13 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		return admission.Allowed("skipping migration: no valid manual+stop policy found")
 	}
 
-	// A pod without a controller has nothing to recreate it, so starting a
-	// migration evicts it for good. Do that only when its node is cordoned or
-	// being drained, so the pod is leaving the node anyway. On any other node,
-	// let the eviction go ahead without a migration.
-	if metav1.GetControllerOf(pod) == nil {
+	// A pod without a resolved parent workload (a bare pod, or an orphaned pod
+	// whose controller is gone, UID-mismatched, invalid, or no longer selects
+	// it) has nothing to recreate it, so starting a migration evicts it for
+	// good. Do that only when its node is cordoned or being drained, so the pod
+	// is leaving the node anyway. On any other node, let the eviction go ahead
+	// without a migration.
+	if parentKind == "" {
 		draining, err := a.nodeIsDraining(ctx, pod.Spec.NodeName)
 		if err != nil {
 			logger.Error(err, "Failed to read the pod's node", "node", pod.Spec.NodeName)
