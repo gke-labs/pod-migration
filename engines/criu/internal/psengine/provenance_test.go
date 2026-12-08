@@ -493,8 +493,18 @@ func TestDeployManifestMountsArchiveSigningKeys(t *testing.T) {
 		if err := k8syaml.Unmarshal([]byte(doc), &meta); err != nil {
 			t.Fatal(err)
 		}
-		if meta.Kind == "Secret" && meta.Metadata.Name == "pod-migrate-archive-signing-keys" {
-			t.Errorf("deploy.yaml ships the signing keys Secret (%s): signing keys must be created per install, never shipped", meta.Metadata.Name)
+		if meta.Kind == "Secret" {
+			if meta.Metadata.Name != "pod-migrate-psengine-webhook-path" {
+				t.Errorf("deploy.yaml ships Secret %s: only pod-migrate-psengine-webhook-path may be shipped; signing keys and other secrets must be created per install, never shipped", meta.Metadata.Name)
+			} else {
+				var sec corev1.Secret
+				if err := k8syaml.Unmarshal([]byte(doc), &sec); err != nil {
+					t.Fatal(err)
+				}
+				if val := sec.StringData["secret"]; val != WebhookPathSecretPlaceholder {
+					t.Errorf("deploy.yaml pod-migrate-psengine-webhook-path secret has value %q, want %q", val, WebhookPathSecretPlaceholder)
+				}
+			}
 		}
 		if meta.Kind == "DaemonSet" && meta.Metadata.Name == "pod-migrate-agent" {
 			agent = &appsv1.DaemonSet{}

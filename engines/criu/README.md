@@ -541,7 +541,7 @@ they start cold instead of being restored; also delete the
   ```
 
   or, for the option, `containerd 2.3.4 runs with
-enable_experimental_restore_via_create = true, ...` and a remediation to
+  enable_experimental_restore_via_create = true, ...` and a remediation to
   remove it and restart containerd. The agent checks again whenever
   containerd restarts, the only time its version or configuration changes.
   When a node turns unsafe, or a check at startup or after a containerd
@@ -583,7 +583,6 @@ enable_experimental_restore_via_create = true, ...` and a remediation to
   reports a version in those ranges or a pre-release, or containerd runs with
   that option on, or doesn't report it where it exists. Drains then evict
   that node's pods cold. List such nodes with the command above.
-
 - **Workload scope (v1):**
   - Single-container `runc` pods (`len(pod.Spec.Containers) == 1`,
     `runtimeClassName` unset/`""` or literal `"runc"`, and no native sidecar
@@ -652,16 +651,16 @@ of evicting cold.
 
 When `pod-migrate-agent` starts on a node, it applies the following modifications:
 
-| Modification                           | Host Location                                                                              | Description                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **CRIU Bundle**                        | `/var/lib/pod-migrate/criu-bundle/` (COS: `/home/kubernetes/bin/pod-migrate/criu-bundle/`) | Directory containing self-contained `criu.bin`, bundled shared libraries, dynamic linker, and `VERSION` file.                                                                                                                                                                                                                                                                                                         |
-| **CRIU System Wrapper**                | `/usr/local/sbin/criu`                                                                     | Executable wrapper script that launches CRIU via the bundled dynamic linker. On COS it is `/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu`, behind the bind mount below. Deleted where containerd is unsafe or can't be checked (R4).                                                                                                                                                                           |
-| **`/usr/local` bind mount (COS only)** | `/usr/local`                                                                               | `/home/kubernetes/bin/pod-migrate/usr-local` bind-mounted over COS's empty, read-only `/usr/local`, until the node reboots (see [Node images](#node-images)).                                                                                                                                                                                                                                                         |
-| **Runc Configuration**                 | `/etc/criu/runc.conf`                                                                      | CRIU global configuration specifying `tcp-close`, `skip-in-flight`, `file-validation buildid`, and `file-locks`.                                                                                                                                                                                                                                                                                                      |
+| Modification                           | Host Location                                                                              | Description                                                                                                                                                                                                                                    |
+| -------------------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **CRIU Bundle**                        | `/var/lib/pod-migrate/criu-bundle/` (COS: `/home/kubernetes/bin/pod-migrate/criu-bundle/`) | Directory containing self-contained `criu.bin`, bundled shared libraries, dynamic linker, and `VERSION` file.                                                                                                                                  |
+| **CRIU System Wrapper**                | `/usr/local/sbin/criu`                                                                     | Executable wrapper script that launches CRIU via the bundled dynamic linker. On COS it is `/home/kubernetes/bin/pod-migrate/usr-local/sbin/criu`, behind the bind mount below. Deleted where containerd is unsafe or can't be checked (R4).    |
+| **`/usr/local` bind mount (COS only)** | `/usr/local`                                                                               | `/home/kubernetes/bin/pod-migrate/usr-local` bind-mounted over COS's empty, read-only `/usr/local`, until the node reboots (see [Node images](#node-images)).                                                                                  |
+| **Runc Configuration**                 | `/etc/criu/runc.conf`                                                                      | CRIU global configuration specifying `tcp-close`, `skip-in-flight`, `file-validation buildid`, and `file-locks`.                                                                                                                               |
 | **Checkpoint Request Records**         | `/var/lib/pod-migrate/checkpoint-requests/`                                                | One small JSON file per kubelet checkpoint request that timed out, got no usable reply, or failed in the runtime, so the agent can remove the tar the kubelet writes for it later. Each goes with its tar, or after an hour. If the agent is removed from the node first (uninstall, or the opt-in label removed), the records stay, and so does any tar they would have removed from `/var/lib/kubelet/checkpoints`. |
-| **Node Annotations**                   | Kubernetes `Node` metadata                                                                 | Annotated with `pod-migrate.io/criu-ready` (`true` or `false`) and `pod-migrate.io/criu-version`. Stale reason/remediation annotations are cleared on promotion.                                                                                                                                                                                                                                                      |
-| **Node Placement Facts**               | Kubernetes `Node` metadata                                                                 | Labelled with `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` placement labels, and annotated with `pod-migrate.io/criu-node-facts` and `pod-migrate.io/criu-node-cpu-features` (see [Restore placement](#restore-placement)).                                                                                                                                                                        |
-| **Socket Watching**                    | `/run/containerd/containerd.sock`                                                          | Monitored for inode changes to detect containerd daemon restarts and check the node again, ready or not, containerd's restore paths first (C10 R4).                                                                                                                                                                                                                                                                   |
+| **Node Annotations**                   | Kubernetes `Node` metadata                                                                 | Annotated with `pod-migrate.io/criu-ready` (`true` or `false`) and `pod-migrate.io/criu-version`. Stale reason/remediation annotations are cleared on promotion.                                                                               |
+| **Node Placement Facts**               | Kubernetes `Node` metadata                                                                 | Labelled with `criu.pod-migrate.io/*` and `missing-cpu.criu.pod-migrate.io/*` placement labels, and annotated with `pod-migrate.io/criu-node-facts` and `pod-migrate.io/criu-node-cpu-features` (see [Restore placement](#restore-placement)). |
+| **Socket Watching**                    | `/run/containerd/containerd.sock`                                                          | Monitored for inode changes to detect containerd daemon restarts and check the node again, ready or not, containerd's restore paths first (C10 R4).                                                                                            |
 
 Uninstalling the engine doesn't remove the `Node` labels and annotations: they
 stay on each `Node` until you remove them, for example with
@@ -1087,15 +1086,15 @@ the PodMigrationJob concludes `SucceededWithoutRestore` with the reason
 Neither the event nor the annotation names key IDs or cluster UIDs; the
 agent's log does. The reasons:
 
-| Reason                         | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ArchiveSigningKeyUnavailable` | The restoring agent has no archive signing keys (see its log).                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `ArchiveSignatureInvalid`      | `manifest.json` is malformed, unsigned (for example written by an agent from before archive signing), signed with a key the agent doesn't hold, or its signature doesn't match.                                                                                                                                                                                                                                                                                                                                                 |
-| `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Reason                         | Meaning                                                                                                                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ArchiveSigningKeyUnavailable` | The restoring agent has no archive signing keys (see its log).                                                                                                                  |
+| `ArchiveSignatureInvalid`      | `manifest.json` is malformed, unsigned (for example written by an agent from before archive signing), signed with a key the agent doesn't hold, or its signature doesn't match. |
+| `ArchiveBindingMismatch`       | A genuine archive, bound to another snapshot, pod, location, job or cluster.                                                                                                    |
+| `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
 | `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte, entry, name-length or header-metadata limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. The `rootfs-diff.tar` limits are checked only here, at restore, not when the checkpoint is taken. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
-| `NodePostureUnsafe`            | The node's containerd has a known unsafe restore path, or wasn't confirmed safe with CRIU installed within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.                                                                                                                                                                                                                                                                                                                                                          |
-| `RestoreFailed`                | Any other failure.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `NodePostureUnsafe`            | The node's containerd has a known unsafe restore path, or wasn't confirmed safe with CRIU installed within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.          |
+| `RestoreFailed`                | Any other failure.                                                                                                                                                              |
 
 **Upgrading.** An agent from before archive signing can't read a signed
 manifest, and an agent with it refuses an unsigned one, so a migration whose
@@ -1503,7 +1502,7 @@ kubectl label node <node> pod-migrate.io.node-restriction.kubernetes.io/criu-nod
 ```
 
 **Upgrading an existing install.** Label every node that should keep running
-the CRIU agent _before_ upgrading the controller or applying the new
+the CRIU agent *before* upgrading the controller or applying the new
 `deploy/deploy.yaml`. The upgraded controller starts a CRIU migration only
 from a labeled node, so until the nodes are labeled, CRIU migrations fall
 back to cold evictions, even while the old agent still runs; restore
@@ -1539,19 +1538,17 @@ Apply the `criu.podmigration.gke.io` CRDs, create the archive signing key
 (see [Archive signing](#archive-signing)), then deploy the engine, agent, and
 webhook. On a fresh install, the order of the last two doesn't matter, since
 the agent's pods wait for the key. On an existing install, create the key
-first (see Upgrading under [Archive signing](#archive-signing)). Generate a
-webhook path secret (see below). Set `WORKLOAD_POOL` and `IDENTITY_PROVIDER`
-to your cluster's values, and once `deploy/deploy.yaml` has created the
-engine's service accounts, set up a bucket for the CRIU engine alone, which
-grants those two service accounts, by UID, and nobody else (see
-[Storage credentials](#storage-credentials)):
+first (see Upgrading under [Archive signing](#archive-signing)). Set
+`WORKLOAD_POOL` and `IDENTITY_PROVIDER` to your cluster's values, and once
+`deploy/deploy.yaml` has created the engine's service accounts, set up a
+bucket for the CRIU engine alone, which grants those two service accounts, by
+UID, and nobody else (see [Storage credentials](#storage-credentials)):
 
-**Webhook path secret.** Like the controller, the engine serves `/psengine-restore-inject` only at its path followed by `/<secret>` and answers `404` to any other path. Put a generated secret (`openssl rand -hex 32`) in `pod-migrate-psengine-webhook-path` and the webhook configuration (`<YOUR_WEBHOOK_PATH_SECRET>`). Where your cluster enforces NetworkPolicy, allow only the control plane to reach the engine's webhook port, 9443.
+**Webhook path secret.** Like the controller, the engine serves `/psengine-restore-inject` only at its path followed by `/<secret>` and answers `404` to any other path. Fill in the webhook path secret with `patches/fill-webhook-path-secrets.sh`: it keeps the one in the cluster if an earlier release installed it, and generates one otherwise (`<YOUR_WEBHOOK_PATH_SECRET>`). Where your cluster enforces NetworkPolicy, allow only the control plane to reach the engine's webhook port, 9443.
 
 ```bash
 WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
 IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
-WEBHOOK_PATH_SECRET="$(openssl rand -hex 32)"
 kubectl apply -f engines/criu/deploy/crds.yaml
 kubectl create namespace pod-migration-criu-system --dry-run=client -o yaml | kubectl apply -f -
 kubectl create secret generic pod-migrate-archive-signing-keys \
@@ -1562,8 +1559,7 @@ sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|${ENGINE_IMG}|g" \
     -e "s|<YOUR_CRIU_HOLDER_IMAGE>|${HOLDER_IMG}|g" \
     -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
     -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
-    -e "s|<YOUR_WEBHOOK_PATH_SECRET>|${WEBHOOK_PATH_SECRET}|g" \
-    engines/criu/deploy/deploy.yaml | kubectl apply -f -
+    engines/criu/deploy/deploy.yaml | patches/fill-webhook-path-secrets.sh | kubectl apply -f -
 # The cluster you just applied deploy.yaml to:
 CRIU_KUBE_CONTEXT="$(kubectl config current-context)" ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME> <REGION>
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
@@ -1619,7 +1615,6 @@ so remove it last:
    while the agent can still clean up after them. It also waits for a restore
    in progress on the node: the eviction of a replacement is refused until
    its job concludes.
-
 2. Wait until no migration from the node is in progress, that is, no
    `PodMigrationJob` whose source pod was on the node (`ORIGIN`) is still
    `Pending`, `Snapshotting`, `Evicting` or `Restoring`, and give the agent

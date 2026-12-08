@@ -132,7 +132,10 @@ DIGEST_OUT="${TMP_TEST_DIR}/digest-out"
 DIGEST_LOG="${TMP_TEST_DIR}/digest-run.log"
 TEST_EVICTION_SECRET="9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
 TEST_MUTATING_SECRET="3a5c7e9b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c"
-EVICTION_WEBHOOK_PATH_SECRET="${TEST_EVICTION_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${TEST_MUTATING_SECRET}" "${TARGET_SCRIPT}" \
+TEST_CRIU_SECRET="1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c"
+EVICTION_WEBHOOK_PATH_SECRET="${TEST_EVICTION_SECRET}" \
+MUTATING_WEBHOOK_PATH_SECRET="${TEST_MUTATING_SECRET}" \
+CRIU_WEBHOOK_PATH_SECRET="${TEST_CRIU_SECRET}" "${TARGET_SCRIPT}" \
   --version v1.2.3 \
   --webhook-path-secrets-from-env \
   --registry us-docker.pkg.dev/example-proj/pod-migration \
@@ -166,8 +169,8 @@ for expected in \
   done
 done
 for expected in \
-  "secret: \"${TEST_MUTATING_SECRET}\"" \
-  "path: /psengine-restore-inject/${TEST_MUTATING_SECRET}"; do
+  "secret: \"${TEST_CRIU_SECRET}\"" \
+  "path: /psengine-restore-inject/${TEST_CRIU_SECRET}"; do
   for f in criu-engine-install.yaml install.yaml; do
     if ! grep -Fq -- "${expected}" "${DIGEST_OUT}/${f}"; then
       echo "FAIL: ${f} missing the rendered CRIU webhook path secret in: ${expected%%/*}" >&2
@@ -276,8 +279,8 @@ for bad_secret in \
   "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c_b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
   "-f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f" \
   "<YOUR_EVICTION_WEBHOOK_PATH_SECRET>"; do
-  for bad_var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET; do
-    if env EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" "${bad_var}=${bad_secret}" \
+  for bad_var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET CRIU_WEBHOOK_PATH_SECRET; do
+    if env EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" CRIU_WEBHOOK_PATH_SECRET="${GOOD_SECRET}1" "${bad_var}=${bad_secret}" \
       "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secrets-from-env \
       --output-dir "${TMP_TEST_DIR}/bad-secret-out" >"${BAD_SECRET_LOG}" 2>&1; then
       echo "FAIL: expected render_manifests.sh to reject an invalid ${bad_var} (${#bad_secret} characters)" >&2
@@ -289,10 +292,22 @@ for bad_secret in \
     fi
   done
 done
-if EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" \
+if EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" CRIU_WEBHOOK_PATH_SECRET="${GOOD_SECRET}1" \
   "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secrets-from-env \
   --output-dir "${TMP_TEST_DIR}/bad-secret-out" >"${BAD_SECRET_LOG}" 2>&1; then
-  echo "FAIL: expected render_manifests.sh to reject the same value for both webhook path secrets" >&2
+  echo "FAIL: expected render_manifests.sh to reject the same value for eviction and mutating secrets" >&2
+  exit 1
+fi
+if EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" CRIU_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" \
+  "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secrets-from-env \
+  --output-dir "${TMP_TEST_DIR}/bad-secret-out" >"${BAD_SECRET_LOG}" 2>&1; then
+  echo "FAIL: expected render_manifests.sh to reject the same value for eviction and CRIU secrets" >&2
+  exit 1
+fi
+if EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" CRIU_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" \
+  "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secrets-from-env \
+  --output-dir "${TMP_TEST_DIR}/bad-secret-out" >"${BAD_SECRET_LOG}" 2>&1; then
+  echo "FAIL: expected render_manifests.sh to reject the same value for mutating and CRIU secrets" >&2
   exit 1
 fi
 if grep -Fq -- "${GOOD_SECRET}" "${BAD_SECRET_LOG}"; then
@@ -303,8 +318,8 @@ if [[ -e "${TMP_TEST_DIR}/bad-secret-out/controller-install.yaml" ]]; then
   echo "FAIL: expected no manifests written for invalid webhook path secrets" >&2
   exit 1
 fi
-for missing in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET; do
-  if env EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" -u "${missing}" \
+for missing in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET CRIU_WEBHOOK_PATH_SECRET; do
+  if env EVICTION_WEBHOOK_PATH_SECRET="${GOOD_SECRET}" MUTATING_WEBHOOK_PATH_SECRET="${GOOD_SECRET}0" CRIU_WEBHOOK_PATH_SECRET="${GOOD_SECRET}1" -u "${missing}" \
     "${TARGET_SCRIPT}" --version v0.1.0-alpha --webhook-path-secrets-from-env \
     --output-dir "${TMP_TEST_DIR}/no-secret-out" >/dev/null 2>&1; then
     echo "FAIL: expected --webhook-path-secrets-from-env to fail without ${missing}" >&2

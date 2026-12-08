@@ -60,6 +60,13 @@ func webhookServerOptions(certDir string) webhook.Options {
 	}
 }
 
+// newWebhookServer constructs the manager's webhook server: a SecretPathServer
+// that serves only at paths ending with /<secret>, with HTTP/1.1 on port 9443
+// and certificates from certDir.
+func newWebhookServer(certDir string, secret string) webhook.Server {
+	return psengine.NewSecretPathServer(webhookServerOptions(certDir), secret)
+}
+
 func main() {
 	var metricsAddr, probeAddr string
 	var leaderElect bool
@@ -119,7 +126,7 @@ func main() {
 		LeaderElectionID:       "psengine.pod-migrate.io",
 	}
 	if enableWebhooks {
-		mgrOpts.WebhookServer = psengine.NewSecretPathServer(webhookServerOptions(webhookCertDir), webhookPathSecret)
+		mgrOpts.WebhookServer = newWebhookServer(webhookCertDir, webhookPathSecret)
 	}
 
 	cfg := ctrl.GetConfigOrDie()

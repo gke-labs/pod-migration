@@ -29,6 +29,7 @@
 #   tools/release/render_manifests.sh --version <tag> [--registry <registry>] \
 #     [--digests-file <file>] [--output-dir <dir>]
 #   EVICTION_WEBHOOK_PATH_SECRET=<secret> MUTATING_WEBHOOK_PATH_SECRET=<secret> \
+#     CRIU_WEBHOOK_PATH_SECRET=<secret> \
 #     tools/release/render_manifests.sh --version <tag> --webhook-path-secrets-from-env [...]
 #
 # Without --webhook-path-secrets-from-env, controller-install.yaml, criu-engine-install.yaml
@@ -176,11 +177,11 @@ if [[ "${WORKLOAD_POOL_SET}" -eq 1 ]]; then
   fi
 fi
 
-# The controller only serves its webhooks at paths that end with these secrets,
-# and the API server only accepts DNS-1123 path segments. Never echo them.
+# The controller and CRIU engine only serve webhooks at paths that end with these
+# secrets, and the API server only accepts DNS-1123 path segments. Never echo them.
 WEBHOOK_PATH_SECRETS_SET=0
 if [[ "${WEBHOOK_PATH_SECRETS_FROM_ENV}" -eq 1 ]]; then
-  for var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET; do
+  for var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET CRIU_WEBHOOK_PATH_SECRET; do
     if [[ -z "${!var+x}" ]]; then
       echo "ERROR: --webhook-path-secrets-from-env needs the ${var} environment variable" >&2
       exit 1
@@ -190,14 +191,16 @@ if [[ "${WEBHOOK_PATH_SECRETS_FROM_ENV}" -eq 1 ]]; then
       exit 1
     fi
   done
-  if [[ "${EVICTION_WEBHOOK_PATH_SECRET}" == "${MUTATING_WEBHOOK_PATH_SECRET}" ]]; then
-    echo "ERROR: EVICTION_WEBHOOK_PATH_SECRET and MUTATING_WEBHOOK_PATH_SECRET must differ" >&2
+  if [[ "${EVICTION_WEBHOOK_PATH_SECRET}" == "${MUTATING_WEBHOOK_PATH_SECRET}" || \
+        "${EVICTION_WEBHOOK_PATH_SECRET}" == "${CRIU_WEBHOOK_PATH_SECRET}" || \
+        "${MUTATING_WEBHOOK_PATH_SECRET}" == "${CRIU_WEBHOOK_PATH_SECRET}" ]]; then
+    echo "ERROR: EVICTION_WEBHOOK_PATH_SECRET, MUTATING_WEBHOOK_PATH_SECRET, and CRIU_WEBHOOK_PATH_SECRET must all differ" >&2
     exit 1
   fi
   WEBHOOK_PATH_SECRETS_SET=1
-  export EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET
+  export EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET CRIU_WEBHOOK_PATH_SECRET
 else
-  for var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET; do
+  for var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET CRIU_WEBHOOK_PATH_SECRET; do
     if [[ -n "${!var+x}" ]]; then
       echo "NOTE: ignoring ${var} without --webhook-path-secrets-from-env; the manifests keep its placeholder" >&2
       unset "${var}"
@@ -312,6 +315,7 @@ wi_set = sys.argv[12] == "1"
 secrets_set = sys.argv[13] == "1"
 eviction_secret = os.environ["EVICTION_WEBHOOK_PATH_SECRET"] if secrets_set else None
 mutating_secret = os.environ["MUTATING_WEBHOOK_PATH_SECRET"] if secrets_set else None
+criu_secret = os.environ["CRIU_WEBHOOK_PATH_SECRET"] if secrets_set else None
 inputs = sys.argv[14:]
 
 criu_comment_old = (
@@ -339,7 +343,6 @@ for path in inputs:
     if secrets_set:
         text = text.replace("<YOUR_EVICTION_WEBHOOK_PATH_SECRET>", eviction_secret)
         text = text.replace("<YOUR_MUTATING_WEBHOOK_PATH_SECRET>", mutating_secret)
-        criu_secret = os.environ.get("CRIU_WEBHOOK_PATH_SECRET", mutating_secret)
         text = text.replace("<YOUR_WEBHOOK_PATH_SECRET>", criu_secret)
 
     stripped = text.strip("\n")

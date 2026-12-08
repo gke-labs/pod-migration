@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/validation"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 )
@@ -247,5 +248,55 @@ func TestSecretPathServer_KeepsTheServerOptions(t *testing.T) {
 	}
 	if rec := serveThroughFront(s, "/registered-on-the-mux/"+testWebhookPathSecret); rec.Code != http.StatusOK || h.calls != 1 {
 		t.Errorf("secret path of a handler added through WebhookMux: code=%d calls=%d, want 200 and one call", rec.Code, h.calls)
+	}
+}
+
+// TestSecretPathServer_PanicsOnInvalidSecret checks that NewSecretPathServer
+// panics when passed a secret rejected by ValidateWebhookPathSecret.
+func TestSecretPathServer_PanicsOnInvalidSecret(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"too-short",
+		WebhookPathSecretPlaceholder,
+		strings.Repeat("a", 129),
+		"HAS_UPPERCASE_CHARACTERS_1234567890",
+	} {
+		t.Run(bad, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Errorf("NewSecretPathServer(%q) did not panic", bad)
+				}
+			}()
+			NewSecretPathServer(ctrlwebhook.Options{}, bad)
+		})
+	}
+}
+
+// TestSecretPathServer_RejectedRequestsMetric: 404 responses increment
+// WebhookRejectedRequestsTotal, labeling with the webhook name when another
+// valid secret was sent, and "unknown" for bare or unrecognized paths.
+func TestSecretPathServer_RejectedRequestsMetric(t *testing.T) {
+	s := NewSecretPathServer(ctrlwebhook.Options{}, testWebhookPathSecret)
+	s.Register("/psengine-restore-inject", &recordingHandler{})
+
+	beforeNamed := testutil.ToFloat64(WebhookRejectedRequestsTotal.WithLabelValues("/psengine-restore-inject"))
+	beforeUnknown := testutil.ToFloat64(WebhookRejectedRequestsTotal.WithLabelValues("unknown"))
+
+	// Calling plain path: counted under unknown
+	serveThroughFront(s, "/psengine-restore-inject")
+	// Calling with another valid secret: counted under /psengine-restore-inject
+	otherSecret := "3a5c7e9b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c"
+	serveThroughFront(s, "/psengine-restore-inject/"+otherSecret)
+	// Calling with invalid path: counted under unknown
+	serveThroughFront(s, "/random-path")
+
+	afterNamed := testutil.ToFloat64(WebhookRejectedRequestsTotal.WithLabelValues("/psengine-restore-inject"))
+	afterUnknown := testutil.ToFloat64(WebhookRejectedRequestsTotal.WithLabelValues("unknown"))
+
+	if afterNamed-beforeNamed != 1 {
+		t.Errorf("expected 1 rejected request for /psengine-restore-inject, got %v", afterNamed-beforeNamed)
+	}
+	if afterUnknown-beforeUnknown != 2 {
+		t.Errorf("expected 2 rejected requests for unknown, got %v", afterUnknown-beforeUnknown)
 	}
 }

@@ -18,11 +18,15 @@ package main
 import (
 	"crypto/tls"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine"
 )
 
 // TestWebhookServerOptionsServeHTTP1Only checks that the webhook server's TLS
@@ -79,5 +83,44 @@ func TestMainExitsNonZeroWithoutAUsableWebhookPathSecret(t *testing.T) {
 				t.Errorf("expected startup error containing %q, got: %s", tc.want, string(out))
 			}
 		})
+	}
+}
+
+// TestNewWebhookServer_ServesOnlySecretPath tests that newWebhookServer
+// returns a SecretPathServer that serves registered handlers only at their
+// secret-suffixed paths. If changed back to webhook.NewServer, this test fails.
+func TestNewWebhookServer_ServesOnlySecretPath(t *testing.T) {
+	const secret = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
+	ws := newWebhookServer(t.TempDir(), secret)
+	s, ok := ws.(*psengine.SecretPathServer)
+	if !ok {
+		t.Fatalf("newWebhookServer returned %T, want *psengine.SecretPathServer", ws)
+	}
+
+	called := false
+	s.Register("/psengine-restore-inject", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Plain path: answers 404 and does not call the handler.
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/psengine-restore-inject", nil))
+	if rec.Code != http.StatusNotFound || called {
+		t.Errorf("plain path /psengine-restore-inject: code=%d called=%t, want 404 and false", rec.Code, called)
+	}
+
+	// Wrong secret: answers 404 and does not call the handler.
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/psengine-restore-inject/wrongsecret", nil))
+	if rec.Code != http.StatusNotFound || called {
+		t.Errorf("wrong secret: code=%d called=%t, want 404 and false", rec.Code, called)
+	}
+
+	// Secret path: answers 200 and calls the handler.
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/psengine-restore-inject/"+secret, nil))
+	if rec.Code != http.StatusOK || !called {
+		t.Errorf("secret path: code=%d called=%t, want 200 and true", rec.Code, called)
 	}
 }

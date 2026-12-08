@@ -254,16 +254,18 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
    _Note_: The first upgrade to a release with the webhook path secrets moves every webhook to its new path. Until the rollout finishes, a replica of the previous build still serves the old paths, so for a minute or two some webhook calls get a `404`: an eviction goes ahead without a migration, gVisor Pod creation in managed namespaces is refused, and a fenced Pod's status updates wait. Upgrade while nothing is being drained and no migration is in flight (step 1).
    _Note_: Webhook configuration names (`mutating-webhook-configuration` and `validating-webhook-configuration`) are preserved in place, so nothing needs deleting and `kubectl apply` cleanly updates them without orphaned configurations. (During a rolling upgrade, a `reinvocationPolicy: IfNeeded` config can briefly reach an older controller replica before rollout completes; this is transient).
 6. **Apply Engine Manifests and Storage Grants (CRIU)**:
-   If running the CRIU engine, apply the release's `criu-engine-install.yaml` (which bundles the CRIU CRDs, engine, and agent) with your Workload Identity values (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)), so that the engine, the agent and the holder all come from the same release. If the agent used the nodes' service account for its bucket before, first move the engine to a bucket of its own (see **Upgrading** under [Storage credentials](engines/criu/README.md#storage-credentials)). Drain CRIU nodes only after the agent rollout finishes: a migration whose checkpoint and restore run on agents of different versions can start cold (see **Upgrading** under [Archive signing](engines/criu/README.md#archive-signing)).
+   If running the CRIU engine, apply the release's `criu-engine-install.yaml` (which bundles the CRIU CRDs, engine, and agent) with your Workload Identity values (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)), so that the engine, the agent and the holder all come from the same release. Fill in the webhook path secret with `patches/fill-webhook-path-secrets.sh`: it keeps the one in the cluster if an earlier release installed it, and generates one otherwise. If the agent used the nodes' service account for its bucket before, first move the engine to a bucket of its own (see **Upgrading** under [Storage credentials](engines/criu/README.md#storage-credentials)). Drain CRIU nodes only after the agent rollout finishes: a migration whose checkpoint and restore run on agents of different versions can start cold (see **Upgrading** under [Archive signing](engines/criu/README.md#archive-signing)).
 
    ```bash
    WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
    IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
    sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
        -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
-       criu-engine-install.yaml | kubectl apply -f -
+       criu-engine-install.yaml | patches/fill-webhook-path-secrets.sh | kubectl apply -f -
    kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
    ```
+
+   _Note_: The first upgrade to a release with the webhook path secrets moves the restore webhook to its new path. Until the rollout finishes, an engine replica of the previous build still serves the plain path, so during the rollout replacements start cold (`failurePolicy: Ignore`). Upgrade while nothing is being drained and no migration is in flight (step 1).
 
    _Important_: The agent exits at startup while a Workload Identity placeholder is left in place. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
 
@@ -420,19 +422,17 @@ kubectl label node <node> pod-migrate.io.node-restriction.kubernetes.io/criu-nod
 
 **Deploy the engine.** `criu-engine-install.yaml` bundles the CRIU CRDs, engine controller, and node agent. Set `WORKLOAD_POOL` and `IDENTITY_PROVIDER` to your cluster's values (see [Storage credentials](engines/criu/README.md#storage-credentials)). Create the archive signing key before applying the manifest: the agent's pods don't start without it (see [Archive signing](engines/criu/README.md#archive-signing)).
 
-**Webhook path secret.** Like the controller, the engine serves `/psengine-restore-inject` only at its path followed by `/<secret>` and answers `404` to any other path, so a Pod that can reach the webhook port can't call the webhook without the secret. Generate one value and put it in both places that `criu-engine-install.yaml` marks with `<YOUR_WEBHOOK_PATH_SECRET>`: the `pod-migrate-psengine-webhook-path` Secret, which the engine reads at startup through `--webhook-path-secret-file`, and the path in `MutatingWebhookConfiguration`. Where your cluster enforces NetworkPolicy, also allow only the control plane to reach the engine's webhook port, 9443. Use 32 to 128 lowercase letters, digits and `-`, as `openssl rand -hex 32` prints: the API server rejects other webhook paths, and the engine doesn't start with another value or with the placeholder left in place.
+**Webhook path secret.** Like the controller, the engine serves `/psengine-restore-inject` only at its path followed by `/<secret>` and answers `404` to any other path, so a Pod that can reach the webhook port can't call the webhook without the secret. Fill in the webhook path secret with `patches/fill-webhook-path-secrets.sh`: it keeps the one in the cluster if an earlier release installed it, and generates one otherwise (`<YOUR_WEBHOOK_PATH_SECRET>`). The engine reads it at startup from the `pod-migrate-psengine-webhook-path` Secret through `--webhook-path-secret-file`. Where your cluster enforces NetworkPolicy, also allow only the control plane to reach the engine's webhook port, 9443.
 
 ```bash
 WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
 IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
-WEBHOOK_PATH_SECRET="$(openssl rand -hex 32)"
 kubectl create namespace pod-migration-criu-system --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n pod-migration-criu-system create secret generic pod-migrate-archive-signing-keys \
   --from-literal=k1="$(openssl rand -base64 48)"
 sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
     -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
-    -e "s|<YOUR_WEBHOOK_PATH_SECRET>|${WEBHOOK_PATH_SECRET}|g" \
-    criu-engine-install.yaml | kubectl apply -f -
+    criu-engine-install.yaml | patches/fill-webhook-path-secrets.sh | kubectl apply -f -
 kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
 ```

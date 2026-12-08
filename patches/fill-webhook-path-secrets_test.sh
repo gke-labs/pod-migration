@@ -22,26 +22,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET="${SCRIPT_DIR}/fill-webhook-path-secrets.sh"
 MANIFEST="${REPO_ROOT}/controller/deploy.yaml"
+CRIU_MANIFEST="${REPO_ROOT}/engines/criu/deploy/deploy.yaml"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
-# Two secrets as `openssl rand -hex 32` prints them.
+# Three secrets as `openssl rand -hex 32` prints them.
 E1="9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
 M1="3a5c7e9b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c"
+C1="1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c"
 
-# The fake kubectl answers only the exact calls the script should make, for a
-# cluster whose pod-migration-webhook-path Secret is FAKE_STATE:
-#   both           the Secret holds FAKE_EVICTION and FAKE_MUTATING
-#   eviction-only  the Secret has no mutating key
-#   none           no Secret and no webhook configuration (a new cluster)
-#   none-plain     no Secret, webhook configuration on plain paths (an
-#                  install from before the webhook path secrets)
-#   none-secret    no Secret, but the webhook configuration already uses a
-#                  secret path (the Secret was deleted, or lives elsewhere)
-#   error          kubectl can't reach the cluster
-# With FAKE_CONTEXT set, every call must start with --context FAKE_CONTEXT.
-# Each call's arguments are appended to FAKE_ARGS_LOG.
 mkdir -p "${TMP}/bin"
 cat >"${TMP}/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
@@ -67,7 +57,7 @@ case "$*" in
     exit 0
     ;;
   "-n pod-migration-system get secret pod-migration-webhook-path -o jsonpath={.data.mutating}")
-    if [[ "${FAKE_STATE}" == "both" ]]; then printf '%s' "${FAKE_MUTATING}" | base64 | tr -d '\n'; fi
+    if [[ "${FAKE_STATE}" == "both" || "${FAKE_STATE}" == "all" ]]; then printf '%s' "${FAKE_MUTATING}" | base64 | tr -d '\n'; fi
     exit 0
     ;;
   "get validatingwebhookconfiguration validating-webhook-configuration --ignore-not-found -o jsonpath={.webhooks[*].clientConfig.service.path}")
@@ -77,14 +67,30 @@ case "$*" in
     esac
     exit 0
     ;;
+  "-n pod-migration-criu-system get secret pod-migrate-psengine-webhook-path --ignore-not-found -o name")
+    case "${FAKE_CRIU_STATE:-${FAKE_STATE}}" in none*) ;; *) echo "secret/pod-migrate-psengine-webhook-path" ;; esac
+    exit 0
+    ;;
+  "-n pod-migration-criu-system get secret pod-migrate-psengine-webhook-path -o jsonpath={.data.secret}")
+    case "${FAKE_CRIU_STATE:-${FAKE_STATE}}" in
+      criu-invalid) printf 'too-short' | base64 | tr -d '\n' ;;
+      *) printf '%s' "${FAKE_CRIU:-${C1}}" | base64 | tr -d '\n' ;;
+    esac
+    exit 0
+    ;;
+  "get mutatingwebhookconfiguration pod-migrate-psengine-restore-inject --ignore-not-found -o jsonpath={.webhooks[*].clientConfig.service.path}")
+    case "${FAKE_CRIU_STATE:-${FAKE_STATE}}" in
+      none-plain) echo "/psengine-restore-inject" ;;
+      none-secret) echo "/psengine-restore-inject/${FAKE_CRIU:-${C1}}" ;;
+    esac
+    exit 0
+    ;;
 esac
 echo "fake kubectl: unexpected call: $*" >&2
 exit 2
 EOF
 chmod +x "${TMP}/bin/kubectl"
 
-# awk runs through a wrapper that also logs its arguments to FAKE_ARGS_LOG, to
-# check that the secrets reach it through its environment only.
 REAL_AWK="$(command -v awk)"
 export REAL_AWK
 cat >"${TMP}/bin/awk" <<'EOF'
@@ -99,35 +105,30 @@ fail() {
   exit 1
 }
 
-# run STATE [ARGS...] runs the script on MANIFEST against a cluster in STATE,
-# with whatever EVICTION_/MUTATING_WEBHOOK_PATH_SECRET the caller exports,
-# into ${TMP}/out and ${TMP}/err. It returns the script's exit code.
-run() {
-  local state="$1"
-  shift
+run_manifest() {
+  local manifest="$1" state="$2"
+  shift 2
   : >"${TMP}/kubectl-args"
   local code=0
-  PATH="${TMP}/bin:${PATH}" FAKE_STATE="${state}" FAKE_EVICTION="${E1}" FAKE_MUTATING="${M1}" \
-    FAKE_ARGS_LOG="${TMP}/kubectl-args" "${TARGET}" "$@" <"${MANIFEST}" >"${TMP}/out" 2>"${TMP}/err" || code=$?
+  PATH="${TMP}/bin:${PATH}" FAKE_STATE="${state}" FAKE_EVICTION="${E1}" FAKE_MUTATING="${M1}" FAKE_CRIU="${C1}" \
+    FAKE_ARGS_LOG="${TMP}/kubectl-args" "${TARGET}" "$@" <"${manifest}" >"${TMP}/out" 2>"${TMP}/err" || code=$?
   return "${code}"
 }
 
-# secret_in_output KEY prints the KEY value of the Secret in ${TMP}/out.
+run() {
+  run_manifest "${MANIFEST}" "$@"
+}
+
 secret_in_output() {
   sed -n -E "s/^  $1: \"([^\"]*)\"$/\1/p" "${TMP}/out"
 }
 
-# check_filled NAME EVICTION MUTATING: the output is the manifest with the
-# eviction secret in the Secret and the eviction webhook's path, and the
-# mutating secret in the Secret and the other four paths, and no secret
-# reached stderr or the command line of kubectl or awk.
 check_filled() {
   local name="$1" eviction="$2" mutating="$3"
   [[ "$(secret_in_output eviction)" == "${eviction}" ]] || fail "${name}: Secret's eviction key isn't the expected secret"
   [[ "$(secret_in_output mutating)" == "${mutating}" ]] || fail "${name}: Secret's mutating key isn't the expected secret"
   grep -Fqx "        path: /validate-v1-pod-eviction/${eviction}" "${TMP}/out" || fail "${name}: eviction webhook path doesn't end with the eviction secret"
   [[ "$(grep -cF "/${mutating}" "${TMP}/out")" == "4" ]] || fail "${name}: expected the 4 mutating webhook paths to end with the mutating secret"
-  # Putting the placeholders back gives the input again: nothing else changed.
   sed -e "s|${eviction}|<YOUR_EVICTION_WEBHOOK_PATH_SECRET>|g" -e "s|${mutating}|<YOUR_MUTATING_WEBHOOK_PATH_SECRET>|g" \
     "${TMP}/out" | cmp -s - "${MANIFEST}" || fail "${name}: output differs from the manifest beyond the two placeholders"
   for secret in "${eviction}" "${mutating}"; do
@@ -137,13 +138,21 @@ check_filled() {
   done
 }
 
-# check_refused NAME WANT: the script failed with WANT on stderr, wrote
-# nothing to stdout, and printed no secret.
+check_criu_filled() {
+  local name="$1" criu_secret="$2"
+  [[ "$(secret_in_output secret)" == "${criu_secret}" ]] || fail "${name}: Secret's secret key isn't the expected CRIU secret"
+  grep -Fqx "        path: /psengine-restore-inject/${criu_secret}" "${TMP}/out" || fail "${name}: CRIU webhook path doesn't end with the secret"
+  sed -e "s|${criu_secret}|<YOUR_WEBHOOK_PATH_SECRET>|g" "${TMP}/out" | cmp -s - "${CRIU_MANIFEST}" || fail "${name}: output differs from CRIU manifest beyond placeholder"
+  if grep -Fq -- "${criu_secret}" "${TMP}/err" "${TMP}/kubectl-args"; then
+    fail "${name}: CRIU secret reached stderr or a command line"
+  fi
+}
+
 check_refused() {
   local name="$1" want="$2"
   [[ ! -s "${TMP}/out" ]] || fail "${name}: wrote to stdout although it failed"
   grep -Fq -- "${want}" "${TMP}/err" || fail "${name}: stderr lacks '${want}': $(cat "${TMP}/err")"
-  for secret in "${E1}" "${M1}"; do
+  for secret in "${E1}" "${M1}" "${C1}"; do
     if grep -Fq -- "${secret}" "${TMP}/err"; then
       fail "${name}: printed a secret"
     fi
@@ -154,7 +163,7 @@ hex64() {
   [[ "$1" =~ ^[0-9a-f]{64}$ ]]
 }
 
-unset EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET
+unset EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET CRIU_WEBHOOK_PATH_SECRET
 
 # 1. A cluster without the Secret gets two new, different secrets.
 run none || fail "fresh cluster: exit $?: $(cat "${TMP}/err")"
@@ -259,16 +268,61 @@ for bad in \
 done
 unset EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET
 
+# 7. CRIU manifest alone
+run_manifest "${CRIU_MANIFEST}" both || fail "CRIU manifest alone, existing secret: exit $?"
+check_criu_filled "CRIU manifest alone, existing secret" "${C1}"
+grep -Fq "CRIU kept the cluster's" "${TMP}/err" || fail "CRIU manifest: stderr doesn't say kept"
+
+run_manifest "${CRIU_MANIFEST}" none || fail "CRIU manifest alone, fresh cluster: exit $?"
+NEW_C="$(secret_in_output secret)"
+hex64 "${NEW_C}" || fail "CRIU fresh cluster: secret not hex 32"
+check_criu_filled "CRIU fresh cluster" "${NEW_C}"
+grep -Fq "CRIU new" "${TMP}/err" || fail "CRIU fresh cluster: stderr doesn't say new"
+
+run_manifest "${CRIU_MANIFEST}" both --rotate criu || fail "CRIU manifest, rotate criu: exit $?"
+NEW_C2="$(secret_in_output secret)"
+hex64 "${NEW_C2}" && [[ "${NEW_C2}" != "${C1}" ]] || fail "CRIU rotate criu: didn't get new secret"
+check_criu_filled "CRIU rotate criu" "${NEW_C2}"
+grep -Fq "CRIU new" "${TMP}/err" || fail "CRIU rotate criu: stderr doesn't say new"
+
+# Refusal when CRIU secret equals eviction or mutating secret
+export CRIU_WEBHOOK_PATH_SECRET="${E1}"
+if run_manifest "${CRIU_MANIFEST}" both --rotate criu; then fail "CRIU secret equals eviction: succeeded"; fi
+check_refused "CRIU secret equals eviction" "equal to the controller's eviction webhook path secret"
+export CRIU_WEBHOOK_PATH_SECRET="${M1}"
+if run_manifest "${CRIU_MANIFEST}" both --rotate criu; then fail "CRIU secret equals mutating: succeeded"; fi
+check_refused "CRIU secret equals mutating" "equal to the controller's mutating webhook path secret"
+unset CRIU_WEBHOOK_PATH_SECRET
+
+# 8. Combined manifest with both controller and CRIU placeholders
+COMBINED_MANIFEST="${TMP}/combined.yaml"
+cat "${MANIFEST}" "${CRIU_MANIFEST}" >"${COMBINED_MANIFEST}"
+run_manifest "${COMBINED_MANIFEST}" both || fail "combined manifest: exit $?"
+[[ "$(secret_in_output eviction)" == "${E1}" ]] || fail "combined: eviction secret wrong"
+[[ "$(secret_in_output mutating)" == "${M1}" ]] || fail "combined: mutating secret wrong"
+[[ "$(secret_in_output secret)" == "${C1}" ]] || fail "combined: CRIU secret wrong"
+grep -Fq "eviction kept the cluster's, mutating kept the cluster's; CRIU kept the cluster's." "${TMP}/err" || fail "combined: stderr summary mismatch"
+
+# Rotate all on combined manifest
+run_manifest "${COMBINED_MANIFEST}" both --rotate all || fail "combined rotate all: exit $?"
+ROT_E="$(secret_in_output eviction)"
+ROT_M="$(secret_in_output mutating)"
+ROT_C="$(secret_in_output secret)"
+hex64 "${ROT_E}" && hex64 "${ROT_M}" && hex64 "${ROT_C}" || fail "combined rotate all: not hex64"
+[[ "${ROT_E}" != "${ROT_M}" && "${ROT_E}" != "${ROT_C}" && "${ROT_M}" != "${ROT_C}" ]] || fail "combined rotate all: secrets not distinct"
+grep -Fq "eviction new, mutating new; CRIU new." "${TMP}/err" || fail "combined rotate all: stderr mismatch"
+
+# 9. Refusals on manifest without placeholders
 : >"${TMP}/kubectl-args"
 if PATH="${TMP}/bin:${PATH}" FAKE_STATE=none FAKE_EVICTION="${E1}" FAKE_MUTATING="${M1}" FAKE_ARGS_LOG="${TMP}/kubectl-args" \
-  "${TARGET}" <"${REPO_ROOT}/engines/criu/deploy/deploy.yaml" >"${TMP}/out" 2>"${TMP}/err"; then
+  "${TARGET}" <"${REPO_ROOT}/engines/criu/deploy/crds.yaml" >"${TMP}/out" 2>"${TMP}/err"; then
   fail "manifest without placeholders: succeeded"
 fi
-check_refused "manifest without placeholders" "has no <YOUR_EVICTION_WEBHOOK_PATH_SECRET>"
+check_refused "manifest without placeholders" "has no webhook path placeholders"
 
-if run none --rotate all; then fail "unknown --rotate value: succeeded"; fi
-check_refused "unknown --rotate value" "--rotate takes eviction, mutating or both"
+if run none --rotate invalid; then fail "unknown --rotate value: succeeded"; fi
+check_refused "unknown --rotate value" "--rotate takes eviction, mutating, criu, both or all"
 if run none --rotate ""; then fail "empty --rotate value: succeeded"; fi
-check_refused "empty --rotate value" "--rotate needs eviction, mutating or both"
+check_refused "empty --rotate value" "--rotate needs eviction, mutating, criu, both or all"
 
 echo "PASS: fill-webhook-path-secrets.sh"

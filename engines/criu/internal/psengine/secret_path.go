@@ -24,12 +24,30 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 )
 
 // WebhookPathSecretPlaceholder stands for the webhook path secret in the
 // install manifests until the operator replaces it.
 const WebhookPathSecretPlaceholder = "<YOUR_WEBHOOK_PATH_SECRET>"
+
+const unknownWebhook = "unknown"
+
+// WebhookRejectedRequestsTotal counts requests to the engine webhook server that
+// were answered 404. A request whose path is a webhook's path followed by
+// another secret counts under that webhook's path; any other path, a webhook's
+// bare path included, counts as "unknown". So the label never records what
+// the caller sent.
+var WebhookRejectedRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "pm_psengine_webhook_rejected_requests_total",
+	Help: "Requests to the CRIU engine webhook server answered 404, by the webhook path they name when another secret follows it (unknown for any other path).",
+}, []string{"webhook"})
+
+func init() {
+	metrics.Registry.MustRegister(WebhookRejectedRequestsTotal)
+}
 
 // The webhook path secret is 32 to 128 lowercase letters, digits and '-',
 // starting and ending with a letter or digit: the API server only accepts a
@@ -97,9 +115,13 @@ type SecretPathServer struct {
 }
 
 // NewSecretPathServer returns a SecretPathServer that serves on opts (its
-// WebhookMux is replaced) and only at paths that end with /secret. Check
-// secret with ValidateWebhookPathSecret first.
+// WebhookMux is replaced) and only at paths that end with /secret. Like
+// Register, it panics on a secret that ValidateWebhookPathSecret rejects:
+// callers check secrets first.
 func NewSecretPathServer(opts webhook.Options, secret string) *SecretPathServer {
+	if err := ValidateWebhookPathSecret(secret); err != nil {
+		panic(fmt.Sprintf("the secret of webhook server %v", err))
+	}
 	s := &SecretPathServer{front: http.NewServeMux(), handlerMux: http.NewServeMux(), secret: []byte(secret)}
 	// Both muxes are passed in: a DefaultServer only creates its own mux on
 	// the first Register or Start.
@@ -107,6 +129,9 @@ func NewSecretPathServer(opts webhook.Options, secret string) *SecretPathServer 
 	s.front.HandleFunc("/", s.serveSecretPath)
 	opts.WebhookMux = s.front
 	s.Server = webhook.NewServer(opts)
+	// Each webhook's series starts at 0, so that increase() sees the first rejected request.
+	WebhookRejectedRequestsTotal.WithLabelValues("/psengine-restore-inject")
+	WebhookRejectedRequestsTotal.WithLabelValues(unknownWebhook)
 	return s
 }
 
@@ -121,6 +146,11 @@ func (s *SecretPathServer) WebhookMux() *http.ServeMux {
 	return s.handlerMux
 }
 
+// ServeHTTP routes requests through the front mux to serveSecretPath.
+func (s *SecretPathServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.front.ServeHTTP(w, r)
+}
+
 // serveSecretPath answers 404 unless the request path ends with /<secret>,
 // and otherwise serves it at the path without that last segment. It logs
 // nothing, and the 404 body never echoes the path. (The front mux first
@@ -129,6 +159,7 @@ func (s *SecretPathServer) WebhookMux() *http.ServeMux {
 func (s *SecretPathServer) serveSecretPath(w http.ResponseWriter, r *http.Request) {
 	i := strings.LastIndexByte(r.URL.Path, '/')
 	if i <= 0 || subtle.ConstantTimeCompare([]byte(r.URL.Path[i+1:]), s.secret) != 1 {
+		WebhookRejectedRequestsTotal.WithLabelValues(s.rejectedWebhook(r.URL.Path)).Inc()
 		http.NotFound(w, r)
 		return
 	}
@@ -138,4 +169,21 @@ func (s *SecretPathServer) serveSecretPath(w http.ResponseWriter, r *http.Reques
 	r2.URL = &plain
 	r2.RequestURI = plain.RequestURI()
 	s.handlerMux.ServeHTTP(w, r2)
+}
+
+// rejectedWebhook returns the webhook path that a rejected request was meant
+// for, or "unknown". A request counts toward a webhook only when its path is
+// that webhook's path followed by a segment shaped like a secret, which is
+// what a webhook configuration with another secret sends; a bare webhook
+// path, such as a probe's, or any other path counts as unknown. So the label
+// only ever holds a path that has a secret, never what the caller sent.
+func (s *SecretPathServer) rejectedWebhook(path string) string {
+	i := strings.LastIndexByte(path, '/')
+	if i <= 0 {
+		return unknownWebhook
+	}
+	if path[:i] == "/psengine-restore-inject" && ValidateWebhookPathSecret(path[i+1:]) == nil {
+		return path[:i]
+	}
+	return unknownWebhook
 }
