@@ -25,8 +25,9 @@
 #       lost.
 #
 # For each engine x scenario the script runs 1 warmup trial (not measured),
-# then N measured trials, each on a fresh pod: drain the pod's node with a
-# pod selector, wait for the PodMigrationJob and the Ready replacement,
+# then N measured trials, each on a fresh pod: delete the descriptors the trial
+# before left, drain the pod's node with a pod selector, wait for the
+# PodMigrationJob and the Ready replacement,
 # uncordon, and record the app checks. One `pmprofiler collect` per engine x
 # scenario records the measured trials; `pmprofiler analyze` and `report`
 # turn them into run.json files, an HTML report and the markdown table.
@@ -153,6 +154,8 @@ Run:
   --ns-prefix <p>           namespace prefix (default pm-bench); namespaces are
                             <prefix>-<engine>-<scenario>, e.g. pm-bench-gvisor-b1
   --keep-namespaces         don't delete the benchmark namespaces after each cell
+                            (each trial still deletes the descriptors the one
+                            before left, so only the last trial's remain)
   --pmprofiler-bin <path>   use this pmprofiler instead of building it
   --publish                 after the run, publish the markdown table if the
                             publish check passes (needs --controller-image and
@@ -337,6 +340,19 @@ daemonset_image_ids() {
   jq -r '[.items[] | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet"))
           | .status.containerStatuses[]?.imageID | select(test("@sha256:[0-9a-f]{64}$"))]
          | unique | join(",")' <<<"$1"
+}
+
+# stale_controller_pods <pods-json> <crd-creation-time>: the running pods,
+# space-separated, with a container that started before the CRD was created.
+# The controller picks the snapshot CRDs it watches when it starts, so such a
+# pod polls the CRIU snapshots every 30 s instead of watching them, which adds
+# up to 30 s to every CRIU pause.
+stale_controller_pods() {
+  jq -r --arg created "$2" '($created | fromdateiso8601) as $c
+    | [.items[] | select(.status.phase == "Running")
+       | select(any(.status.containerStatuses[]?; (.state.running.startedAt // "") != ""
+                    and (.state.running.startedAt | fromdateiso8601) < $c))
+       | .metadata.name] | join(" ")' <<<"$1"
 }
 
 # controller_flag <flag> <deployments-json>: the value of --<flag> on the
@@ -598,12 +614,36 @@ clean_namespace() { # <ns>: delete it, after its snapshot descriptors
     owner="$(k get namespace "${ns}" -o json | jq -r --arg l "${OWNER_LABEL}" '.metadata.labels[$l] // ""')"
     [[ "${owner}" == "${OWNER_VALUE}" ]] ||
       fail "namespace ${ns} exists but this script didn't create it (no ${OWNER_LABEL}=${OWNER_VALUE}); delete it yourself or pick another --ns-prefix"
-    for r in podmigrationjobs.podmigration.gke.io podsnapshotmanualtriggers.podsnapshot.gke.io \
-      podsnapshots.podsnapshot.gke.io "podsnapshotmanualtriggers.${CRIU_API_GROUP}" "podsnapshots.${CRIU_API_GROUP}"; do
+    for r in $(descriptor_resources); do
       k -n "${ns}" delete "${r}" --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
     done
     k delete namespace "${ns}" --ignore-not-found --wait --timeout="${TIMEOUT}s" >/dev/null
   fi
+}
+
+# descriptor_resources: the migration descriptors of both engines.
+descriptor_resources() {
+  echo podmigrationjobs.podmigration.gke.io podsnapshotmanualtriggers.podsnapshot.gke.io \
+    podsnapshots.podsnapshot.gke.io "podsnapshotmanualtriggers.${CRIU_API_GROUP}" "podsnapshots.${CRIU_API_GROUP}"
+}
+
+# clear_descriptors <ns>: delete the namespace's migration descriptors and wait
+# for them to go. Every trial starts this way: it recreates its StatefulSet
+# under the same name, and a job left from the trial before would still name
+# the pod by that name, now owned by the new StatefulSet, which the
+# controller's invariants report as ParentControllerUIDMismatch (I6). Fails
+# when a job is still there afterwards. A delete of a kind whose CRD isn't
+# installed fails harmlessly, so delete errors alone don't count.
+clear_descriptors() {
+  local r left
+  for r in $(descriptor_resources); do
+    k -n "$1" delete "${r}" --all --ignore-not-found --timeout="${TIMEOUT}s" >/dev/null 2>&1 || true
+  done
+  left="$(k -n "$1" get podmigrationjobs.podmigration.gke.io -o name 2>/dev/null)" || left="(could not list the jobs)"
+  [[ -z "${left}" ]] || {
+    warn "migration jobs still in $1 after deleting them: ${left//$'\n'/ }"
+    return 1
+  }
 }
 
 # ---- preflight ------------------------------------------------------------------------
@@ -663,6 +703,12 @@ preflight() {
     fi
     agent_images="$(daemonset_image_ids "${pods}")"
     [[ -n "${agent_images}" ]] || problems+=("no running CRIU node agent image digest in ${CRIU_NS}")
+    local crd_created stale
+    crd_created="$(k get crd "podsnapshots.${CRIU_API_GROUP}" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)"
+    if [[ -n "${crd_created}" ]]; then
+      stale="$(stale_controller_pods "$(k -n "${CONTROLLER_NS}" get pods -o json)" "${crd_created}")"
+      [[ -z "${stale}" ]] || problems+=("controller pod(s) ${stale} started before CRD podsnapshots.${CRIU_API_GROUP} was created, so they poll CRIU snapshots every 30 s instead of watching them: restart them (kubectl -n ${CONTROLLER_NS} rollout restart deployment)")
+    fi
   fi
   if ((${#problems[@]} > 0)); then
     printf '  - %s\n' "${problems[@]}" >&2
@@ -708,6 +754,7 @@ run_trial() {
   app="$(cell_app "${engine}" "${scenario}")"
   pod="${app}-0"
   log "-- ${label}: fresh ${pod} in ${ns}"
+  clear_descriptors "${ns}" || return 1
   k -n "${ns}" delete statefulset "${app}" --ignore-not-found --wait >/dev/null
   wait_until "old ${pod} to go" pod_gone "${ns}" "${pod}" || return 1
   render_workload "${engine}" "${scenario}" "${ns}" | k apply -f - >/dev/null
@@ -844,12 +891,9 @@ run_cell() {
   for ((i = 1; i <= WARMUP; i++)); do
     run_trial "${engine}" "${scenario}" "warmup ${i}" "" || warn "warmup ${i} did not complete (not measured)"
   done
-  # Measured trials start from a namespace without the warmup's descriptors.
-  local r
-  for r in podmigrationjobs.podmigration.gke.io podsnapshotmanualtriggers.podsnapshot.gke.io \
-    podsnapshots.podsnapshot.gke.io "podsnapshotmanualtriggers.${CRIU_API_GROUP}" "podsnapshots.${CRIU_API_GROUP}"; do
-    k -n "${ns}" delete "${r}" --all --ignore-not-found >/dev/null 2>&1 || true
-  done
+  # Measured trials start from a namespace without the warmup's descriptors,
+  # cleared before the collector starts so they aren't recorded.
+  clear_descriptors "${ns}" || fail "could not clear the warmup's migration jobs in ${ns}"
 
   rm -rf "${run_dir}"
   start_collector "${run_dir}" "${label}" "${ns}" "${loc}"
@@ -1105,6 +1149,34 @@ run_self_test() {
   rm -rf "${kstub}"
   [[ "${drained}" == "cordoned=" ]] || fail "self-test: uncordon after a failed drain: '${drained}'"
   st_ok "a failed drain whose uncordon fails stops the run and leaves the node for the EXIT trap"
+  # Every trial first clears the namespace's descriptors of both engines and
+  # waits for them to go: a job left from the trial before would name the pod
+  # of the recreated StatefulSet, which the controller reports under I6. A job
+  # still listed afterwards fails the trial.
+  local dstub calls cleared
+  dstub="$(mktemp -d "${TMPDIR:-/tmp}/pm-benchmark-dstub.XXXXXX")"
+  # shellcheck disable=SC2016 # expanded by the stub, not here
+  printf '#!/bin/sh\necho "$*" >>"%s/calls"\ncase "$*" in *" get "*) [ -n "${LEFT:-}" ] && echo "${LEFT}" ;; esac\nexit 0\n' \
+    "${dstub}" >"${dstub}/kubectl"
+  chmod +x "${dstub}/kubectl"
+  cleared="$(PATH="${dstub}:${PATH}" bash -c "$(declare -f k log warn descriptor_resources clear_descriptors)
+    KUBE_CONTEXT=c; CRIU_API_GROUP=criu.podmigration.gke.io; TIMEOUT=600; clear_descriptors ns1 && echo cleared" 2>/dev/null)" || true
+  calls="$(cat "${dstub}/calls")"
+  [[ "${cleared}" == cleared &&
+    "$(grep -c -E -- '^--context c -n ns1 delete [^ ]+ --all --ignore-not-found --timeout=600s$' <<<"${calls}")" == 5 &&
+    "${calls}" == *" podmigrationjobs.podmigration.gke.io "* && "${calls}" == *" podsnapshots.podsnapshot.gke.io "* &&
+    "${calls}" == *" podsnapshots.criu.podmigration.gke.io "* &&
+    "${calls}" == *"-n ns1 get podmigrationjobs.podmigration.gke.io -o name"* ]] ||
+    { rm -rf "${dstub}"; fail "self-test: clear_descriptors (${cleared}):"$'\n'"${calls}"; }
+  cleared="$(PATH="${dstub}:${PATH}" LEFT=podmigrationjob.podmigration.gke.io/pmj-1 bash -c "$(declare -f k log warn descriptor_resources clear_descriptors)
+    KUBE_CONTEXT=c; CRIU_API_GROUP=criu.podmigration.gke.io; TIMEOUT=600; clear_descriptors ns1 && echo cleared" 2>/dev/null)" || true
+  rm -rf "${dstub}"
+  [[ -z "${cleared}" ]] || fail "self-test: clear_descriptors passed with a job left in the namespace"
+  local body
+  body="$(declare -f run_trial)"
+  [[ "${body}" == *"clear_descriptors \"\${ns}\" || return 1"*"delete statefulset"* ]] ||
+    fail "self-test: run_trial doesn't clear the descriptors before it recreates the StatefulSet"
+  st_ok "every trial clears the descriptors of both engines before it recreates its StatefulSet, and fails if a job is left"
   local deploys
   deploys='{"items":[{"spec":{"template":{"spec":{"containers":[{"command":["/manager"],"args":["--invariant-mode=strict","--migratable-runtime-classes","gvisor,@default","--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu"]}]}}}}]}'
   [[ "$(controller_flag invariant-mode "${deploys}")" == strict &&
@@ -1119,6 +1191,15 @@ run_self_test() {
     "${problems}" == *"doesn't register the CRIU engine"* && "${problems}" != *"doesn't migrate gvisor"* ]] ||
     fail "self-test: stock controller problems:"$'\n'"${problems}"
   st_ok "preflight requires invariant evaluation and a controller that migrates and routes CRIU pods"
+  local cpods
+  cpods='{"items":[
+    {"metadata":{"name":"ctl-old"},"status":{"phase":"Running","containerStatuses":[{"state":{"running":{"startedAt":"2026-12-07T17:29:36Z"}}}]}},
+    {"metadata":{"name":"ctl-new"},"status":{"phase":"Running","containerStatuses":[{"state":{"running":{"startedAt":"2026-12-07T17:51:10Z"}}}]}},
+    {"metadata":{"name":"ctl-done"},"status":{"phase":"Succeeded","containerStatuses":[{"state":{"terminated":{"startedAt":"2026-12-07T17:00:00Z"}}}]}}]}'
+  [[ "$(stale_controller_pods "${cpods}" 2026-12-07T17:30:14Z)" == ctl-old &&
+    -z "$(stale_controller_pods "${cpods}" 2026-12-07T17:00:00Z)" ]] ||
+    fail "self-test: stale_controller_pods: '$(stale_controller_pods "${cpods}" 2026-12-07T17:30:14Z)'"
+  st_ok "preflight refuses a controller that started before the CRIU CRDs and so polls them"
 
   # 3. Manifests.
   local y

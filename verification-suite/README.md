@@ -105,7 +105,11 @@ with `pmprofiler`:
 Each engine x scenario runs 1 warmup trial (not measured) and then N measured
 trials (default 10), each on a fresh pod: the script drains the pod's node with
 a pod selector, waits for the PodMigrationJob and the Ready replacement,
-uncordons the node, and records the app checks. Each cell has its own namespace,
+uncordons the node, and records the app checks. Each trial first deletes the
+migration descriptors the one before left in the namespace (jobs, triggers and
+snapshots of both engines): it recreates its StatefulSet under the same name,
+and a job left behind would name the new StatefulSet's pod, which the
+controller's invariant check reports (I6). Each cell has its own namespace,
 `<prefix>-<engine>-<scenario>` (for example `pm-bench-gvisor-b1`), deleted when
 the cell ends, and its own storage location, `gs://<bucket>/<namespace>[/<prefix>]`
 from `--<engine>-location gs://<bucket>[/<prefix>]`: the controller and the
@@ -128,6 +132,10 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   also routes its namespace explicitly with the
   `pod-migration.gke.io/runtime-class-engines` annotation, and each trial
   checks the job's `pod-migration.gke.io/engine`.
+- No controller pod that started before the CRIU CRDs were created: the
+  controller picks the snapshot CRDs it watches when it starts, and such a pod
+  polls the CRIU snapshots every 30 s instead, which adds up to 30 s to every
+  CRIU pause. Restart the controller after installing the CRIU engine.
 - A gVisor pool with Pod Snapshots enabled and a CRIU pool labeled
   `pod-migrate.io.node-restriction.kubernetes.io/criu-node=true` (and
   `pod-migrate.io/criu-ready=true` from the node agent), with 2+ Ready nodes

@@ -131,6 +131,7 @@ func Analyze(group string, samples []Sample) Result {
 		lastGoodSample      *Sample
 		hasPreCheckpoint    bool
 		hasPostRestore      bool
+		postRestoreRead     bool
 		migratingSamples    int
 	)
 
@@ -146,6 +147,9 @@ func Analyze(group string, samples []Sample) Result {
 		}
 		if s.Error != "" {
 			continue
+		}
+		if s.Phase == "post-restore" {
+			postRestoreRead = true
 		}
 		res.SuccessfulSamples++
 		if s.InstanceID != "" {
@@ -262,6 +266,13 @@ func Analyze(group string, samples []Sample) Result {
 	if hasPreCheckpoint && hasPostRestore && migratingSamples == 0 {
 		res.Violations = append(res.Violations,
 			"missing migrating-phase continuity samples: pre-checkpoint and post-restore phases present but 0 migrating samples recorded")
+	}
+	// Without a successful read after the restore, the trace can't show that
+	// the acknowledged writes survived: every post-restore step failed (for
+	// example, no pod was Ready).
+	if hasPostRestore && !postRestoreRead {
+		res.Violations = append(res.Violations,
+			"no successful post-restore read: every post-restore step failed")
 	}
 
 	res.FinalObservedMaxSeq = lastGoodSample.ObservedMaxSeq
@@ -429,19 +440,97 @@ func RunLiveProbe(ctx context.Context, o LiveProbeOptions) error {
 	}
 }
 
+// probeOneStep runs one write/read step. With --pod-selector it reads only a
+// pod a Service would send traffic to: Running, with its Ready condition
+// True. A fenced pod is skipped even while it runs. On GKE Pod Snapshots the
+// kubelet restarts the stopped source cold in a new sandbox after the
+// checkpoint, until the eviction deletes it (#131); the source fence keeps it
+// out of the Service, so its empty state is not a write that clients lost.
+// The pod is checked again after the step, and a step whose pod stopped being
+// Ready meanwhile (or was replaced under the same name) is recorded as an
+// error, never as a read. An explicit --pod is used as is.
 func probeOneStep(ctx context.Context, o LiveProbeOptions, nextSeq int64) Sample {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	pod := o.PodName
+	pod, uid := o.PodName, ""
 	if pod == "" && o.PodSelector != "" {
 		out, err := execKubectl(ctx, o.KubectlBin, "get", "pods", "-n", o.Namespace,
-			"-l", o.PodSelector, "--field-selector=status.phase=Running",
-			"-o", "jsonpath={.items[0].metadata.name}")
-		if err != nil || strings.TrimSpace(out) == "" {
-			return Sample{TS: now, Op: "step", Phase: o.Phase, Error: "no active Running pod"}
+			"-l", o.PodSelector, "--field-selector=status.phase=Running", "-o", "json")
+		if err == nil {
+			pod, uid = firstReadyPod([]byte(out))
 		}
-		pod = strings.TrimSpace(out)
+		if pod == "" {
+			return Sample{TS: now, Op: "step", Phase: o.Phase, Error: "no Running, Ready pod"}
+		}
 	}
+	s := probeWorkload(ctx, o, pod, now, nextSeq)
+	if uid != "" && s.Error == "" {
+		out, err := execKubectl(ctx, o.KubectlBin, "get", "pod", pod, "-n", o.Namespace, "-o", "json")
+		if err != nil {
+			return Sample{TS: now, Op: "step", Pod: pod, Phase: o.Phase, Error: "could not check the pod again after the step: " + err.Error()}
+		}
+		if !podIsReady([]byte(out), uid) {
+			return Sample{TS: now, Op: "step", Pod: pod, Phase: o.Phase, Error: "pod stopped being Ready during the step"}
+		}
+	}
+	return s
+}
 
+// probePod is the part of a pod the probe reads to tell whether a Service
+// would route to it.
+type probePod struct {
+	Metadata struct {
+		Name string `json:"name"`
+		UID  string `json:"uid"`
+	} `json:"metadata"`
+	Status struct {
+		Phase      string `json:"phase"`
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+	} `json:"status"`
+}
+
+func (p probePod) ready() bool {
+	if p.Status.Phase != "Running" {
+		return false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == "Ready" {
+			return c.Status == "True"
+		}
+	}
+	return false
+}
+
+// firstReadyPod returns the name and UID of the first Running, Ready pod in a
+// `kubectl get pods -o json` list, or empty strings when there is none.
+func firstReadyPod(list []byte) (name, uid string) {
+	var l struct {
+		Items []probePod `json:"items"`
+	}
+	if json.Unmarshal(list, &l) != nil {
+		return "", ""
+	}
+	for _, p := range l.Items {
+		if p.ready() && p.Metadata.Name != "" {
+			return p.Metadata.Name, p.Metadata.UID
+		}
+	}
+	return "", ""
+}
+
+// podIsReady reports whether a `kubectl get pod -o json` object is still the
+// pod with that UID, Running and Ready.
+func podIsReady(obj []byte, uid string) bool {
+	var p probePod
+	if json.Unmarshal(obj, &p) != nil {
+		return false
+	}
+	return p.Metadata.UID == uid && p.ready()
+}
+
+func probeWorkload(ctx context.Context, o LiveProbeOptions, pod, now string, nextSeq int64) Sample {
 	switch o.Workload {
 	case "counter":
 		script := fmt.Sprintf(`

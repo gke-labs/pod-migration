@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -140,7 +141,7 @@ func Analyze(o Options) (*Run, error) {
 	snaps := map[string]*snapState{}
 	var events []eventRec
 	var lastTS time.Time
-	gcsObjects := map[string]int64{}
+	gcsSamples := []map[string]int64{}
 	var gcsTotal, ctrlCPU, ctrlMem []timePoint
 	var maxCPU, maxMem int64
 	// perPodInvariants tracks the highest observed counter value per
@@ -189,10 +190,8 @@ func Analyze(o Options) (*Run, error) {
 			}
 			if json.Unmarshal(rec.Obj, &g) == nil {
 				gcsTotal = append(gcsTotal, timePoint{ts, float64(g.TotalBytes)})
-				for k, v := range g.Objects {
-					if v > gcsObjects[k] {
-						gcsObjects[k] = v
-					}
+				if len(g.Objects) > 0 {
+					gcsSamples = append(gcsSamples, g.Objects)
 				}
 			}
 		case rec.Type == "prommetrics":
@@ -389,7 +388,7 @@ func Analyze(o Options) (*Run, error) {
 		if o.PodPrefix != "" && !strings.HasPrefix(j.pod, o.PodPrefix) {
 			continue
 		}
-		add(reconstruct(j.name, j, pods, snaps, gcsObjects, events, lastTS, o.WedgeThreshold), false)
+		add(reconstruct(j.name, j, pods, snaps, gcsSamples, events, lastTS, o.WedgeThreshold), false)
 	}
 	run.Stats["snapReadyS"] = distribution(run.Migrations, func(m Migration) float64 { return m.SnapReadyS })
 	run.Stats["evictedS"] = distribution(run.Migrations, func(m Migration) float64 { return m.EvictedS })
@@ -408,7 +407,7 @@ func Analyze(o Options) (*Run, error) {
 }
 
 func reconstruct(name string, j *pmjState, pods map[string]map[string]*podInc,
-	snaps map[string]*snapState, gcsObjects map[string]int64,
+	snaps map[string]*snapState, gcsSamples []map[string]int64,
 	events []eventRec, lastTS time.Time, wedge time.Duration) Migration {
 
 	m := Migration{
@@ -681,11 +680,7 @@ func reconstruct(name string, j *pmjState, pods map[string]map[string]*podInc,
 		}
 	}
 	if m.SnapshotName != "" {
-		for path, size := range gcsObjects {
-			if strings.Contains(path, m.SnapshotName) && size > m.SnapshotBytes {
-				m.SnapshotBytes = size
-			}
-		}
+		m.SnapshotBytes = snapshotBytes(gcsSamples, m.SnapshotName)
 	}
 
 	if !j.completion.IsZero() {
@@ -1151,6 +1146,36 @@ func fmtTime(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// uploadPart matches the temporary objects of an upload in parts, which sit
+// next to the object they build until the upload completes: a parallel
+// composite upload's <object>_<hash>_part_<n>_<seq> (GKE Pod Snapshots), and
+// the CRIU engine's <object>.part-<nnn>.
+var uploadPart = regexp.MustCompile(`(_part_\d+_\d+|\.part-\d+)$`)
+
+// snapshotBytes returns a snapshot's archive size: the largest total, within
+// one GCS sample, of the objects in a folder named after the snapshot. Folder
+// entries are left out (a hierarchical-namespace bucket lists each folder
+// with its own total, and keeps a folder after its objects are deleted), and
+// so are upload parts, so a sample taken mid-upload doesn't count the data
+// twice and a snapshot deleted later still has its size.
+func snapshotBytes(samples []map[string]int64, name string) int64 {
+	folder := "/" + name + "/"
+	var largest int64
+	for _, objects := range samples {
+		var sum int64
+		for path, size := range objects {
+			if strings.HasSuffix(path, "/") || uploadPart.MatchString(path) || !strings.Contains(path, folder) {
+				continue
+			}
+			sum += size
+		}
+		if sum > largest {
+			largest = sum
+		}
+	}
+	return largest
 }
 
 // ParseInvariantViolationsFromPrometheus extracts per-invariant counter values
