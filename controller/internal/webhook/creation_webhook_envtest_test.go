@@ -83,17 +83,18 @@ func manifestObjects(t *testing.T, path string) []*unstructured.Unstructured {
 	return out
 }
 
-// useTestWebhookPathSecret replaces the webhook path secret placeholder in a
-// shipped webhook configuration with testWebhookPathSecret, as the install
-// guide's sed does, after checking that every webhook path ends with it.
+// useTestWebhookPathSecret replaces the mutating webhook path secret
+// placeholder in the shipped mutating webhook configuration with
+// testMutatingSecret, as patches/fill-webhook-path-secrets.sh does, after
+// checking that every webhook path ends with it.
 func useTestWebhookPathSecret(t *testing.T, cfg *admissionregistrationv1.MutatingWebhookConfiguration) {
 	t.Helper()
 	for i := range cfg.Webhooks {
 		svc := cfg.Webhooks[i].ClientConfig.Service
-		if svc == nil || svc.Path == nil || !strings.HasSuffix(*svc.Path, "/"+WebhookPathSecretPlaceholder) {
-			t.Fatalf("shipped webhook %s: path doesn't end with /%s", cfg.Webhooks[i].Name, WebhookPathSecretPlaceholder)
+		if svc == nil || svc.Path == nil || !strings.HasSuffix(*svc.Path, "/"+MutatingWebhookPathSecretPlaceholder) {
+			t.Fatalf("shipped webhook %s: path doesn't end with /%s", cfg.Webhooks[i].Name, MutatingWebhookPathSecretPlaceholder)
 		}
-		path := strings.TrimSuffix(*svc.Path, WebhookPathSecretPlaceholder) + testWebhookPathSecret
+		path := strings.TrimSuffix(*svc.Path, MutatingWebhookPathSecretPlaceholder) + testMutatingSecret
 		svc.Path = &path
 	}
 }
@@ -172,10 +173,10 @@ func TestWebhook_CreationReinvocation_Envtest(t *testing.T) {
 		t.Fatalf("ordering violation: %q must sort alphabetically before %q so mpodgate gates before restore-inject", shippedMpodgate.Name, shippedCRIU.Name)
 	}
 	// The stand-in CRIU handler below shares the test's webhook server, which
-	// serves only paths that end with the webhook path secret.
+	// serves only paths that end with a secret: here the mutating webhooks'.
 	for i := range shippedCRIU.Webhooks {
 		if svc := shippedCRIU.Webhooks[i].ClientConfig.Service; svc != nil && svc.Path != nil {
-			path := *svc.Path + "/" + testWebhookPathSecret
+			path := *svc.Path + "/" + testMutatingSecret
 			svc.Path = &path
 		}
 	}
@@ -183,8 +184,8 @@ func TestWebhook_CreationReinvocation_Envtest(t *testing.T) {
 	// 3. Construct early and late label-stamping webhooks to test both ordering paths.
 	earlyStamperPath := "/mutate-stamper-early"
 	lateStamperPath := "/mutate-stamper-late"
-	earlyStamperURLPath := earlyStamperPath + "/" + testWebhookPathSecret
-	lateStamperURLPath := lateStamperPath + "/" + testWebhookPathSecret
+	earlyStamperURLPath := earlyStamperPath + "/" + testMutatingSecret
+	lateStamperURLPath := lateStamperPath + "/" + testMutatingSecret
 	failPolicy := admissionregistrationv1.Fail
 	sideEffects := admissionregistrationv1.SideEffectClassNone
 	reinvokeNever := admissionregistrationv1.NeverReinvocationPolicy
@@ -286,11 +287,17 @@ func TestWebhook_CreationReinvocation_Envtest(t *testing.T) {
 	_ = nodev1.AddToScheme(scheme)
 
 	whOpts := &testEnv.WebhookInstallOptions
+	// The controller's webhooks, and the stand-ins and stampers, which share
+	// the mutating webhooks' secret.
+	testServerSecrets := testWebhookPathSecrets()
+	for _, path := range []string{"/psengine-restore-inject", earlyStamperPath, lateStamperPath} {
+		testServerSecrets[path] = testMutatingSecret
+	}
 	webhookServer := NewSecretPathServer(ctrlwebhook.Options{
 		Host:    whOpts.LocalServingHost,
 		Port:    whOpts.LocalServingPort,
 		CertDir: whOpts.LocalServingCertDir,
-	}, testWebhookPathSecret)
+	}, testServerSecrets)
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:        scheme,

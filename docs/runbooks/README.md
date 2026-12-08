@@ -19,7 +19,7 @@ This directory houses operational runbooks for `pod-migration-controller`. Each 
 | **`PodMigrationSnapshotStorageErrors`**        | `warning`  | `pod_migration_restore_verdicts_total{verdict=~"snapshot_deleting\|snapshot_gone\|failed"}`  | [snapshot-storage-errors.md](snapshot-storage-errors.md)           |
 | **`PodMigrationJobFailuresHigh`**              | `warning`  | `pod_migration_outcomes_total{outcome="failed"}`                                             | [snapshot-storage-errors.md](snapshot-storage-errors.md)           |
 | **`PodMigrationInvariantViolationDetected`**   | `critical` | `pod_migration_invariant_violations_total` (> 0)                                             | [invariant-violations.md](invariant-violations.md)                 |
-| **`PodMigrationWebhookRequestsRejected`**      | `warning`  | `pod_migration_webhook_rejected_requests_total` (> 0, no request served in 15m)              | [webhook-path-secret-rotation.md](webhook-path-secret-rotation.md) |
+| **`PodMigrationWebhookRequestsRejected`**      | `warning`  | `pod_migration_webhook_rejected_requests_total` (> 0, a webhook served none in 15m)          | [webhook-path-secret-rotation.md](webhook-path-secret-rotation.md) |
 
 ---
 

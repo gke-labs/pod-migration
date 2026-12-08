@@ -95,8 +95,12 @@ build: generate fmt vet ## Compile the manager binary.
 	go build -ldflags "$(LDFLAGS)" -o bin/manager cmd/main.go
 
 run: generate fmt vet manifests ## Run reconcilers against the current kubeconfig.
-	# NB: webhooks need to run in-cluster with a serving cert; `make run` is for reconciler iteration.
-	go run -ldflags "$(LDFLAGS)" ./cmd/main.go
+	# NB: webhooks need to run in-cluster with a serving cert; `make run` is for reconciler iteration,
+	# so it serves them on throwaway webhook path secrets.
+	@dir="$$(mktemp -d)"; trap 'rm -rf "$$dir"' EXIT; \
+	openssl rand -hex 32 >"$$dir/eviction" && openssl rand -hex 32 >"$$dir/mutating" && \
+	go run -ldflags "$(LDFLAGS)" ./cmd/main.go \
+		--eviction-webhook-path-secret-file="$$dir/eviction" --mutating-webhook-path-secret-file="$$dir/mutating"
 
 envtest: $(SETUP_ENVTEST) ## Download setup-envtest locally if necessary.
 $(SETUP_ENVTEST): | $(LOCALBIN)
@@ -165,12 +169,13 @@ test-invariant-gen: ## Run unit tests for tools/invariant-gen blind-spot detecto
 test-t5-guardrail: verify-invariant-governance test-pmprofiler test-invariant-gen ## Run T5 invariant evolution pipeline self-test.
 	../verification-suite/run_guardrail_t5_evolution.sh --self-test
 
-test-gpl-source-packager: ## Run release tooling self-tests (GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, image signing).
+test-gpl-source-packager: ## Run release and install tooling self-tests (GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, image signing, webhook path secrets).
 	../tools/release/package_gpl_sources_test.sh
 	../tools/release/dockerfile_notices_test.sh
 	../tools/release/verify_notices_test.sh
 	../tools/release/render_manifests_test.sh
 	../tools/release/sign_images_test.sh
+	../patches/fill-webhook-path-secrets_test.sh
 
 install: manifests ## Install CRDs into the K8s cluster and wait for them to be ready.
 	kubectl apply -f config/crd/bases/
@@ -179,20 +184,9 @@ install: manifests ## Install CRDs into the K8s cluster and wait for them to be 
 uninstall: manifests ## Uninstall CRDs from the K8s cluster.
 	kubectl delete --ignore-not-found=true -f config/crd/bases/
 
-deploy: install ## Deploy controller (Deployment + RBAC + webhooks) to the cluster, with the cluster's webhook path secret, or WEBHOOK_PATH_SECRET on a first install.
-	@data="$$(kubectl -n pod-migration-system get secret pod-migration-webhook-path --ignore-not-found -o jsonpath='{.data.secret}')" || exit 1; \
-	current="$$(printf '%s' "$$data" | base64 -d)"; \
-	secret="$${WEBHOOK_PATH_SECRET:-$$current}"; \
-	if [ -n "$$current" ] && [ "$$secret" != "$$current" ]; then \
-		echo "Error: WEBHOOK_PATH_SECRET differs from the cluster's webhook path secret. Unset it to keep the cluster's, or follow docs/runbooks/webhook-path-secret-rotation.md to change it." >&2; \
-		exit 1; \
-	fi; \
-	if ! printf '%s' "$$secret" | grep -Eq '^[a-z0-9][a-z0-9-]{30,126}[a-z0-9]$$'; then \
-		echo "Error: set WEBHOOK_PATH_SECRET to the webhook path secret, 32 to 128 lowercase letters, digits and '-', for example from 'openssl rand -hex 32' (see README.md)." >&2; \
-		exit 1; \
-	fi; \
-	echo "Applying deploy.yaml with image $(IMG)"; \
-	sed -e 's|<YOUR_CONTROLLER_IMAGE>|$(IMG)|g' -e "s|<YOUR_WEBHOOK_PATH_SECRET>|$$secret|g" deploy.yaml | kubectl apply -f -
+deploy: install ## Deploy controller (Deployment + RBAC + webhooks) to the cluster, keeping the cluster's webhook path secrets (see ../patches/fill-webhook-path-secrets.sh).
+	@echo "Applying deploy.yaml with image $(IMG)"
+	@sed 's|<YOUR_CONTROLLER_IMAGE>|$(IMG)|g' deploy.yaml | ../patches/fill-webhook-path-secrets.sh | kubectl apply -f -
 
 undeploy: ## Undeploy controller from the cluster.
 	@if kubectl get crd podmigrationjobs.podmigration.gke.io >/dev/null 2>&1; then \

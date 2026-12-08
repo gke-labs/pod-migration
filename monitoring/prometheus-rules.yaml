@@ -133,12 +133,12 @@ spec:
             runbook_url: "https://github.com/gke-labs/pod-migration/blob/main/docs/runbooks/pmj-phase-stuck.md"
 
         - alert: PodMigrationWebhookRequestsRejected
-          expr: (sum(increase(pod_migration_webhook_rejected_requests_total[15m])) > 0) and (sum(increase(controller_runtime_webhook_requests_total{job="pod-migration-controller", code="200"}[15m])) == 0)
+          expr: ((sum by (webhook, instance) (increase(pod_migration_webhook_rejected_requests_total{webhook!="unknown"}[15m])) > 0) unless on (webhook, instance) (sum by (webhook, instance) (increase(controller_runtime_webhook_requests_total{job="pod-migration-controller", code="200"}[15m])) > 0)) and on (instance) (up{job="pod-migration-controller"} == 1)
           for: 5m
           labels:
             severity: warning
             component: controller
           annotations:
-            summary: "Webhook requests fail on a path without the webhook path secret"
-            description: "In the last 15 minutes the controller answered 404 to webhook requests whose path does not end with the webhook path secret, and no webhook request succeeded. The webhook configurations most likely don't match the secret the controller started with, so webhook calls fail: gVisor Pod creation in managed namespaces is refused, and evictions go ahead without a migration (assumes Prometheus scrape job 'pod-migration-controller')."
+            summary: "Controller replica {{ $labels.instance }} rejects requests to webhook {{ $labels.webhook }} that carry another secret"
+            description: "In the last 15 minutes, controller replica {{ $labels.instance }} answered 404 to requests for webhook {{ $labels.webhook }} that carried another secret, and none of its requests to that webhook succeeded. The replica and the webhook configuration disagree on the secret: the configuration was applied with another value, or the replica started before the Secret last changed. Calls that reach the replica fail: an eviction goes ahead without a migration (/validate-v1-pod-eviction), gVisor Pod creation in managed namespaces is refused (/mutate-v1-pod-scheduling-gate), a fenced Pod's status updates are refused (/mutate-v1-pod-fence), or a migrating Job Pod's exit code isn't rewritten (/mutate-v1-pod-status) (assumes Prometheus scrape job 'pod-migration-controller')."
             runbook_url: "https://github.com/gke-labs/pod-migration/blob/main/docs/runbooks/webhook-path-secret-rotation.md"

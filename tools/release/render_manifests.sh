@@ -28,14 +28,16 @@
 # Usage:
 #   tools/release/render_manifests.sh --version <tag> [--registry <registry>] \
 #     [--digests-file <file>] [--output-dir <dir>]
-#   WEBHOOK_PATH_SECRET=<secret> tools/release/render_manifests.sh --version <tag> \
-#     --webhook-path-secret-from-env [...]
+#   EVICTION_WEBHOOK_PATH_SECRET=<secret> MUTATING_WEBHOOK_PATH_SECRET=<secret> \
+#     tools/release/render_manifests.sh --version <tag> --webhook-path-secrets-from-env [...]
 #
-# Without --webhook-path-secret-from-env, controller-install.yaml and install.yaml
-# keep the <YOUR_WEBHOOK_PATH_SECRET> placeholder, which operators replace at
-# install time; release builds must keep it. The secret is read from the
-# environment, and only when asked for, so that it stays out of process
-# listings and shell history and never reaches a release by accident.
+# Without --webhook-path-secrets-from-env, controller-install.yaml and install.yaml
+# keep the <YOUR_EVICTION_WEBHOOK_PATH_SECRET> and <YOUR_MUTATING_WEBHOOK_PATH_SECRET>
+# placeholders, which operators fill in at install time with
+# patches/fill-webhook-path-secrets.sh; release builds must keep them. The
+# secrets are read from the environment, and only when asked for, so that they
+# stay out of process listings and shell history and never reach a release by
+# accident.
 
 set -euo pipefail
 
@@ -56,7 +58,7 @@ WORKLOAD_POOL="<YOUR_WORKLOAD_POOL>"
 IDENTITY_PROVIDER="<YOUR_IDENTITY_PROVIDER>"
 WORKLOAD_POOL_SET=0
 IDENTITY_PROVIDER_SET=0
-WEBHOOK_PATH_SECRET_FROM_ENV=0
+WEBHOOK_PATH_SECRETS_FROM_ENV=0
 
 usage() {
   local code="${1:-0}"
@@ -74,10 +76,12 @@ Options:
   --workload-pool POOL          Optional GKE Workload Identity pool for CRIU agent (requires --identity-provider)
   --identity-provider PROVIDER  Optional GKE identity provider for CRIU agent (requires --workload-pool)
   --source-root DIR             Repository root containing source manifests (default: repo root)
-  --webhook-path-secret-from-env
-                                Render the WEBHOOK_PATH_SECRET environment variable (32 to 128
-                                lowercase letters, digits and '-', e.g. from 'openssl rand -hex 32')
-                                in place of <YOUR_WEBHOOK_PATH_SECRET>. Never for release builds.
+  --webhook-path-secrets-from-env
+                                Render the EVICTION_WEBHOOK_PATH_SECRET and MUTATING_WEBHOOK_PATH_SECRET
+                                environment variables (two different values, each 32 to 128 lowercase
+                                letters, digits and '-', e.g. from 'openssl rand -hex 32') in place of
+                                <YOUR_EVICTION_WEBHOOK_PATH_SECRET> and <YOUR_MUTATING_WEBHOOK_PATH_SECRET>.
+                                Never for release builds.
   -h, --help                    Show this help message
 EOF
   exit "${code}"
@@ -122,8 +126,8 @@ while [[ $# -gt 0 ]]; do
       SOURCE_ROOT="$2"
       shift 2
       ;;
-    --webhook-path-secret-from-env)
-      WEBHOOK_PATH_SECRET_FROM_ENV=1
+    --webhook-path-secrets-from-env)
+      WEBHOOK_PATH_SECRETS_FROM_ENV=1
       shift
       ;;
     -h|--help)
@@ -172,23 +176,33 @@ if [[ "${WORKLOAD_POOL_SET}" -eq 1 ]]; then
   fi
 fi
 
-# The controller only serves its webhooks at paths that end with this secret,
-# and the API server only accepts DNS-1123 path segments. Never echo it.
-WEBHOOK_PATH_SECRET_SET=0
-if [[ "${WEBHOOK_PATH_SECRET_FROM_ENV}" -eq 1 ]]; then
-  if [[ -z "${WEBHOOK_PATH_SECRET+x}" ]]; then
-    echo "ERROR: --webhook-path-secret-from-env needs the WEBHOOK_PATH_SECRET environment variable" >&2
+# The controller only serves its webhooks at paths that end with these secrets,
+# and the API server only accepts DNS-1123 path segments. Never echo them.
+WEBHOOK_PATH_SECRETS_SET=0
+if [[ "${WEBHOOK_PATH_SECRETS_FROM_ENV}" -eq 1 ]]; then
+  for var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET; do
+    if [[ -z "${!var+x}" ]]; then
+      echo "ERROR: --webhook-path-secrets-from-env needs the ${var} environment variable" >&2
+      exit 1
+    fi
+    if [[ ! "${!var}" =~ ^[a-z0-9][a-z0-9-]{30,126}[a-z0-9]$ ]]; then
+      echo "ERROR: ${var} must be 32 to 128 lowercase letters, digits and '-', starting and ending with a letter or digit (for example from 'openssl rand -hex 32')" >&2
+      exit 1
+    fi
+  done
+  if [[ "${EVICTION_WEBHOOK_PATH_SECRET}" == "${MUTATING_WEBHOOK_PATH_SECRET}" ]]; then
+    echo "ERROR: EVICTION_WEBHOOK_PATH_SECRET and MUTATING_WEBHOOK_PATH_SECRET must differ" >&2
     exit 1
   fi
-  if [[ ! "${WEBHOOK_PATH_SECRET}" =~ ^[a-z0-9][a-z0-9-]{30,126}[a-z0-9]$ ]]; then
-    echo "ERROR: WEBHOOK_PATH_SECRET must be 32 to 128 lowercase letters, digits and '-', starting and ending with a letter or digit (for example from 'openssl rand -hex 32')" >&2
-    exit 1
-  fi
-  WEBHOOK_PATH_SECRET_SET=1
-  export WEBHOOK_PATH_SECRET
-elif [[ -n "${WEBHOOK_PATH_SECRET+x}" ]]; then
-  echo "NOTE: ignoring WEBHOOK_PATH_SECRET without --webhook-path-secret-from-env; the manifests keep <YOUR_WEBHOOK_PATH_SECRET>" >&2
-  unset WEBHOOK_PATH_SECRET
+  WEBHOOK_PATH_SECRETS_SET=1
+  export EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET
+else
+  for var in EVICTION_WEBHOOK_PATH_SECRET MUTATING_WEBHOOK_PATH_SECRET; do
+    if [[ -n "${!var+x}" ]]; then
+      echo "NOTE: ignoring ${var} without --webhook-path-secrets-from-env; the manifests keep its placeholder" >&2
+      unset "${var}"
+    fi
+  done
 fi
 
 if [[ -n "${DIGESTS_FILE}" && ! -f "${DIGESTS_FILE}" ]]; then
@@ -280,7 +294,7 @@ render_yaml_bundle() {
     "<YOUR_CRIU_HOLDER_IMAGE>" "${HOLDER_REF}" \
     "${WORKLOAD_POOL}" "${IDENTITY_PROVIDER}" \
     "${WORKLOAD_POOL_SET}" \
-    "${WEBHOOK_PATH_SECRET_SET}" \
+    "${WEBHOOK_PATH_SECRETS_SET}" \
     "$@" <<'PY'
 import os
 import sys
@@ -295,7 +309,9 @@ replacements = [
 workload_pool = sys.argv[10]
 identity_provider = sys.argv[11]
 wi_set = sys.argv[12] == "1"
-webhook_path_secret = os.environ["WEBHOOK_PATH_SECRET"] if sys.argv[13] == "1" else None
+secrets_set = sys.argv[13] == "1"
+eviction_secret = os.environ["EVICTION_WEBHOOK_PATH_SECRET"] if secrets_set else None
+mutating_secret = os.environ["MUTATING_WEBHOOK_PATH_SECRET"] if secrets_set else None
 inputs = sys.argv[14:]
 
 criu_comment_old = (
@@ -320,8 +336,9 @@ for path in inputs:
     if wi_set:
         text = text.replace("<YOUR_WORKLOAD_POOL>", workload_pool)
         text = text.replace("<YOUR_IDENTITY_PROVIDER>", identity_provider)
-    if webhook_path_secret is not None:
-        text = text.replace("<YOUR_WEBHOOK_PATH_SECRET>", webhook_path_secret)
+    if secrets_set:
+        text = text.replace("<YOUR_EVICTION_WEBHOOK_PATH_SECRET>", eviction_secret)
+        text = text.replace("<YOUR_MUTATING_WEBHOOK_PATH_SECRET>", mutating_secret)
 
     stripped = text.strip("\n")
     if stripped.startswith("---\n"):
@@ -404,7 +421,7 @@ import sys
 path, allow_wi, allow_secret = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
 allowed = {"<YOUR_WORKLOAD_POOL>", "<YOUR_IDENTITY_PROVIDER>"} if allow_wi else set()
 if allow_secret:
-    allowed.add("<YOUR_WEBHOOK_PATH_SECRET>")
+    allowed.update({"<YOUR_EVICTION_WEBHOOK_PATH_SECRET>", "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>"})
 
 bad = []
 with open(path, "r", encoding="utf-8") as f:
@@ -471,7 +488,7 @@ if [[ "${WORKLOAD_POOL_SET}" -eq 0 ]]; then
   ALLOW_WI_IN_RENDERED=1
 fi
 ALLOW_SECRET_IN_RENDERED=0
-if [[ "${WEBHOOK_PATH_SECRET_SET}" -eq 0 ]]; then
+if [[ "${WEBHOOK_PATH_SECRETS_SET}" -eq 0 ]]; then
   ALLOW_SECRET_IN_RENDERED=1
 fi
 

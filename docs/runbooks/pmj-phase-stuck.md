@@ -151,6 +151,7 @@ If `PodMigrationControllerDown` is firing:
    ```bash
    kubectl rollout restart deployment pod-migration-controller -n pod-migration-system
    ```
+4. Once the controller is back, if webhook calls failed while it was down, rotate the mutating webhooks' path secret: the API server's errors for the `failurePolicy: Fail` webhooks include their full URL (see [Rotating the Webhook Path Secrets](webhook-path-secret-rotation.md)).
 
 ---
 

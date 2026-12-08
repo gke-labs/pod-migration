@@ -84,27 +84,36 @@ func TestMainExitsNonZeroOnInvalidCRIUAPIGroupFlag(t *testing.T) {
 	}
 }
 
-// TestMainExitsNonZeroWithoutAUsableWebhookPathSecret: the controller never
-// serves its webhooks without the secret path. Without --webhook-path-secret-file,
-// or with a file that still holds the install manifest's placeholder, it exits
-// at startup with an error that says what to fix.
-func TestMainExitsNonZeroWithoutAUsableWebhookPathSecret(t *testing.T) {
+// TestMainExitsNonZeroWithoutUsableWebhookPathSecrets: the controller never
+// serves its webhooks without their secret paths. Without either secret file,
+// with a file that still holds the install manifest's placeholder, or with the
+// same secret for the eviction and the mutating webhooks, it exits at startup
+// with an error that says what to fix.
+func TestMainExitsNonZeroWithoutUsableWebhookPathSecrets(t *testing.T) {
 	if os.Getenv("TEST_SUBPROCESS_MAIN") == "1" {
 		os.Args = append([]string{"manager"}, strings.Fields(os.Getenv("TEST_MAIN_ARGS"))...)
 		main()
 		return
 	}
 
-	placeholderFile := t.TempDir() + "/secret"
-	if err := os.WriteFile(placeholderFile, []byte("<YOUR_WEBHOOK_PATH_SECRET>\n"), 0o600); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		file := dir + "/" + name
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
 	}
+	eviction := write("eviction", "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f\n")
+	placeholder := write("placeholder", "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>\n")
 	for name, tc := range map[string]struct{ args, want string }{
-		"no flag":             {"", "--webhook-path-secret-file is required"},
-		"placeholder in file": {"--webhook-path-secret-file=" + placeholderFile, "still holds the <YOUR_WEBHOOK_PATH_SECRET> placeholder"},
+		"no flags":            {"", "--eviction-webhook-path-secret-file is required"},
+		"no mutating flag":    {"--eviction-webhook-path-secret-file=" + eviction, "--mutating-webhook-path-secret-file is required"},
+		"placeholder in file": {"--eviction-webhook-path-secret-file=" + eviction + " --mutating-webhook-path-secret-file=" + placeholder, "the mutating webhook path secret in " + placeholder + " still holds its placeholder"},
+		"same secret twice":   {"--eviction-webhook-path-secret-file=" + eviction + " --mutating-webhook-path-secret-file=" + eviction, "the eviction and mutating webhook path secrets are the same"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestMainExitsNonZeroWithoutAUsableWebhookPathSecret$")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMainExitsNonZeroWithoutUsableWebhookPathSecrets$")
 			cmd.Env = append(os.Environ(), "TEST_SUBPROCESS_MAIN=1", "TEST_MAIN_ARGS="+tc.args)
 			out, err := cmd.CombinedOutput()
 			var exitErr *exec.ExitError
@@ -113,6 +122,9 @@ func TestMainExitsNonZeroWithoutAUsableWebhookPathSecret(t *testing.T) {
 			}
 			if !strings.Contains(string(out), tc.want) {
 				t.Errorf("expected startup error containing %q, got: %s", tc.want, string(out))
+			}
+			if strings.Contains(string(out), "9f2c4e6a8b0d1f3e") {
+				t.Errorf("startup output holds a secret: %s", string(out))
 			}
 		})
 	}
