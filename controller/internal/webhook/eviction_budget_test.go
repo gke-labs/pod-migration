@@ -17,10 +17,12 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -29,6 +31,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
@@ -157,5 +160,107 @@ func TestEvictionGate_DryRunNeverReplacesAJob(t *testing.T) {
 	job := &pmv1alpha1.PodMigrationJob{}
 	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: expired.Name}, job); err != nil || job.UID != expired.UID {
 		t.Errorf("a dry run must not replace the job: uid=%q err=%v", job.UID, err)
+	}
+}
+
+// TestEvictionGate_ExpiredBudgetJobKeptWhenNoNewJob: a job that timed out
+// waiting for the disruption budget is deleted only when a new job replaces
+// it. An eviction that a later check lets go ahead without a migration leaves
+// it as it was.
+func TestEvictionGate_ExpiredBudgetJobKeptWhenNoNewJob(t *testing.T) {
+	expired := func() *pmv1alpha1.PodMigrationJob {
+		return budgetTestJob(pmv1alpha1.PodMigrationJobPhaseFailed,
+			metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: util.ReasonDisruptionBudgetTimeout, LastTransitionTime: metav1.Now()})
+	}
+	tests := map[string]struct {
+		objs        func() []client.Object
+		wantMessage string
+	}{
+		"pod without a parent workload on a schedulable node": {
+			objs: func() []client.Object {
+				objs := budgetTestObjects(expired())
+				objs[0].(*corev1.Pod).Spec.NodeName = "node-1"
+				return append(objs, schedulableNode("node-1"))
+			},
+			wantMessage: barePodSkipped,
+		},
+		"no policy selects the pod": {
+			objs: func() []client.Object {
+				var objs []client.Object
+				for _, o := range budgetTestObjects(expired()) {
+					if _, isPolicy := o.(*unstructured.Unstructured); !isPolicy {
+						objs = append(objs, o)
+					}
+				}
+				return objs
+			},
+			wantMessage: "skipping migration: no valid manual+stop policy found",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			resp, c, _ := handleBudgetEviction(t, tc.objs(), false)
+			if !resp.Allowed || resp.Result == nil || resp.Result.Message != tc.wantMessage {
+				t.Fatalf("expected the eviction to be allowed with %q, got allowed=%t result=%+v", tc.wantMessage, resp.Allowed, resp.Result)
+			}
+			job := &pmv1alpha1.PodMigrationJob{}
+			if err := c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: util.FormatPMJName(budgetTestPod, budgetTestUID)}, job); err != nil || job.UID != "old-job-uid" {
+				t.Errorf("the expired job must stay as it was: uid=%q err=%v", job.UID, err)
+			}
+		})
+	}
+}
+
+// TestEvictionGate_ExpiredBudgetJobDeleteFailureAnswers429: the expired job is
+// deleted with its UID as a precondition, so a fresh job that another replica
+// created under the same name in the meantime is never deleted. When the
+// delete fails, the eviction is retried: no new job, no event.
+func TestEvictionGate_ExpiredBudgetJobDeleteFailureAnswers429(t *testing.T) {
+	expired := budgetTestJob(pmv1alpha1.PodMigrationJobPhaseFailed,
+		metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: util.ReasonDisruptionBudgetTimeout, LastTransitionTime: metav1.Now()})
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+	deletes := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(budgetTestObjects(expired)...).
+		WithStatusSubresource(&pmv1alpha1.PodMigrationJob{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, isJob := obj.(*pmv1alpha1.PodMigrationJob); !isJob {
+					return cl.Delete(ctx, obj, opts...)
+				}
+				deletes++
+				do := &client.DeleteOptions{}
+				do.ApplyOptions(opts)
+				if do.Preconditions == nil || do.Preconditions.UID == nil || *do.Preconditions.UID != expired.UID {
+					t.Errorf("expired job deleted without its UID as a precondition: %+v", do.Preconditions)
+				}
+				return apierrors.NewConflict(schema.GroupResource{Group: pmv1alpha1.GroupVersion.Group, Resource: "podmigrationjobs"},
+					obj.GetName(), errors.New("the UID in the precondition doesn't match"))
+			},
+		}).Build()
+	recorder := record.NewFakeRecorder(10)
+	gate := &EvictionGate{Client: c, APIReader: c, Recorder: recorder}
+	req := admission.Request{}
+	req.Namespace = "default"
+	req.Name = budgetTestPod
+	req.SubResource = "eviction"
+
+	resp := gate.Handle(context.Background(), req)
+
+	if resp.Allowed || resp.Result == nil || resp.Result.Code != 429 || !strings.Contains(resp.Result.Message, "replacing a migration job that timed out") {
+		t.Fatalf("expected a 429 that retries the replacement, got allowed=%t result=%+v", resp.Allowed, resp.Result)
+	}
+	if deletes != 1 {
+		t.Errorf("job deletes = %d, want 1", deletes)
+	}
+	job := &pmv1alpha1.PodMigrationJob{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: expired.Name}, job); err != nil || job.UID != expired.UID {
+		t.Errorf("the expired job must stay as it was: uid=%q err=%v", job.UID, err)
+	}
+	select {
+	case ev := <-recorder.Events:
+		t.Errorf("unexpected event %q", ev)
+	default:
 	}
 }
