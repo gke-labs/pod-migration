@@ -61,6 +61,10 @@ const DefaultWebhookPathSecretReloadInterval = 5 * time.Second
 // accepting the previous secret after reloading a new secret.
 const DefaultWebhookPathSecretGracePeriod = 10 * time.Minute
 
+// MaxWebhookPathSecretGracePeriod is the maximum grace period accepted for
+// previous webhook path secrets.
+const MaxWebhookPathSecretGracePeriod = 1 * time.Hour
+
 var webhookPathSecretChars = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
 // ValidateWebhookPathSecretReload checks the reload interval and grace period durations.
@@ -73,6 +77,9 @@ func ValidateWebhookPathSecretReload(interval, gracePeriod time.Duration) error 
 	}
 	if gracePeriod < 0 {
 		return errors.New("webhook path secret grace period cannot be negative")
+	}
+	if gracePeriod > MaxWebhookPathSecretGracePeriod {
+		return fmt.Errorf("webhook path secret grace period %v out of range [0s, %v]", gracePeriod, MaxWebhookPathSecretGracePeriod)
 	}
 	return nil
 }
@@ -177,6 +184,9 @@ type SecretPathServer struct {
 	reloadInterval time.Duration
 	gracePeriod    time.Duration
 	log            logr.Logger
+
+	lastReloadErr    string
+	lastReloadErrLog time.Time
 }
 
 // NewSecretPathServer returns a SecretPathServer that serves on opts (its
@@ -198,8 +208,9 @@ func NewSecretPathServer(opts webhook.Options, secrets map[string]string) *Secre
 		}
 		s.secrets[path] = []byte(secret)
 		// Each webhook's series starts at 0, so that increase() sees the
-		// first rejected request.
+		// first rejected or previous-secret request.
 		metrics.WebhookRejectedRequestsTotal.WithLabelValues(path)
+		metrics.WebhookPreviousSecretRequestsTotal.WithLabelValues(path)
 	}
 	metrics.WebhookRejectedRequestsTotal.WithLabelValues(unknownWebhook)
 	// Both muxes are passed in: a DefaultServer only creates its own mux on
@@ -262,10 +273,11 @@ func (s *SecretPathServer) runReloader(ctx context.Context) {
 }
 
 // Reload re-reads the eviction and mutating secret files. If any secret has changed
-// and passes validation (including that eviction and mutating remain distinct),
-// it is swapped in as the active secret and the previous secret is kept valid until
-// time.Now().Add(gracePeriod). If reading or validation fails, an error is returned
-// and the current secrets remain active. Returns whether any secret changed.
+// and passes validation (including that eviction and mutating remain distinct,
+// both currently and across grace-period secrets), it is swapped in as the active
+// secret and the previous secret is kept valid until time.Now().Add(gracePeriod).
+// If reading or validation fails, an error is returned and the current secrets
+// remain active. Returns whether any secret changed.
 func (s *SecretPathServer) Reload() (bool, error) {
 	s.mu.RLock()
 	ef := s.evictionFile
@@ -280,15 +292,54 @@ func (s *SecretPathServer) Reload() (bool, error) {
 
 	newSecrets, err := LoadWebhookPathSecrets(ef, mf)
 	if err != nil {
-		log.Error(err, "failed to reload webhook path secrets from file; keeping active secrets")
+		s.logReloadError(log, err)
 		return false, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	changed := false
 	now := time.Now()
+
+	// Check that candidate secrets active after this reload never overlap
+	// between eviction and mutating webhooks (current or grace-period).
+	newEviction := []byte(newSecrets[EvictionPath])
+	newMutating := []byte(newSecrets[SchedulingGatePath])
+
+	currEviction := s.secrets[EvictionPath]
+	currMutating := s.secrets[SchedulingGatePath]
+
+	var evictionCandidates [][]byte
+	evictionCandidates = append(evictionCandidates, newEviction)
+	if subtle.ConstantTimeCompare(newEviction, currEviction) != 1 {
+		if grace > 0 && len(currEviction) > 0 {
+			evictionCandidates = append(evictionCandidates, currEviction)
+		}
+	} else if prev, ok := s.previousSecrets[EvictionPath]; ok && len(prev) > 0 && now.Before(s.previousSecretsUntil[EvictionPath]) {
+		evictionCandidates = append(evictionCandidates, prev)
+	}
+
+	var mutatingCandidates [][]byte
+	mutatingCandidates = append(mutatingCandidates, newMutating)
+	if subtle.ConstantTimeCompare(newMutating, currMutating) != 1 {
+		if grace > 0 && len(currMutating) > 0 {
+			mutatingCandidates = append(mutatingCandidates, currMutating)
+		}
+	} else if prev, ok := s.previousSecrets[SchedulingGatePath]; ok && len(prev) > 0 && now.Before(s.previousSecretsUntil[SchedulingGatePath]) {
+		mutatingCandidates = append(mutatingCandidates, prev)
+	}
+
+	for _, ec := range evictionCandidates {
+		for _, mc := range mutatingCandidates {
+			if subtle.ConstantTimeCompare(ec, mc) == 1 {
+				err := errors.New("cannot reload webhook path secrets: eviction and mutating secrets overlap with current or grace-period secrets; keeping active secrets")
+				s.recordReloadErrorLocked(log, err)
+				return false, err
+			}
+		}
+	}
+
+	changed := false
 	for path, newSec := range newSecrets {
 		newSecBytes := []byte(newSec)
 		current := s.secrets[path]
@@ -305,15 +356,32 @@ func (s *SecretPathServer) Reload() (bool, error) {
 		s.secrets[path] = newSecBytes
 	}
 
+	s.lastReloadErr = ""
 	if changed {
 		log.Info("reloaded webhook path secrets from file", "gracePeriod", grace)
 	}
 	return changed, nil
 }
 
-// ActiveSecrets returns the active secret and, if in a grace period, the previous
+func (s *SecretPathServer) logReloadError(log logr.Logger, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recordReloadErrorLocked(log, err)
+}
+
+func (s *SecretPathServer) recordReloadErrorLocked(log logr.Logger, err error) {
+	now := time.Now()
+	msg := err.Error()
+	if msg != s.lastReloadErr || now.Sub(s.lastReloadErrLog) >= time.Minute {
+		s.lastReloadErr = msg
+		s.lastReloadErrLog = now
+		log.Error(err, "failed to reload webhook path secrets from file; keeping active secrets")
+	}
+}
+
+// activeSecrets returns the active secret and, if in a grace period, the previous
 // secret and its expiration time for path. Used for testing and diagnostics.
-func (s *SecretPathServer) ActiveSecrets(path string) (current string, previous string, previousExpiresAt time.Time) {
+func (s *SecretPathServer) activeSecrets(path string) (current string, previous string, previousExpiresAt time.Time) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	current = string(s.secrets[path])
@@ -362,10 +430,15 @@ func (s *SecretPathServer) serveSecretPath(w http.ResponseWriter, r *http.Reques
 
 		if ok {
 			match := subtle.ConstantTimeCompare(candidate, secret) == 1
+			matchedPrev := false
 			if !match && len(prevSecret) > 0 && time.Now().Before(prevUntil) {
 				match = subtle.ConstantTimeCompare(candidate, prevSecret) == 1
+				matchedPrev = match
 			}
 			if match {
+				if matchedPrev {
+					metrics.WebhookPreviousSecretRequestsTotal.WithLabelValues(path).Inc()
+				}
 				plain := *r.URL
 				plain.Path, plain.RawPath = path, ""
 				r2 := r.Clone(r.Context())

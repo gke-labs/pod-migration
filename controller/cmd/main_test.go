@@ -160,6 +160,10 @@ func TestMainExitsNonZeroOnInvalidWebhookPathSecretReloadFlags(t *testing.T) {
 			baseArgs + " --webhook-path-secret-grace-period=-1m",
 			"webhook path secret grace period cannot be negative",
 		},
+		"grace period exceeding 1h cap": {
+			baseArgs + " --webhook-path-secret-grace-period=2h",
+			"out of range [0s, 1h0m0s]",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestMainExitsNonZeroOnInvalidWebhookPathSecretReloadFlags$")

@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -505,6 +506,11 @@ func TestValidateWebhookPathSecretReload(t *testing.T) {
 			gracePeriod: -1 * time.Minute,
 			wantErr:     "grace period cannot be negative",
 		},
+		"grace period exceeding 1h cap": {
+			interval:    5 * time.Second,
+			gracePeriod: MaxWebhookPathSecretGracePeriod + time.Minute,
+			wantErr:     "out of range",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := ValidateWebhookPathSecretReload(tc.interval, tc.gracePeriod)
@@ -708,26 +714,42 @@ func TestSecretPathServer_PeriodicReloader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := NewSecretPathServer(ctrlwebhook.Options{}, WebhookPathSecrets(secretA, secretM))
+	certs := &envtest.WebhookInstallOptions{LocalServingHost: "127.0.0.1"}
+	if err := certs.PrepWithoutInstalling(); err != nil {
+		t.Fatalf("preparing serving certificates: %v", err)
+	}
+	t.Cleanup(func() { _ = certs.Cleanup() })
+
+	opts := ctrlwebhook.Options{
+		Host:    certs.LocalServingHost,
+		Port:    certs.LocalServingPort,
+		CertDir: certs.LocalServingCertDir,
+	}
+	s := NewSecretPathServer(opts, WebhookPathSecrets(secretA, secretM))
 	h := &recordingHandler{}
 	s.Register(FencePath, h)
 	s.EnableReload(evictionFile, mutatingFile, 20*time.Millisecond, 10*time.Minute)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go s.runReloader(ctx)
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-stopped; err != nil {
+			t.Errorf("server.Start: %v", err)
+		}
+	})
 
 	// Update the file in the background.
 	if err := os.WriteFile(mutatingFile, []byte(secretB), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Poll until the periodic reloader updates active secrets.
+	// Poll until the periodic reloader launched by s.Start(ctx) updates active secrets.
 	deadline := time.Now().Add(2 * time.Second)
 	var activeCurrent string
 	for time.Now().Before(deadline) {
-		activeCurrent, _, _ = s.ActiveSecrets(FencePath)
+		activeCurrent, _, _ = s.activeSecrets(FencePath)
 		if activeCurrent == secretB {
 			break
 		}
@@ -742,5 +764,162 @@ func TestSecretPathServer_PeriodicReloader(t *testing.T) {
 	rec := serveThroughFront(s, FencePath+"/"+secretB)
 	if rec.Code != http.StatusOK {
 		t.Errorf("secretB: code=%d, want 200", rec.Code)
+	}
+}
+
+// TestSecretPathServer_Reload_RejectsOverlappingSecrets verifies that reloads
+// which cause eviction and mutating secrets to overlap (whether current or in
+// grace period) are rejected and keep active secrets unchanged.
+func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
+	const secretE = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
+	const secretM = "f0e1d2c3b4a5968778695a4b3c2d1e0fa1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+	const secretX = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+
+	dir := t.TempDir()
+	evictionFile := filepath.Join(dir, "eviction")
+	mutatingFile := filepath.Join(dir, "mutating")
+	if err := os.WriteFile(evictionFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewSecretPathServer(ctrlwebhook.Options{}, WebhookPathSecrets(secretE, secretM))
+	s.Register(EvictionPath, &recordingHandler{})
+	s.Register(SchedulingGatePath, &recordingHandler{})
+	s.EnableReload(evictionFile, mutatingFile, 5*time.Second, 10*time.Minute)
+
+	// Case 1: Identical secrets in both files on reload.
+	if err := os.WriteFile(evictionFile, []byte(secretX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := s.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail with identical secrets in both files")
+	}
+	if reloaded {
+		t.Error("expected reloaded=false on error")
+	}
+	// Active secrets unchanged.
+	if rec := serveThroughFront(s, EvictionPath+"/"+secretE); rec.Code != http.StatusOK {
+		t.Errorf("secretE should still work: %d", rec.Code)
+	}
+	if rec := serveThroughFront(s, SchedulingGatePath+"/"+secretM); rec.Code != http.StatusOK {
+		t.Errorf("secretM should still work: %d", rec.Code)
+	}
+
+	// Case 2: New eviction secret matches current mutating secret in grace period.
+	if err := os.WriteFile(evictionFile, []byte(secretM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail when new eviction equals current mutating in grace period")
+	}
+	if reloaded {
+		t.Error("expected reloaded=false on error")
+	}
+
+	// Case 3: Swap: new eviction is current mutating, new mutating is current eviction.
+	if err := os.WriteFile(evictionFile, []byte(secretM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail on swapped secrets (overlap across grace periods)")
+	}
+	if reloaded {
+		t.Error("expected reloaded=false on error")
+	}
+}
+
+// TestSecretPathServer_Reload_CrossWebhookIsolationAndMetrics verifies that:
+// - One webhook's previous secret is never accepted on another webhook's path.
+// - WebhookPreviousSecretRequestsTotal counts requests served using previous secrets.
+func TestSecretPathServer_Reload_CrossWebhookIsolationAndMetrics(t *testing.T) {
+	const secretE1 = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
+	const secretE2 = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+	const secretM1 = "f0e1d2c3b4a5968778695a4b3c2d1e0fa1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+	const secretM2 = "3a5c7e9b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c"
+
+	dir := t.TempDir()
+	evictionFile := filepath.Join(dir, "eviction")
+	mutatingFile := filepath.Join(dir, "mutating")
+	if err := os.WriteFile(evictionFile, []byte(secretE1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretM1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewSecretPathServer(ctrlwebhook.Options{}, WebhookPathSecrets(secretE1, secretM1))
+	s.Register(EvictionPath, &recordingHandler{})
+	s.Register(SchedulingGatePath, &recordingHandler{})
+	s.EnableReload(evictionFile, mutatingFile, 5*time.Second, 10*time.Minute)
+
+	// Rotate both secrets: E1 -> E2, M1 -> M2.
+	if err := os.WriteFile(evictionFile, []byte(secretE2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretM2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reload(); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+
+	prevEvictionBefore := testutil.ToFloat64(metrics.WebhookPreviousSecretRequestsTotal.WithLabelValues(EvictionPath))
+	prevMutatingBefore := testutil.ToFloat64(metrics.WebhookPreviousSecretRequestsTotal.WithLabelValues(SchedulingGatePath))
+
+	// EvictionPath checks:
+	// - Active secretE2: 200 (not previous)
+	if rec := serveThroughFront(s, EvictionPath+"/"+secretE2); rec.Code != http.StatusOK {
+		t.Errorf("EvictionPath with active secretE2: code=%d, want 200", rec.Code)
+	}
+	// - Previous secretE1 in grace period: 200 (counts toward WebhookPreviousSecretRequestsTotal)
+	if rec := serveThroughFront(s, EvictionPath+"/"+secretE1); rec.Code != http.StatusOK {
+		t.Errorf("EvictionPath with previous secretE1: code=%d, want 200", rec.Code)
+	}
+	// - Mutating secrets on eviction path: 404
+	if rec := serveThroughFront(s, EvictionPath+"/"+secretM1); rec.Code != http.StatusNotFound {
+		t.Errorf("EvictionPath with previous mutating secretM1: code=%d, want 404", rec.Code)
+	}
+	if rec := serveThroughFront(s, EvictionPath+"/"+secretM2); rec.Code != http.StatusNotFound {
+		t.Errorf("EvictionPath with active mutating secretM2: code=%d, want 404", rec.Code)
+	}
+
+	// SchedulingGatePath checks:
+	// - Active secretM2: 200 (not previous)
+	if rec := serveThroughFront(s, SchedulingGatePath+"/"+secretM2); rec.Code != http.StatusOK {
+		t.Errorf("SchedulingGatePath with active secretM2: code=%d, want 200", rec.Code)
+	}
+	// - Previous secretM1 in grace period: 200 (counts toward WebhookPreviousSecretRequestsTotal)
+	if rec := serveThroughFront(s, SchedulingGatePath+"/"+secretM1); rec.Code != http.StatusOK {
+		t.Errorf("SchedulingGatePath with previous secretM1: code=%d, want 200", rec.Code)
+	}
+	// - Eviction secrets on mutating path: 404
+	if rec := serveThroughFront(s, SchedulingGatePath+"/"+secretE1); rec.Code != http.StatusNotFound {
+		t.Errorf("SchedulingGatePath with previous eviction secretE1: code=%d, want 404", rec.Code)
+	}
+	if rec := serveThroughFront(s, SchedulingGatePath+"/"+secretE2); rec.Code != http.StatusNotFound {
+		t.Errorf("SchedulingGatePath with active eviction secretE2: code=%d, want 404", rec.Code)
+	}
+
+	// Verify metrics incremented only for previous secret requests:
+	if got := testutil.ToFloat64(metrics.WebhookPreviousSecretRequestsTotal.WithLabelValues(EvictionPath)) - prevEvictionBefore; got != 1 {
+		t.Errorf("expected 1 previous-secret request on EvictionPath, got %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.WebhookPreviousSecretRequestsTotal.WithLabelValues(SchedulingGatePath)) - prevMutatingBefore; got != 1 {
+		t.Errorf("expected 1 previous-secret request on SchedulingGatePath, got %v", got)
 	}
 }

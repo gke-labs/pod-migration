@@ -178,6 +178,15 @@ var (
 		Help: "Requests to the webhook server answered 404, by the webhook path they name when another secret follows it (unknown for any other path).",
 	}, []string{"webhook"})
 
+	// WebhookPreviousSecretRequestsTotal counts requests to the webhook server
+	// that were served using the previous secret during its grace period, by
+	// webhook path. Operators can watch this to confirm when callers have moved
+	// to the new secret path.
+	WebhookPreviousSecretRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pod_migration_webhook_previous_secret_requests_total",
+		Help: "Requests to the webhook server served using the previous secret during its grace period, by webhook path.",
+	}, []string{"webhook"})
+
 	// MigratableCoveredRunningPods tracks the number of running pods in a migratable
 	// namespace covered by a Ready migration policy and eligible runtime.
 	MigratableCoveredRunningPods = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -231,6 +240,7 @@ func init() {
 		RestoreVerdictsTotal,
 		SkippedMigrationsTotal,
 		WebhookRejectedRequestsTotal,
+		WebhookPreviousSecretRequestsTotal,
 		MigratableCoveredRunningPods,
 		MigratableTotalRunningPods,
 		MigratableCoverageRatio,

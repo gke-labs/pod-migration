@@ -38,8 +38,9 @@
 #
 # It never prints a secret or puts one on a command line, and writes nothing
 # to stdout unless every check passes. The output holds the secrets: keep it
-# out of version control and shared storage. After changing a secret, restart
-# the controller (see docs/runbooks/webhook-path-secret-rotation.md).
+# out of version control and shared storage. When rotating secrets on a running
+# cluster, the controller reloads them dynamically (see
+# docs/runbooks/webhook-path-secret-rotation.md).
 
 set -euo pipefail
 
@@ -59,8 +60,9 @@ cluster that doesn't have it yet.
 
 Options:
   --rotate WHICH     Give the eviction secret, the mutating secret, or both a
-                     new value. With both, the cluster isn't read. Restart the
-                     controller after applying the output.
+                     new value. With both, the cluster isn't read. Running
+                     controller replicas reload dynamically (see
+                     docs/runbooks/webhook-path-secret-rotation.md).
   --context CONTEXT  kubectl context of the cluster (default: current context);
                      apply the output with the same context
   -h, --help         Show this help message
@@ -219,5 +221,9 @@ PM_EVICTION_SECRET="${EVICTION_SECRET}" PM_MUTATING_SECRET="${MUTATING_SECRET}" 
 cat "${WORK}/out"
 echo "Webhook path secrets: eviction ${EVICTION_SOURCE}, mutating ${MUTATING_SOURCE}." >&2
 if [[ "${EVICTION_SOURCE}" != "kept the cluster's" || "${MUTATING_SOURCE}" != "kept the cluster's" ]]; then
-  echo "If the controller is already running, restart it after applying the output: kubectl -n ${NAMESPACE} rollout restart deployment/pod-migration-controller" >&2
+  if [[ "${CLUSTER_HAS_SECRET}" -eq 1 ]]; then
+    echo "Running controller replicas reload the Secret dynamically (see docs/runbooks/webhook-path-secret-rotation.md)." >&2
+  else
+    echo "If the controller is already running, restart it after applying the output: kubectl -n ${NAMESPACE} rollout restart deployment/pod-migration-controller" >&2
+  fi
 fi
