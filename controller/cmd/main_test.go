@@ -130,6 +130,52 @@ func TestMainExitsNonZeroWithoutUsableWebhookPathSecrets(t *testing.T) {
 	}
 }
 
+func TestMainExitsNonZeroOnInvalidWebhookPathSecretReloadFlags(t *testing.T) {
+	if os.Getenv("TEST_SUBPROCESS_MAIN") == "1" {
+		os.Args = append([]string{"manager"}, strings.Fields(os.Getenv("TEST_MAIN_ARGS"))...)
+		main()
+		return
+	}
+
+	evictionFile := t.TempDir() + "/eviction"
+	mutatingFile := t.TempDir() + "/mutating"
+	if err := os.WriteFile(evictionFile, []byte("9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte("1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseArgs := "--eviction-webhook-path-secret-file=" + evictionFile + " --mutating-webhook-path-secret-file=" + mutatingFile
+
+	for name, tc := range map[string]struct{ args, want string }{
+		"negative reload interval": {
+			baseArgs + " --webhook-path-secret-reload-interval=-1s",
+			"webhook path secret reload interval cannot be negative",
+		},
+		"subsecond positive reload interval": {
+			baseArgs + " --webhook-path-secret-reload-interval=500ms",
+			"webhook path secret reload interval must be at least 1s",
+		},
+		"negative grace period": {
+			baseArgs + " --webhook-path-secret-grace-period=-1m",
+			"webhook path secret grace period cannot be negative",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMainExitsNonZeroOnInvalidWebhookPathSecretReloadFlags$")
+			cmd.Env = append(os.Environ(), "TEST_SUBPROCESS_MAIN=1", "TEST_MAIN_ARGS="+tc.args)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit code 1, got err=%v output=%s", err, string(out))
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("expected startup error containing %q, got: %s", tc.want, string(out))
+			}
+		})
+	}
+}
+
 func TestMainExitsNonZeroOnBucketRootStorageWithoutNamespaces(t *testing.T) {
 	if os.Getenv("TEST_SUBPROCESS_MAIN") == "1" {
 		os.Args = []string{"manager", "--allow-bucket-root-storage=true"}

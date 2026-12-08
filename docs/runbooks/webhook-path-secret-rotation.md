@@ -7,10 +7,10 @@ The controller serves each admission webhook only at its path followed by `/<sec
 
 Each secret lives in two places, which must match:
 
-- its key (`eviction` or `mutating`) in the `pod-migration-webhook-path` Secret in `pod-migration-system`, which each controller replica reads once at startup, and
+- its key (`eviction` or `mutating`) in the `pod-migration-webhook-path` Secret in `pod-migration-system`, which each controller replica reads at startup and reloads dynamically when it changes, and
 - the paths of its webhooks, which the API server calls.
 
-Rotating a secret means changing both together and restarting the controller. Each secret can be rotated on its own.
+The controller dynamically reloads the mounted Secret (checked every 5s by default) and accepts both the active and previous secrets for a 10-minute grace period (`--webhook-path-secret-grace-period`). Rotating a secret means updating the Secret first, waiting until controller replicas reload it, and then updating the webhook configurations: no controller restart and zero failed calls. Each secret can be rotated on its own.
 
 ## Alerts Covered
 
@@ -25,9 +25,17 @@ Rotating a secret means changing both together and restarting the controller. Ea
 
 ## 2. Expected Operational Impact
 
-Each controller replica knows only the secrets it read at startup. From the moment the new paths are applied until the last old replica is gone (about one rolling restart, a minute or two with the default 2 replicas), some calls to the webhooks of a rotated secret reach a replica that doesn't know it and get a `404`:
+With dynamic secret reloading and the dual-secret grace period, rotation is completely zero-downtime:
 
-| Webhook | Secret | `failurePolicy` | Effect while it fails |
+1. The Secret is updated first (or with `patches/fill-webhook-path-secrets.sh --rotate <which>`).
+2. Controller replicas reload the new secret within seconds, while continuing to honor the previous secret for 10 minutes (`--webhook-path-secret-grace-period`).
+3. The webhook configurations are updated to point to the new secret path.
+
+Because the controller accepts both the active and previous secret during the grace period, webhook calls using the old path or the new path succeed with `200 OK`. No rollout restart is needed, evictions are not disrupted, and pod creations are not blocked.
+
+If the webhook configurations are updated before the controller replicas have reloaded the Secret, calls to un-reloaded replicas will get a `404` until the Secret is reloaded:
+
+| Webhook | Secret | `failurePolicy` | Effect if paths change before controller reloads |
 | --- | --- | --- | --- |
 | `veviction` (eviction) | eviction | `Ignore` | The eviction goes ahead without a migration (a cold eviction). |
 | `mpodgate` (gVisor Pods) | mutating | `Fail` | Creating a gVisor Pod in a managed namespace is refused. Workload controllers retry. |
@@ -35,7 +43,7 @@ Each controller replica knows only the secrets it read at startup. From the mome
 | `mpodstatus` (Job Pod status) | mutating | `Ignore` | A migrating Job Pod's exit code isn't rewritten, so it counts toward `backoffLimit`. |
 | `mpodfence` (fenced Pods) | mutating | `Fail` | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
 
-Only the webhooks of the rotated secret are affected. Applying the new paths and restarting right away keeps that window to one rollout. Either order has a window, because a replica serves only the secrets it started with.
+Only the webhooks of the rotated secret are affected. Updating the Secret first and confirming reload eliminates this window entirely.
 
 ## 3. Procedure
 
@@ -63,15 +71,27 @@ OLD_MUTATING="$(kubectl -n pod-migration-system get secret pod-migration-webhook
 
 The script gives the secret that `--rotate` names a new value from `openssl rand -hex 32`, or the exported `EVICTION_WEBHOOK_PATH_SECRET` or `MUTATING_WEBHOOK_PATH_SECRET` (unset them first), and keeps the other one. The rendered file holds both secrets: keep it out of version control and shared storage, and delete it when you're done.
 
-### Step 3: Apply and Restart Right Away
+### Step 3: Apply the New Secret and Update Webhook Configurations
+
+Update the Secret first so controller replicas can reload it:
+
+```bash
+# Update the Secret
+kubectl -n pod-migration-system patch secret pod-migration-webhook-path --type=merge \
+  -p "{\"data\":{\"secret\":\"$(echo -n "${NEW_SECRET}" | base64)\"}}"
+
+# Wait a few seconds for controller replicas to reload it
+sleep 10
+kubectl -n pod-migration-system logs -l app=pod-migration-controller -c manager --prefix --tail=20 | grep "reloaded webhook path secret"
+```
+
+Once the controller replicas have reloaded the secret, update the webhook configurations:
 
 ```bash
 kubectl apply -f controller-install.rendered.yaml   # CRIU: kubectl apply -k controller-overlay/
-kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
-kubectl -n pod-migration-system rollout status deployment/pod-migration-controller --timeout=5m
 ```
 
-`kubectl apply` updates the Secret and both webhook configurations in one go. The restart makes every replica read the new secret.
+Because each controller replica keeps accepting the previous secret for a 10-minute grace period (`--webhook-path-secret-grace-period`), all webhook calls succeed continuously during the rotation without dropped requests or controller restarts.
 
 ## 4. Verification
 
@@ -103,7 +123,7 @@ Fill in the manifest again as in Step 2, with `--rotate` naming the secret that 
 
 ## 6. Rollback
 
-Fill in the manifest with the old secrets, then apply it and restart the controller as in Step 3. The same window applies.
+Fill in the manifest with the old secrets, then apply it as in Step 3:
 
 ```bash
 (umask 077 && EVICTION_WEBHOOK_PATH_SECRET="${OLD_EVICTION}" MUTATING_WEBHOOK_PATH_SECRET="${OLD_MUTATING}" \
@@ -132,5 +152,7 @@ The `PodMigrationWebhookUnexpectedRequests` alert (`info`) fires when, for 30 mi
      -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\n"}{end}' | grep pod-migration-system
    ```
    Only `mutating-webhook-configuration` and `validating-webhook-configuration` should be listed. Remove any other, or fill it in as in Step 2.
-3. The controller doesn't record who sent a rejected request. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443. With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
-4. If whatever sends the requests may have seen a secret, rotate it as in [Procedure](#3-procedure).
+3. If they agree, the Secret changed recently: check replica logs to verify that all replicas have reloaded it (`reloaded webhook path secrets`), and ensure the webhook configurations point to the new secret paths.
+4. If they don't agree, a manifest was applied with another value or without the placeholder filled in. Re-render it with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values, and apply it as in Step 3.
+5. If they agree and every replica started after the last change, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443. With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
+6. If whatever sends the requests may have seen a secret, rotate it as in [Procedure](#3-procedure).
