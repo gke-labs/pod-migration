@@ -493,8 +493,8 @@ func TestDeployManifestMountsArchiveSigningKeys(t *testing.T) {
 		if err := k8syaml.Unmarshal([]byte(doc), &meta); err != nil {
 			t.Fatal(err)
 		}
-		if meta.Kind == "Secret" {
-			t.Errorf("deploy.yaml ships a Secret (%s): signing keys must be created per install, never shipped", meta.Metadata.Name)
+		if meta.Kind == "Secret" && meta.Metadata.Name == "pod-migrate-archive-signing-keys" {
+			t.Errorf("deploy.yaml ships the signing keys Secret (%s): signing keys must be created per install, never shipped", meta.Metadata.Name)
 		}
 		if meta.Kind == "DaemonSet" && meta.Metadata.Name == "pod-migrate-agent" {
 			agent = &appsv1.DaemonSet{}

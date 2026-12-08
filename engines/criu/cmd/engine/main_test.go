@@ -17,7 +17,11 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
+	"os"
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +39,45 @@ func TestWebhookServerOptionsServeHTTP1Only(t *testing.T) {
 	}
 	if !slices.Equal(cfg.NextProtos, []string{"http/1.1"}) {
 		t.Errorf("webhook server offers %q, want only http/1.1", cfg.NextProtos)
+	}
+}
+
+// TestMainExitsNonZeroWithoutAUsableWebhookPathSecret: the engine never serves
+// its webhook without the secret path. Without --webhook-path-secret-file, or
+// with a file that still holds the install manifest's placeholder, it exits
+// at startup with an error that says what to fix.
+func TestMainExitsNonZeroWithoutAUsableWebhookPathSecret(t *testing.T) {
+	if os.Getenv("TEST_SUBPROCESS_MAIN") == "1" {
+		os.Args = append([]string{"engine", "--holder-image=test-holder:latest"}, strings.Fields(os.Getenv("TEST_MAIN_ARGS"))...)
+		main()
+		return
+	}
+
+	placeholderFile := t.TempDir() + "/secret"
+	if err := os.WriteFile(placeholderFile, []byte("<YOUR_WEBHOOK_PATH_SECRET>\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tooShortFile := t.TempDir() + "/too-short"
+	if err := os.WriteFile(tooShortFile, []byte("short-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct{ args, want string }{
+		"no flag":             {"", "--webhook-path-secret-file is required"},
+		"placeholder in file": {"--webhook-path-secret-file=" + placeholderFile, "still holds the <YOUR_WEBHOOK_PATH_SECRET> placeholder"},
+		"too short secret":    {"--webhook-path-secret-file=" + tooShortFile, "must be 32 to 128 characters long"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMainExitsNonZeroWithoutAUsableWebhookPathSecret$")
+			cmd.Env = append(os.Environ(), "TEST_SUBPROCESS_MAIN=1", "TEST_MAIN_ARGS="+tc.args)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit code 1, got err=%v output=%s", err, string(out))
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("expected startup error containing %q, got: %s", tc.want, string(out))
+			}
+		})
 	}
 }

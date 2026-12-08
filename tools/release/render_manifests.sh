@@ -31,13 +31,13 @@
 #   EVICTION_WEBHOOK_PATH_SECRET=<secret> MUTATING_WEBHOOK_PATH_SECRET=<secret> \
 #     tools/release/render_manifests.sh --version <tag> --webhook-path-secrets-from-env [...]
 #
-# Without --webhook-path-secrets-from-env, controller-install.yaml and install.yaml
-# keep the <YOUR_EVICTION_WEBHOOK_PATH_SECRET> and <YOUR_MUTATING_WEBHOOK_PATH_SECRET>
-# placeholders, which operators fill in at install time with
-# patches/fill-webhook-path-secrets.sh; release builds must keep them. The
-# secrets are read from the environment, and only when asked for, so that they
-# stay out of process listings and shell history and never reach a release by
-# accident.
+# Without --webhook-path-secrets-from-env, controller-install.yaml, criu-engine-install.yaml
+# and install.yaml keep their <YOUR_EVICTION_WEBHOOK_PATH_SECRET>,
+# <YOUR_MUTATING_WEBHOOK_PATH_SECRET>, and <YOUR_WEBHOOK_PATH_SECRET> placeholders,
+# which operators fill in at install time with patches/fill-webhook-path-secrets.sh
+# and the CRIU install steps; release builds must keep them. The secrets are read
+# from the environment, and only when asked for, so that they stay out of process
+# listings and shell history and never reach a release by accident.
 
 set -euo pipefail
 
@@ -339,6 +339,8 @@ for path in inputs:
     if secrets_set:
         text = text.replace("<YOUR_EVICTION_WEBHOOK_PATH_SECRET>", eviction_secret)
         text = text.replace("<YOUR_MUTATING_WEBHOOK_PATH_SECRET>", mutating_secret)
+        criu_secret = os.environ.get("CRIU_WEBHOOK_PATH_SECRET", mutating_secret)
+        text = text.replace("<YOUR_WEBHOOK_PATH_SECRET>", criu_secret)
 
     stripped = text.strip("\n")
     if stripped.startswith("---\n"):
@@ -421,7 +423,7 @@ import sys
 path, allow_wi, allow_secret = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
 allowed = {"<YOUR_WORKLOAD_POOL>", "<YOUR_IDENTITY_PROVIDER>"} if allow_wi else set()
 if allow_secret:
-    allowed.update({"<YOUR_EVICTION_WEBHOOK_PATH_SECRET>", "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>"})
+    allowed.update({"<YOUR_EVICTION_WEBHOOK_PATH_SECRET>", "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>", "<YOUR_WEBHOOK_PATH_SECRET>"})
 
 bad = []
 with open(path, "r", encoding="utf-8") as f:
@@ -496,7 +498,7 @@ fi
 assert_rendered_manifest "${STAGE_DIR}/controller-install.yaml" 0 "${ALLOW_SECRET_IN_RENDERED}" \
   "image: ${CTRL_REF}"
 
-assert_rendered_manifest "${STAGE_DIR}/criu-engine-install.yaml" "${ALLOW_WI_IN_RENDERED}" 0 \
+assert_rendered_manifest "${STAGE_DIR}/criu-engine-install.yaml" "${ALLOW_WI_IN_RENDERED}" "${ALLOW_SECRET_IN_RENDERED}" \
   "image: ${ENGINE_REF}" \
   "image: ${AGENT_REF}" \
   "--holder-image=${HOLDER_REF}"

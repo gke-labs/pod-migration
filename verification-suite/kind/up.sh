@@ -142,11 +142,13 @@ EOF
 # The shipped CRIU engine, with the engine and the agent pointed at the GCS
 # emulator, and a random archive signing key.
 deploy_criu_engine() {
-  local dir=$1/criu gcs_host=$2 key
+  local dir=$1/criu gcs_host=$2 key secret
   mkdir -p "${dir}"
+  secret="$(openssl rand -hex 32)"
   sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|pm-e2e/criu-engine:e2e|g" \
     -e "s|<YOUR_CRIU_AGENT_IMAGE>|pm-e2e/criu-agent:e2e|g" \
     -e "s|<YOUR_CRIU_HOLDER_IMAGE>|pm-e2e/criu-holder:e2e|g" \
+    -e "s|<YOUR_WEBHOOK_PATH_SECRET>|${secret}|g" \
     "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" >"${dir}/deploy.yaml"
   # Strategic merge patches: they add the variable to each container's env and
   # keep whatever env the shipped manifest has.

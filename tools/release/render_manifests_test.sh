@@ -70,9 +70,9 @@ if ! grep -Fq '<YOUR_WORKLOAD_POOL>' "${TAG_OUT_1}/criu-engine-install.yaml" || 
   exit 1
 fi
 
-# Without the webhook path secrets, the controller manifests keep their
-# placeholders: the eviction one in the Secret and the eviction webhook's path,
-# the mutating one in the Secret and the 4 mutating webhooks' paths.
+# Without the webhook path secrets, the controller and CRIU manifests keep their
+# placeholders: eviction and mutating in controller-install.yaml, CRIU in
+# criu-engine-install.yaml, and all three in install.yaml.
 for f in controller-install.yaml install.yaml; do
   for placeholder_count in "<YOUR_EVICTION_WEBHOOK_PATH_SECRET>:2" "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>:5"; do
     placeholder="${placeholder_count%:*}"
@@ -83,10 +83,13 @@ for f in controller-install.yaml install.yaml; do
     fi
   done
 done
-if grep -Fq 'WEBHOOK_PATH_SECRET>' "${TAG_OUT_1}/criu-engine-install.yaml"; then
-  echo "FAIL: unexpected webhook path secret placeholder in criu-engine-install.yaml" >&2
-  exit 1
-fi
+for f in criu-engine-install.yaml install.yaml; do
+  count="$(grep -o -F '<YOUR_WEBHOOK_PATH_SECRET>' "${TAG_OUT_1}/${f}" | wc -l | tr -d ' ')"
+  if [[ "${count}" != "2" ]]; then
+    echo "FAIL: expected 2 <YOUR_WEBHOOK_PATH_SECRET> placeholders in ${f} by default, found ${count}" >&2
+    exit 1
+  fi
+done
 
 # Webhook path secrets that are merely set in the environment don't reach the
 # manifests: only --webhook-path-secrets-from-env renders them.
@@ -158,6 +161,16 @@ for expected in \
   for f in controller-install.yaml install.yaml; do
     if ! grep -Fq -- "${expected}" "${DIGEST_OUT}/${f}"; then
       echo "FAIL: ${f} missing a rendered webhook path secret in: ${expected%%/*}" >&2
+      exit 1
+    fi
+  done
+done
+for expected in \
+  "secret: \"${TEST_MUTATING_SECRET}\"" \
+  "path: /psengine-restore-inject/${TEST_MUTATING_SECRET}"; do
+  for f in criu-engine-install.yaml install.yaml; do
+    if ! grep -Fq -- "${expected}" "${DIGEST_OUT}/${f}"; then
+      echo "FAIL: ${f} missing the rendered CRIU webhook path secret in: ${expected%%/*}" >&2
       exit 1
     fi
   done

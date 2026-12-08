@@ -65,6 +65,7 @@ func main() {
 	var leaderElect bool
 	var enableWebhooks bool
 	var webhookCertDir string
+	var webhookPathSecretFile string
 	var holderImage string
 	var apiGroup string
 	var kubeAPIQPS float64
@@ -76,6 +77,7 @@ func main() {
 	flag.BoolVar(&leaderElect, "leader-elect", true, "enable leader election for the engine controller manager")
 	flag.BoolVar(&enableWebhooks, "enable-webhooks", true, "serve the /psengine-restore-inject admission webhook on :9443")
 	flag.StringVar(&webhookCertDir, "webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs", "TLS cert directory for the webhook server")
+	flag.StringVar(&webhookPathSecretFile, "webhook-path-secret-file", "", "file that holds the webhook path secret. /psengine-restore-inject is served only at its path followed by /<secret>, and any other path answers 404. Required when --enable-webhooks is true")
 	flag.StringVar(&holderImage, "holder-image", os.Getenv("HOLDER_IMAGE"), "placeholder container image injected into gated replacement pods")
 	flag.StringVar(&apiGroup, "api-group", contract.DefaultGroup, "API group of the snapshot engine CRDs this engine serves; the restore-order annotation is <group>/ps-name. The node agent's --api-group and the installed CRDs must use the same group")
 	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50, "Kubernetes API client QPS limit")
@@ -99,6 +101,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	var webhookPathSecret string
+	if enableWebhooks {
+		var err error
+		webhookPathSecret, err = psengine.LoadWebhookPathSecret(webhookPathSecretFile)
+		if err != nil {
+			log.Error(err, "unable to load the webhook path secret")
+			os.Exit(1)
+		}
+	}
+
 	mgrOpts := ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
@@ -107,7 +119,7 @@ func main() {
 		LeaderElectionID:       "psengine.pod-migrate.io",
 	}
 	if enableWebhooks {
-		mgrOpts.WebhookServer = webhook.NewServer(webhookServerOptions(webhookCertDir))
+		mgrOpts.WebhookServer = psengine.NewSecretPathServer(webhookServerOptions(webhookCertDir), webhookPathSecret)
 	}
 
 	cfg := ctrl.GetConfigOrDie()

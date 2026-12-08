@@ -83,19 +83,25 @@ func manifestObjects(t *testing.T, path string) []*unstructured.Unstructured {
 	return out
 }
 
-// useTestWebhookPathSecret replaces the mutating webhook path secret
-// placeholder in the shipped mutating webhook configuration with
-// testMutatingSecret, as patches/fill-webhook-path-secrets.sh does, after
-// checking that every webhook path ends with it.
+// useTestWebhookPathSecret replaces the webhook path secret placeholder in cfg
+// with testMutatingSecret, after checking that every webhook path ends with it.
 func useTestWebhookPathSecret(t *testing.T, cfg *admissionregistrationv1.MutatingWebhookConfiguration) {
 	t.Helper()
 	for i := range cfg.Webhooks {
 		svc := cfg.Webhooks[i].ClientConfig.Service
-		if svc == nil || svc.Path == nil || !strings.HasSuffix(*svc.Path, "/"+MutatingWebhookPathSecretPlaceholder) {
-			t.Fatalf("shipped webhook %s: path doesn't end with /%s", cfg.Webhooks[i].Name, MutatingWebhookPathSecretPlaceholder)
+		if svc == nil || svc.Path == nil {
+			t.Fatalf("shipped webhook %s: missing service path", cfg.Webhooks[i].Name)
 		}
-		path := strings.TrimSuffix(*svc.Path, MutatingWebhookPathSecretPlaceholder) + testMutatingSecret
-		svc.Path = &path
+		switch {
+		case strings.HasSuffix(*svc.Path, "/"+MutatingWebhookPathSecretPlaceholder):
+			path := strings.TrimSuffix(*svc.Path, MutatingWebhookPathSecretPlaceholder) + testMutatingSecret
+			svc.Path = &path
+		case strings.HasSuffix(*svc.Path, "/<YOUR_WEBHOOK_PATH_SECRET>"):
+			path := strings.TrimSuffix(*svc.Path, "<YOUR_WEBHOOK_PATH_SECRET>") + testMutatingSecret
+			svc.Path = &path
+		default:
+			t.Fatalf("shipped webhook %s: path doesn't end with /%s or /<YOUR_WEBHOOK_PATH_SECRET>", cfg.Webhooks[i].Name, MutatingWebhookPathSecretPlaceholder)
+		}
 	}
 }
 
@@ -166,19 +172,12 @@ func TestWebhook_CreationReinvocation_Envtest(t *testing.T) {
 	// 2. Load shipped pod-migrate-psengine-restore-inject from engines/criu/deploy/deploy.yaml.
 	shippedCRIU := &admissionregistrationv1.MutatingWebhookConfiguration{}
 	manifestObject(t, criuManifestPath(), "MutatingWebhookConfiguration", "pod-migrate-psengine-restore-inject", shippedCRIU)
+	useTestWebhookPathSecret(t, shippedCRIU)
 	if shippedCRIU.Name != "pod-migrate-psengine-restore-inject" {
 		t.Fatalf("shipped CRIU webhook configuration name = %q, want 'pod-migrate-psengine-restore-inject'", shippedCRIU.Name)
 	}
 	if shippedMpodgate.Name >= shippedCRIU.Name {
 		t.Fatalf("ordering violation: %q must sort alphabetically before %q so mpodgate gates before restore-inject", shippedMpodgate.Name, shippedCRIU.Name)
-	}
-	// The stand-in CRIU handler below shares the test's webhook server, which
-	// serves only paths that end with a secret: here the mutating webhooks'.
-	for i := range shippedCRIU.Webhooks {
-		if svc := shippedCRIU.Webhooks[i].ClientConfig.Service; svc != nil && svc.Path != nil {
-			path := *svc.Path + "/" + testMutatingSecret
-			svc.Path = &path
-		}
 	}
 
 	// 3. Construct early and late label-stamping webhooks to test both ordering paths.
