@@ -261,6 +261,8 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
    ```
    _Important_: The agent exits at startup while a Workload Identity placeholder is left in place. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
 
+   If this step created the CRIU CRDs (the cluster's first CRIU install), restart the controller as in [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c): it watches only the snapshot CRDs that existed when it started.
+
    Then, if your CRIU bucket grants the engine's service accounts by namespace and name (as an earlier `patches/setup-criu-storage.sh` did, and as the manual steps in earlier versions of `engines/criu/README.md` had you do), run the current script on it. A grant by name also matches same-named service accounts in the project's other clusters. The script grants the two service accounts by UID and removes the grants by name, so another cluster that used the same bucket loses access to it: give that cluster a bucket of its own first (see **Upgrading from grants by name** under [Storage credentials](engines/criu/README.md#storage-credentials), and **Upgrading** there if the agent still used the nodes' VM service account):
    ```bash
    CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME>
@@ -286,7 +288,7 @@ Follow these steps to deploy the Pod Migration Controller for a new installation
 | Track | Cluster (see [Prerequisites](#prerequisites)) | Snapshot storage | Controller flags (Step 3) | CRIU steps (Step 4) |
 | :--- | :--- | :--- | :--- | :--- |
 | **A: GKE Pod Snapshots (gVisor)** | GKE Standard `1.36.0-gke.2253000` or later, with `--enable-pod-snapshots` and a gVisor node pool | `patches/setup-storage.sh` (Step 2) | None (defaults) | None |
-| **B: CRIU (test clusters)** | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu` | Opt-in label, signing key, filled `criu-engine-install.yaml`, `criu-ready` check, CRIU bucket |
+| **B: CRIU (test clusters)** | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu` | Opt-in label, signing key, filled `criu-engine-install.yaml`, controller restart, CRIU bucket, `criu-ready` check |
 | **C: Both (test clusters)** | Separate gVisor and CRIU node pools; one engine per namespace | Both scripts, two buckets (Steps 2 and 4) | `--migratable-runtime-classes=gvisor,@default`<br>`--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu` | As Track B |
 
 > [!WARNING]
@@ -370,9 +372,17 @@ patches:
   patch: |-
     - {op: add, path: /spec/template/spec/containers/0/args/-, value: "--migratable-runtime-classes=@default"}
     - {op: add, path: /spec/template/spec/containers/0/args/-, value: "--runtime-class-engines=@default=criu"}
+sortOptions:
+  order: fifo
 EOF
 kubectl apply -k controller-overlay/
 kubectl rollout status deployment/pod-migration-controller -n pod-migration-system
+```
+
+Keep `sortOptions` (kubectl 1.27 or later): it applies the resources in `controller-install.yaml`'s order. Kustomize's default order puts the controller's FlowSchema before the PriorityLevelConfiguration it uses, and on GKE an admission webhook rejects a FlowSchema whose priority level doesn't exist yet. The first `kubectl apply -k` then fails after applying everything else, so the FlowSchema is easy to miss, and without it the eviction webhook's API calls can queue behind other evictions during a drain. If an earlier apply failed this way, run `kubectl apply -k controller-overlay/` again. Check that both exist:
+
+```bash
+kubectl get prioritylevelconfiguration,flowschema pod-migration-controller
 ```
 
 #### Step 4: Deploy the CRIU Engine (Tracks B and C)
@@ -409,6 +419,13 @@ sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
     criu-engine-install.yaml | kubectl apply -f -
 kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
+```
+
+**Restart the controller.** The controller picks the snapshot CRDs it watches when it starts, and it started in Step 3, before the CRIU CRDs existed: at startup it logged `PodSnapshot CRD not registered; skipping watch and falling back to polling` for `criu.podmigration.gke.io`. Until it restarts, it notices a finished CRIU checkpoint only on its 30-second recheck, which adds up to 30 seconds to the application pause of every CRIU migration, and it doesn't put back a CRIU storage object that it manages if someone deletes or edits it:
+
+```bash
+kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
+kubectl -n pod-migration-system rollout status deployment/pod-migration-controller
 ```
 
 **Configure the CRIU bucket.** The experimental CRIU engine needs a bucket of its own that grants object access to its two service accounts by UID, and to nobody else: an archive is a full memory dump. Run the script with `<CONTEXT>` set to the kubectl context of the engine's cluster (the script reads the UIDs of the engine's service accounts there), and point only `PodMigration`s of namespaces served by CRIU at this bucket (see [Storage credentials](engines/criu/README.md#storage-credentials)):
@@ -458,7 +475,7 @@ kubectl apply -f controller/config/crd/bases/
 sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>|' controller/deploy.yaml | kubectl apply -f -
 ```
 
-To add the CRIU flags, write the `sed` output to `controller-overlay/controller-install.yaml` and apply the kustomization of Step 3 instead. For the CRIU engine, build its three images and apply `engines/criu/deploy/` as described in [Building & Testing](engines/criu/README.md#building--testing) and [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster).
+To add the CRIU flags, write the `sed` output to `controller-overlay/controller-install.yaml` and apply the kustomization of Step 3 instead. For the CRIU engine, build its three images and apply `engines/criu/deploy/` as described in [Building & Testing](engines/criu/README.md#building--testing) and [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster), then restart the controller as in [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c).
 
 ---
 

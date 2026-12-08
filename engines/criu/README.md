@@ -1563,6 +1563,17 @@ CRIU_KUBE_CONTEXT="$(kubectl config current-context)" ./patches/setup-criu-stora
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
 ```
 
+If the controller started before the CRIU CRDs existed, restart it: it
+watches only the snapshot CRDs that existed when it started, and otherwise
+notices a finished CRIU checkpoint only on its 30-second recheck (see
+[Step 4](../../README.md#step-4-deploy-the-criu-engine-tracks-b-and-c) of the
+root README):
+
+```bash
+kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
+kubectl -n pod-migration-system rollout status deployment/pod-migration-controller
+```
+
 IAM can take a few minutes to apply the new grants. The engine controller
 probes the bucket when it reconciles a namespace's PodSnapshotPolicy: if a
 policy still shows `Ready=False` with reason `StorageUnwritable` once the
