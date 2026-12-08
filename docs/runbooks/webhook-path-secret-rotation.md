@@ -46,7 +46,7 @@ If the webhook configurations are updated before the controller replicas have re
 | `mpodstatus` (Job Pod status) | mutating | `Ignore`        | A migrating Job Pod's exit code isn't rewritten, so it counts toward `backoffLimit`.                                           |
 | `mpodfence` (fenced Pods)     | mutating | `Fail`          | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
 
-Only the webhooks of the rotated secret are affected. Updating the Secret first and confirming reload eliminates this window entirely.
+Only the webhooks of the rotated secret are affected. Updating the Secret first and confirming that all replicas have reloaded avoids this window, subject to the two operational limits above (applying the webhook configurations before the grace period expires, and avoiding replica restarts mid-rotation).
 
 ## 3. Procedure
 
@@ -79,6 +79,9 @@ The script gives the secret that `--rotate` names a new value from `openssl rand
 Apply the Secret first so controller replicas can reload it from the mounted volume without putting secrets on the command line:
 
 ```bash
+# Record apply timestamp in UTC ISO-8601 for log inspection:
+APPLY_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
 # Extract and apply only the Secret from the rendered manifest:
 awk 'BEGIN {RS="(^|\n)---\n"; ORS="\n---\n"} /kind: Secret/ && /name: pod-migration-webhook-path/ {print}' \
   controller-install.rendered.yaml | kubectl apply -f -
@@ -86,12 +89,26 @@ awk 'BEGIN {RS="(^|\n)---\n"; ORS="\n---\n"} /kind: Secret/ && /name: pod-migrat
 
 # Kubelet typically projects Secret volume updates within 1-2 minutes.
 # Wait until every controller replica logs the reload before updating webhook configurations:
+TIMEOUT_SECONDS=180
 for pod in $(kubectl -n pod-migration-system get pods -l app=pod-migration-controller -o jsonpath='{.items[*].metadata.name}'); do
   echo "Waiting for ${pod} to reload secrets..."
-  until kubectl -n pod-migration-system logs "${pod}" -c manager --since=5m 2>/dev/null | grep -q "reloaded webhook path secrets"; do
+  start_time="$(date +%s)"
+  while true; do
+    logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
+    if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
+      echo "${pod} reloaded."
+      break
+    fi
+    if printf '%s\n' "${logs}" | grep -q "failed to reload webhook path secrets"; then
+      echo "ERROR: ${pod} failed to reload webhook path secrets. Check replica logs: kubectl -n pod-migration-system logs ${pod} -c manager" >&2
+      exit 1
+    fi
+    if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
+      echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
+      exit 1
+    fi
     sleep 5
   done
-  echo "${pod} reloaded."
 done
 ```
 
@@ -119,17 +136,21 @@ These checks never print a secret.
    ```
    The rotated secret is new: `[ "${MUTATING}" != "${OLD_MUTATING}" ] && echo rotated` prints `rotated` (for the eviction secret, compare `EVICTION` and `OLD_EVICTION`).
 2. The API server reaches the mutating webhooks: create a Pod labeled `pod-migration.gke.io/enabled: "true"` in a managed namespace (a gVisor Pod on Tracks A and C). It's admitted, and a gVisor Pod carries the cold-start bypass annotation `podsnapshot.gke.io/ps-name: ""`; an unlabeled Pod is left alone, so it shows nothing. Delete it afterwards.
-3. On the controller's metrics endpoint, `controller_runtime_webhook_requests_total{webhook="/mutate-v1-pod-scheduling-gate"}` keeps rising, and so does `controller_runtime_webhook_requests_total{webhook="/validate-v1-pod-eviction"}` at the next eviction. `pod_migration_webhook_previous_secret_requests_total` tracks requests served using the previous secret during the grace period; once callers transition to the new paths, its increase drops to 0. `pod_migration_webhook_rejected_requests_total` stops rising once the rollout has finished. A counter that keeps rising for a webhook means a caller still uses an old path: check that both webhook configurations were applied.
+3. On the controller's metrics endpoint, `controller_runtime_webhook_requests_total{webhook="/mutate-v1-pod-scheduling-gate"}` keeps rising, and so does `controller_runtime_webhook_requests_total{webhook="/validate-v1-pod-eviction"}` at the next eviction. `pod_migration_webhook_previous_secret_requests_total` tracks requests served using the previous secret during the grace period; once callers transition to the new paths, its increase drops to 0. `pod_migration_webhook_rejected_requests_total` stops rising once all replicas have reloaded and the webhook configurations are updated. A counter that keeps rising for a webhook means a caller still uses an old path: check that both webhook configurations were applied.
 
-## 5. If the Controller Doesn't Start
+## 5. If the Controller Doesn't Start or Fails to Reload
 
-The controller exits at startup when a secret is empty, still a placeholder, or not 32 to 128 lowercase letters, digits and `-`, starting and ending with a letter or digit, or when both secrets are the same. The log names the problem and the secret but never the value. A new replica that exits doesn't replace a running one, so read the logs of every replica:
+The controller exits at startup when a secret is empty, still a placeholder, or not 32 to 128 lowercase letters, digits and `-`, starting and ending with a letter or digit, or when both secrets are the same. The log names the problem and the secret but never the value.
+
+During dynamic reloads, `Reload()` similarly refuses invalid, empty, or overlapping secrets, or candidate secrets that collide with active or grace-period secrets of the other webhook. If a reload is refused, the replica logs an error (`failed to reload webhook path secrets: ...`) and retains the existing active secrets intact. Note that because the active secrets remain candidates, a refused swap continues to be refused on every periodic reloader tick until fresh, non-overlapping values are picked or the controller is restarted.
+
+A new replica that exits doesn't replace a running one, so read the logs of every replica:
 
 ```bash
 kubectl -n pod-migration-system logs -l app=pod-migration-controller -c manager --prefix --tail=-1 | grep "webhook path secret"
 ```
 
-Fill in the manifest again as in Step 2, with `--rotate` naming the secret that the log names, apply the Secret and webhook configurations, and ensure running or crashed replicas restart with the valid secret (`kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller`). Until a replica that knows the secrets in the webhook paths is ready, the webhooks fail as in the table in section 2.
+Fill in the manifest again as in Step 2, with `--rotate` naming the secret that the log names (picking fresh values if a swap was refused), apply the Secret and webhook configurations, and ensure running or crashed replicas restart with the valid secret (`kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller`). Until a replica that knows the secrets in the webhook paths is ready, the webhooks fail as in the table in section 2.
 
 ## 6. Rollback
 
@@ -139,11 +160,28 @@ Fill in the manifest with the old secrets, then apply the Secret first, wait for
 (umask 077 && EVICTION_WEBHOOK_PATH_SECRET="${OLD_EVICTION}" MUTATING_WEBHOOK_PATH_SECRET="${OLD_MUTATING}" \
   patches/fill-webhook-path-secrets.sh --rotate both < controller-install.yaml > controller-install.rendered.yaml)
 
+APPLY_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 awk 'BEGIN {RS="(^|\n)---\n"; ORS="\n---\n"} /kind: Secret/ && /name: pod-migration-webhook-path/ {print}' \
   controller-install.rendered.yaml | kubectl apply -f -
 
+TIMEOUT_SECONDS=180
 for pod in $(kubectl -n pod-migration-system get pods -l app=pod-migration-controller -o jsonpath='{.items[*].metadata.name}'); do
-  until kubectl -n pod-migration-system logs "${pod}" -c manager --since=5m 2>/dev/null | grep -q "reloaded webhook path secrets"; do
+  echo "Waiting for ${pod} to reload secrets..."
+  start_time="$(date +%s)"
+  while true; do
+    logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
+    if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
+      echo "${pod} reloaded."
+      break
+    fi
+    if printf '%s\n' "${logs}" | grep -q "failed to reload webhook path secrets"; then
+      echo "ERROR: ${pod} failed to reload webhook path secrets. Check replica logs: kubectl -n pod-migration-system logs ${pod} -c manager" >&2
+      exit 1
+    fi
+    if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
+      echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
+      exit 1
+    fi
     sleep 5
   done
 done
@@ -155,10 +193,10 @@ kubectl apply -f controller-install.rendered.yaml
 
 `pod_migration_webhook_rejected_requests_total` counts rejected requests. A request whose path is a webhook's path followed by another secret, which is what a webhook configuration with a stale secret sends, counts under that webhook; any other path, a webhook's path without a secret included, counts as `unknown`. The `PodMigrationWebhookRequestsRejected` alert fires for a webhook on a controller replica (the `instance` label) when, over 15 minutes, the replica rejected some of that webhook's requests for carrying another secret and served none of them: the replica and the webhook configuration disagree on the secret.
 
-During a rotation, the old replicas are gone within one rollout, so it stays quiet. It can't see a controller build without the counter, such as the old replicas during the first upgrade to a release with the webhook path secrets: check that upgrade's rollout by hand.
+During a rotation, replicas reload within minutes and accept previous secrets during grace, so it stays quiet. It can't see a controller build without the counter, such as the old replicas during the first upgrade to a release with the webhook path secrets: check that upgrade's rollout by hand.
 
 1. Check that the webhook configurations and the Secret agree, as in [Verification](#4-verification) step 1.
-2. If they agree, a replica may have failed to reload the Secret (check replica logs for `failed to reload webhook path secrets`). Restart the controller deployment:
+2. If they agree, a replica may have failed to reload the Secret (check replica logs for `failed to reload webhook path secrets: ...`). A reload that was refused due to secret overlap continues to be refused on every tick until the Secret is updated with fresh values or the controller is restarted. If the Secret contains invalid or overlapping secrets, generate fresh secrets as in Step 2, apply the Secret, and wait for reload. Otherwise restart the controller deployment:
    ```bash
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
    ```

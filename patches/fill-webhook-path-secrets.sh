@@ -149,6 +149,12 @@ if ! rotating eviction || ! rotating mutating; then
       fi
     done
   fi
+else
+  # Both secrets are rotating. If the cluster is reachable and already has the
+  # Secret, running controller replicas will reload it dynamically.
+  if found="$("${KUBECTL[@]}" -n "${NAMESPACE}" get secret "${SECRET_NAME}" --ignore-not-found -o name 2>/dev/null)" && [[ -n "${found}" ]]; then
+    CLUSTER_HAS_SECRET=1
+  fi
 fi
 
 # cluster_value WHICH prints the cluster's WHICH secret.
