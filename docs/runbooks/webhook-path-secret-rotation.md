@@ -15,6 +15,7 @@ Rotating a secret means changing both together and restarting the controller. Ea
 ## Alerts Covered
 
 - **`PodMigrationWebhookRequestsRejected`**: see [If Webhook Requests Are Rejected](#7-if-webhook-requests-are-rejected).
+- **`PodMigrationWebhookUnexpectedRequests`**: see [If Unexpected Requests Reach the Webhooks](#8-if-unexpected-requests-reach-the-webhooks).
 
 ## 1. When to Use This Runbook
 
@@ -119,3 +120,17 @@ During a rotation, the old replicas are gone within one rollout, so it stays qui
 2. If they agree, the replica started before the Secret last changed, for example when a manifest was applied with a new value and only some replicas restarted since: restart the controller as in Step 3.
 3. If they don't agree, a manifest was applied with other values, or without its placeholders filled in. Fill it in again with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values. If it reports that the Secret has no valid key, pass `--rotate` with the key it names, or `both`. Apply it, and restart the controller as in Step 3.
 4. If they agree and every replica started after the last change, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443.
+
+## 8. If Unexpected Requests Reach the Webhooks
+
+The `PodMigrationWebhookUnexpectedRequests` alert (`info`) fires when, for 30 minutes, requests for a webhook that carry another secret keep getting a `404` while other calls to the same webhook succeed, or requests keep arriving on other paths (`webhook="unknown"`), a webhook's path without a secret included. A rotation's minute or two of rejected calls doesn't reach the alert.
+
+1. A controller replica may have started before the Secret last changed, while the others restarted since. `PodMigrationWebhookRequestsRejected` then names the replica in its `instance` label; in Prometheus, `sum by (instance) (increase(pod_migration_webhook_rejected_requests_total[15m]))` shows which replicas reject requests. Restart the controller as in Step 3.
+2. Otherwise something other than the API server calls the webhook port. Look for another webhook configuration that still calls the controller, with paths it no longer serves, for example from an earlier install or under another name:
+   ```bash
+   kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations \
+     -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\n"}{end}' | grep pod-migration-system
+   ```
+   Only `mutating-webhook-configuration` and `validating-webhook-configuration` should be listed. Remove any other, or fill it in as in Step 2.
+3. The controller doesn't record who sent a rejected request. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443. With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
+4. If whatever sends the requests may have seen a secret, rotate it as in [Procedure](#3-procedure).
