@@ -27,13 +27,13 @@ Rotating a secret means changing both together and restarting the controller. Ea
 
 Each controller replica knows only the secrets it read at startup. From the moment the new paths are applied until the last old replica is gone (about one rolling restart, a minute or two with the default 2 replicas), some calls to the webhooks of a rotated secret reach a replica that doesn't know it and get a `404`:
 
-| Webhook                       | Secret   | `failurePolicy` | Effect while it fails                                                                                                          |
-| ----------------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `veviction` (eviction)        | eviction | `Ignore`        | The eviction goes ahead without a migration (a cold eviction).                                                                 |
-| `mpodgate` (gVisor Pods)      | mutating | `Fail`          | Creating a gVisor Pod in a managed namespace is refused. Workload controllers retry.                                           |
-| `mpodgate-runc` (other Pods)  | mutating | `Ignore`        | The Pod is created without the scheduling gate; a replacement starts cold.                                                     |
-| `mpodstatus` (Job Pod status) | mutating | `Ignore`        | A migrating Job Pod's exit code isn't rewritten: the Job counts the Pod as succeeded and doesn't recreate it.                  |
-| `mpodfence` (fenced Pods)     | mutating | `Fail`          | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
+| Webhook | Secret | `failurePolicy` | Effect while it fails |
+| --- | --- | --- | --- |
+| `veviction` (eviction) | eviction | `Ignore` | The eviction goes ahead without a migration (a cold eviction). |
+| `mpodgate` (gVisor Pods) | mutating | `Fail` | Creating a gVisor Pod in a managed namespace is refused. Workload controllers retry. |
+| `mpodgate-runc` (other Pods) | mutating | `Ignore` | The Pod is created without the scheduling gate; a replacement starts cold. |
+| `mpodstatus` (Job Pod status) | mutating | `Ignore` | A migrating Job Pod's exit code isn't rewritten: the Job counts the Pod as succeeded and doesn't recreate it. |
+| `mpodfence` (fenced Pods) | mutating | `Fail` | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
 
 Only the webhooks of the rotated secret are affected. Applying the new paths and restarting right away keeps that window to one rollout. Either order has a window, because a replica serves only the secrets it started with.
 
@@ -119,7 +119,7 @@ During a rotation, the old replicas are gone within one rollout, so it stays qui
 1. Check that the webhook configurations and the Secret agree, as in [Verification](#4-verification) step 1.
 2. If they agree, the replica started before the Secret last changed, for example when a manifest was applied with a new value and only some replicas restarted since: restart the controller as in Step 3.
 3. If they don't agree, a manifest was applied with other values, or without its placeholders filled in. Fill it in again with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values. If it reports that the Secret has no valid key, pass `--rotate` with the key it names, or `both`. Apply it, and restart the controller as in Step 3.
-4. If they agree and every replica started after the last change, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)).
+4. If they agree and every replica started after the last change, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443.
 
 ## 8. If Unexpected Requests Reach the Webhooks
 
@@ -133,5 +133,5 @@ The `PodMigrationWebhookUnexpectedRequests` alert (`info`) fires when, for 30 mi
      -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\n"}{end}' | grep pod-migration-system
    ```
    Only `mutating-webhook-configuration` and `validating-webhook-configuration` should be listed. Remove any other, or fill it in as in Step 2.
-4. The controller doesn't record who sent a rejected request. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)). With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
+4. The controller doesn't record who sent a rejected request. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443. With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
 5. If whatever sends the requests may have seen a secret, rotate it as in [Procedure](#3-procedure).
