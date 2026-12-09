@@ -1,0 +1,40 @@
+# Optional: lets only the API server reach the controller's admission
+# webhooks on port 9443. It isn't part of the default install, and it does
+# nothing unless the cluster enforces NetworkPolicy. Read
+# docs/webhook-network-policy.md before applying it: if the API server's
+# webhook calls are blocked, evictions go ahead without a migration and gVisor
+# Pods can't be created in managed namespaces.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pod-migration-controller-ingress
+  namespace: pod-migration-system
+spec:
+  podSelector:
+    matchLabels:
+      app: pod-migration-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    # Admission webhooks. On GKE, the API server's webhook calls arrive
+    # through the Konnectivity agents in kube-system.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: konnectivity-agent
+        # Private clusters that use VPC peering: uncomment, and set the
+        # control plane range (privateClusterConfig.masterIpv4CidrBlock).
+        # - ipBlock:
+        #     cidr: <YOUR_CONTROL_PLANE_CIDR>
+      ports:
+        - protocol: TCP
+          port: 9443
+    # Metrics on port 8080, for Prometheus (monitoring/prometheus-service.yaml),
+    # from anywhere, as without this policy. Health probes on port 8081 come
+    # from the Pod's own node, which a NetworkPolicy always allows.
+    - ports:
+        - protocol: TCP
+          port: 8080
