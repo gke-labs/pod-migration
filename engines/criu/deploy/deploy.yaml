@@ -218,9 +218,9 @@ subjects:
 ---
 # The webhook path secret. /psengine-restore-inject is served only at its path
 # followed by /<secret>, so a caller that can reach the webhook port can't call
-# the webhook without it. Replace the placeholder, here and in the webhook
-# path, with one value from `openssl rand -hex 32` before applying (see
-# README.md, "Deploy the CRIU Engine").
+# the webhook without it. Fill in the placeholder, here and in the webhook path,
+# with patches/fill-webhook-path-secrets.sh before applying (see README.md,
+# "Deploy the CRIU Engine").
 apiVersion: v1
 kind: Secret
 metadata:

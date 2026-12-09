@@ -85,7 +85,7 @@ func ValidateWebhookPathSecret(secret string) error {
 	case secret == "":
 		return errors.New("is empty")
 	case strings.Contains(secret, "<YOUR_"):
-		return fmt.Errorf("still holds the %s placeholder: generate a secret with `openssl rand -hex 32` and put it in the install manifest", WebhookPathSecretPlaceholder)
+		return fmt.Errorf("still holds the %s placeholder: fill in the install manifest with patches/fill-webhook-path-secrets.sh (see the install guide)", WebhookPathSecretPlaceholder)
 	case len(secret) < minWebhookPathSecretLen || len(secret) > maxWebhookPathSecretLen:
 		return fmt.Errorf("must be %d to %d characters long", minWebhookPathSecretLen, maxWebhookPathSecretLen)
 	case !webhookPathSecretChars.MatchString(secret):

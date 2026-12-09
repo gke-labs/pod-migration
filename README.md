@@ -262,6 +262,7 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
    sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
        -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
        criu-engine-install.yaml | patches/fill-webhook-path-secrets.sh | kubectl apply -f -
+   kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
    kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
    ```
 

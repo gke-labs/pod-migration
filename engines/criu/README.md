@@ -1562,6 +1562,7 @@ sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|${ENGINE_IMG}|g" \
     engines/criu/deploy/deploy.yaml | patches/fill-webhook-path-secrets.sh | kubectl apply -f -
 # The cluster you just applied deploy.yaml to:
 CRIU_KUBE_CONTEXT="$(kubectl config current-context)" ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME> <REGION>
+kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
 ```
 
