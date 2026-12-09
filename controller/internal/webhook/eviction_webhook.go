@@ -804,6 +804,9 @@ func hasInfeasibleUpsize(pod *corev1.Pod) bool {
 	return hasGrowth
 }
 
+// EvictionPath is the path of the eviction webhook on the webhook server.
+const EvictionPath = "/validate-v1-pod-eviction"
+
 // SetupEvictionWebhookWithManager registers the webhook on the manager.
 // runtimeClasses selects which pods are migrated; nil means gVisor only.
 // engines provides the snapshot engine for each pod; nil means GKE Pod
@@ -815,7 +818,7 @@ func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, 
 	}
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
-		"/validate-v1-pod-eviction",
+		EvictionPath,
 		newEvictionWebhook(&EvictionGate{
 			Client:                  mgr.GetClient(),
 			APIReader:               apiReader,

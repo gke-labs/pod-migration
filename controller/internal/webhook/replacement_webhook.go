@@ -645,11 +645,15 @@ func newPodGateInjector(cl client.Client, apiReader client.Reader, shortenReadin
 	}
 }
 
+// SchedulingGatePath is the path of the scheduling gate webhook (mpodgate and
+// mpodgate-runc) on the webhook server.
+const SchedulingGatePath = "/mutate-v1-pod-scheduling-gate"
+
 // SetupReplacementWebhookWithManager registers the mutating webhook on the manager.
 func SetupReplacementWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, shortenReadinessDelay bool, engines ...*engine.Registry) error {
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
-		"/mutate-v1-pod-scheduling-gate",
+		SchedulingGatePath,
 		&admission.Webhook{
 			Handler: newPodGateInjector(mgr.GetClient(), apiReader, shortenReadinessDelay, dec, engines...),
 		},
