@@ -25,9 +25,8 @@ spec:
           podSelector:
             matchLabels:
               k8s-app: konnectivity-agent
-        # VPC peering clusters whose API server still connects directly:
-        # uncomment, and set the control plane range
-        # (privateClusterConfig.masterIpv4CidrBlock).
+        # Private clusters that use VPC peering: uncomment, and set the
+        # control plane range (privateClusterConfig.masterIpv4CidrBlock).
         # - ipBlock:
         #     cidr: <YOUR_CONTROL_PLANE_CIDR>
       ports:

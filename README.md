@@ -467,7 +467,7 @@ kubectl apply -f patches/gke-pod-snapshot-admission-webhook.yaml
 
 #### Step 7: Restrict the Webhook Port (Optional)
 
-Where your cluster enforces NetworkPolicy, `patches/webhook-network-policy.yaml` lets only the API server reach the controller's webhook port (9443) and leaves the metrics port open. Read [Restricting the webhook port](docs/webhook-network-policy.md) first: on GKE, the API server's webhook calls arrive through the Konnectivity agents in `kube-system`, private clusters with VPC peering may need the control plane range added, and a policy that blocks the API server turns migrations into cold evictions and refuses gVisor Pods in managed namespaces. Check the webhooks right after applying it, as that page describes.
+Where your cluster enforces NetworkPolicy, `patches/webhook-network-policy.yaml` lets only the API server reach the controller's webhook port (9443), apart from the cases listed in [Restricting the webhook port](docs/webhook-network-policy.md#6-what-it-doesnt-cover), and leaves the metrics port open. Read that page first: on GKE, the API server's webhook calls arrive through the Konnectivity agents in `kube-system`, private clusters with VPC peering need the control plane range added too, and a policy that blocks the API server turns migrations into cold evictions and refuses gVisor Pods in managed namespaces. After applying it, restart the controller and check the webhooks, as that page describes.
 
 ```bash
 kubectl apply -f patches/webhook-network-policy.yaml

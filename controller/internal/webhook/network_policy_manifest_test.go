@@ -45,16 +45,20 @@ func monitoringServicePath() string {
 	return filepath.Join("..", "..", "..", "monitoring", "prometheus-service.yaml")
 }
 
-// The ipBlock that the policy ships commented out, for VPC peering clusters
-// whose API server connects directly, as the docs tell operators to uncomment it.
+// The ipBlock that the policy ships commented out, for private clusters that
+// use VPC peering, as the docs tell operators to uncomment it.
 const (
 	commentedControlPlaneRange   = "        # - ipBlock:\n        #     cidr: <YOUR_CONTROL_PLANE_CIDR>\n"
 	uncommentedControlPlaneRange = "        - ipBlock:\n            cidr: <YOUR_CONTROL_PLANE_CIDR>\n"
 )
 
-// shippedWebhookNetworkPolicy decodes the optional NetworkPolicy as shipped.
+// shippedWebhookNetworkPolicy decodes the optional NetworkPolicy as shipped,
+// the only object in its file.
 func shippedWebhookNetworkPolicy(t *testing.T) *networkingv1.NetworkPolicy {
 	t.Helper()
+	if objects := manifestObjects(t, webhookNetworkPolicyPath()); len(objects) != 1 {
+		t.Fatalf("%s holds %d objects, want only the NetworkPolicy", webhookNetworkPolicyPath(), len(objects))
+	}
 	np := &networkingv1.NetworkPolicy{}
 	manifestObject(t, webhookNetworkPolicyPath(), "NetworkPolicy", webhookNetworkPolicyName, np)
 	return np
@@ -126,6 +130,9 @@ func TestWebhookNetworkPolicy_MatchesTheControllerManifest(t *testing.T) {
 	}
 	if len(np.Spec.PolicyTypes) != 1 || np.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
 		t.Errorf("NetworkPolicy policyTypes = %v, want only Ingress, so the controller's own connections aren't affected", np.Spec.PolicyTypes)
+	}
+	if len(np.Spec.Egress) != 0 {
+		t.Errorf("NetworkPolicy has %d egress rules, want none: it only restricts ingress", len(np.Spec.Egress))
 	}
 	if len(np.Spec.Ingress) != 2 {
 		t.Errorf("NetworkPolicy has %d ingress rules, want 2 (webhooks, metrics)", len(np.Spec.Ingress))
