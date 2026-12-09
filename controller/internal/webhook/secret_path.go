@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -187,6 +188,7 @@ type SecretPathServer struct {
 
 	lastReloadErr    string
 	lastReloadErrLog time.Time
+	reloaderActive   atomic.Int32
 }
 
 // NewSecretPathServer returns a SecretPathServer that serves on opts (its
@@ -255,11 +257,14 @@ func (s *SecretPathServer) Start(ctx context.Context) error {
 	reloadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	started := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		close(started)
 		s.runReloader(reloadCtx)
 	}()
+	<-started
 
 	err := s.Server.Start(ctx)
 	cancel()
@@ -267,7 +272,16 @@ func (s *SecretPathServer) Start(ctx context.Context) error {
 	return err
 }
 
+// isReloaderActive reports whether the periodic reloader loop is currently running.
+// Used in tests to verify that Start waits for clean reloader shutdown.
+func (s *SecretPathServer) isReloaderActive() bool {
+	return s.reloaderActive.Load() > 0
+}
+
 func (s *SecretPathServer) runReloader(ctx context.Context) {
+	s.reloaderActive.Add(1)
+	defer s.reloaderActive.Add(-1)
+
 	s.mu.RLock()
 	interval := s.reloadInterval
 	s.mu.RUnlock()

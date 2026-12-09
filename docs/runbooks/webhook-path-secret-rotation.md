@@ -111,6 +111,11 @@ awk '
     echo "Waiting for ${pod} to reload secrets..."
     start_time="$(date +%s)"
     while true; do
+      pod_start="$(kubectl -n pod-migration-system get pod "${pod}" -o jsonpath='{.status.startTime}' 2>/dev/null)" || true
+      if [ -n "${pod_start}" ] && [ "${pod_start}" \> "${APPLY_TIME}" ]; then
+        echo "${pod} started after APPLY_TIME (loaded new secret at startup)."
+        break
+      fi
       logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
       if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
         echo "${pod} reloaded."
@@ -121,7 +126,7 @@ awk '
         exit 1
       fi
       if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
-        echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
+        echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets (if this pod restarted after ${APPLY_TIME}, check that it loaded the new secret at startup)" >&2
         exit 1
       fi
       sleep 5
@@ -202,6 +207,11 @@ awk '
     echo "Waiting for ${pod} to reload secrets..."
     start_time="$(date +%s)"
     while true; do
+      pod_start="$(kubectl -n pod-migration-system get pod "${pod}" -o jsonpath='{.status.startTime}' 2>/dev/null)" || true
+      if [ -n "${pod_start}" ] && [ "${pod_start}" \> "${APPLY_TIME}" ]; then
+        echo "${pod} started after APPLY_TIME (loaded new secret at startup)."
+        break
+      fi
       logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
       if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
         echo "${pod} reloaded."
@@ -212,7 +222,7 @@ awk '
         exit 1
       fi
       if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
-        echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
+        echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets (if this pod restarted after ${APPLY_TIME}, check that it loaded the new secret at startup)" >&2
         exit 1
       fi
       sleep 5

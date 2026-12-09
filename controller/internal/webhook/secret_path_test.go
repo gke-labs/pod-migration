@@ -768,6 +768,48 @@ func TestSecretPathServer_PeriodicReloader(t *testing.T) {
 	}
 }
 
+// TestSecretPathServer_StartShutdown verifies that Start cleanly cancels the reloader
+// context and waits for the reloader goroutine to finish on shutdown.
+func TestSecretPathServer_StartShutdown(t *testing.T) {
+	const secretA = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
+	const secretM = "f0e1d2c3b4a5968778695a4b3c2d1e0fa1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+
+	dir := t.TempDir()
+	ef := filepath.Join(dir, "eviction")
+	mf := filepath.Join(dir, "mutating")
+	if err := os.WriteFile(ef, []byte(secretA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mf, []byte(secretM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := ctrlwebhook.Options{
+		Port:    -1,
+		CertDir: filepath.Join(dir, "nonexistent-certs"),
+	}
+	s := NewSecretPathServer(opts, WebhookPathSecrets(secretA, secretM))
+	s.EnableReload(ef, mf, 10*time.Millisecond, 10*time.Minute)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Start(context.Background())
+	}()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected early start error from invalid port/certdir, got nil")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Start hung after early server failure; reloadCtx was not canceled")
+	}
+
+	if s.isReloaderActive() {
+		t.Fatal("reloader is still active after Start returned; <-done was skipped")
+	}
+}
+
 type testMsgSink struct {
 	logr.LogSink
 	infos  []string
