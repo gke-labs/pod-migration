@@ -639,6 +639,9 @@ func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 	return nil
 }
 
+// EvictionPath is the path of the eviction webhook on the webhook server.
+const EvictionPath = "/validate-v1-pod-eviction"
+
 // SetupEvictionWebhookWithManager registers the webhook on the manager.
 // runtimeClasses selects which pods are migrated; nil means gVisor only.
 // engines provides the snapshot engine for each pod; nil means GKE Pod
@@ -646,7 +649,7 @@ func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, defaultTimeout time.Duration, runtimeClasses *eligibility.RuntimeClassPolicy, engines *engine.Registry) error {
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
-		"/validate-v1-pod-eviction",
+		EvictionPath,
 		newEvictionWebhook(&EvictionGate{
 			Client:                  mgr.GetClient(),
 			APIReader:               apiReader,
