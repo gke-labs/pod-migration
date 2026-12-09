@@ -28,3 +28,5 @@ We will acknowledge receipt of your report within 48 hours and coordinate triage
 ## Security & Isolation Model
 
 For detailed documentation on the CRIU engine's security posture, threat model, node agent privileges, and restore path isolation, see [Threat Model and Security Guidance for the CRIU Engine](docs/threat-model-criu.md).
+
+To let only the API server reach the controller's admission webhooks, see [Restricting the Webhook Port with a NetworkPolicy](docs/webhook-network-policy.md).

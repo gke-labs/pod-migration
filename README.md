@@ -105,6 +105,7 @@ Notes:
 - [Snapshot engine contract](docs/design/engine-contract.md): what the controller requires from a snapshot engine (GKE Pod Snapshots today; CRIU and upstream pod checkpoint/restore next).
 - [Safety invariants](docs/invariants.md): the invariants the controller can check after each reconcile (off by default; see `--invariant-mode`).
 - [Threat model & security guidance (CRIU engine)](docs/threat-model-criu.md): threat model, node agent privileges, restore path authorization, containerd posture, GCS storage guidance, and [known limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha).
+- [Restricting the webhook port](docs/webhook-network-policy.md): an optional NetworkPolicy that lets only the API server reach the controller's admission webhooks, where the cluster enforces NetworkPolicy.
 - [Security policy](SECURITY.md): vulnerability reporting and disclosure guidelines.
 
 ---
@@ -462,6 +463,14 @@ To reject incompatible workloads (e.g. BEAM/fsnotify) at admission time:
 
 ```bash
 kubectl apply -f patches/gke-pod-snapshot-admission-webhook.yaml
+```
+
+#### Step 7: Restrict the Webhook Port (Optional)
+
+Where your cluster enforces NetworkPolicy, `patches/webhook-network-policy.yaml` lets only the API server reach the controller's webhook port (9443) and leaves the metrics port open. Read [Restricting the webhook port](docs/webhook-network-policy.md) first: on GKE, the API server's webhook calls arrive through the Konnectivity agents in `kube-system`, private clusters with VPC peering may need the control plane range added, and a policy that blocks the API server turns migrations into cold evictions and refuses gVisor Pods in managed namespaces. Check the webhooks right after applying it, as that page describes.
+
+```bash
+kubectl apply -f patches/webhook-network-policy.yaml
 ```
 
 ### Build from Source

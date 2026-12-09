@@ -83,6 +83,7 @@ If `pod_migration_budget_checks_total{result="budget_exhausted"}` is rising, the
    ```bash
    kubectl describe pod <source-pod> -n <namespace>
    ```
+3. A source labeled `pod-migration.gke.io/fenced=true` can't finish deleting while the API server can't reach the fence webhook: check that the controller is up and, if you applied the webhook NetworkPolicy, see [If Webhook Calls Are Blocked](../webhook-network-policy.md#5-if-webhook-calls-are-blocked).
 
 #### D. If Phase == `Restoring` (Replacement Not Ready)
 
