@@ -116,12 +116,14 @@ apply_with_retry() {
 # runtimeClassName (runc) with CRIU, and no other class, so the controller
 # doesn't manage GKE Pod Snapshots objects that kind has no CRDs for; strict
 # invariants; and keep each PodSnapshot 10m after its job, for the test to
-# read. The image is loaded into kind, so it must not be pulled.
+# read. The image is loaded into kind, so it must not be pulled. The webhook
+# path secrets are filled in as the install guide does: new ones on a new
+# cluster.
 deploy_controller() {
   local dir=$1/controller
   mkdir -p "${dir}"
-  sed "s|<YOUR_CONTROLLER_IMAGE>|pm-e2e/controller:e2e|g" \
-    "${REPO_ROOT}/controller/deploy.yaml" >"${dir}/deploy.yaml"
+  sed "s|<YOUR_CONTROLLER_IMAGE>|pm-e2e/controller:e2e|g" "${REPO_ROOT}/controller/deploy.yaml" |
+    "${REPO_ROOT}/patches/fill-webhook-path-secrets.sh" >"${dir}/deploy.yaml"
   cat >"${dir}/kustomization.yaml" <<'EOF'
 resources: [deploy.yaml]
 patches:

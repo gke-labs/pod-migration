@@ -245,7 +245,11 @@ fi
 	kubectlScript := `#!/usr/bin/env bash
 export PATH="` + dir + `:${PATH}"
 if [[ "$1" == "get" && "$2" == "pods" ]]; then
-  printf "test-pod-0"
+  printf '{"items":[{"metadata":{"name":"test-pod-0","uid":"u0"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "pod" ]]; then
+  printf '{"metadata":{"name":"test-pod-0","uid":"u0"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}'
   exit 0
 fi
 if [[ "$1" == "exec" ]]; then

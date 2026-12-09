@@ -246,6 +246,24 @@ spec:
     name: selfsigned-issuer
   secretName: webhook-server-cert
 ---
+# The webhook path secrets. Each webhook below is served only at its path
+# followed by /<secret>, so a caller that can reach the webhook port can't call
+# the webhooks without it. The eviction webhook, the only one that creates
+# objects, has a secret of its own; the mutating webhooks share the other.
+# Fill in both placeholders, here and in the webhook paths, with
+# patches/fill-webhook-path-secrets.sh before applying (see README.md, "Deploy
+# the Pod Migration Controller").
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pod-migration-webhook-path
+  namespace: pod-migration-system
+type: Opaque
+stringData:
+  # Quoted so that YAML always reads the values as strings.
+  eviction: "<YOUR_EVICTION_WEBHOOK_PATH_SECRET>"
+  mutating: "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -289,6 +307,8 @@ spec:
             - --client-go-qps=500
             - --client-go-burst=1000
             - --max-concurrent-reconciles=50
+            - --eviction-webhook-path-secret-file=/etc/pod-migration/webhook-path/eviction
+            - --mutating-webhook-path-secret-file=/etc/pod-migration/webhook-path/mutating
           ports:
             - containerPort: 9443
               name: webhook-server
@@ -309,6 +329,9 @@ spec:
             - mountPath: /tmp/k8s-webhook-server/serving-certs
               name: cert
               readOnly: true
+            - mountPath: /etc/pod-migration/webhook-path
+              name: webhook-path
+              readOnly: true
           resources:
             requests:
               cpu: 200m
@@ -321,6 +344,10 @@ spec:
           secret:
             defaultMode: 420
             secretName: webhook-server-cert
+        - name: webhook-path
+          secret:
+            defaultMode: 420
+            secretName: pod-migration-webhook-path
 ---
 apiVersion: v1
 kind: Service
@@ -351,7 +378,7 @@ webhooks:
       service:
         namespace: pod-migration-system
         name: webhook-service
-        path: /validate-v1-pod-eviction
+        path: /validate-v1-pod-eviction/<YOUR_EVICTION_WEBHOOK_PATH_SECRET>
         port: 443
     namespaceSelector:
       matchLabels:
@@ -395,7 +422,7 @@ webhooks:
       service:
         namespace: pod-migration-system
         name: webhook-service
-        path: /mutate-v1-pod-scheduling-gate
+        path: /mutate-v1-pod-scheduling-gate/<YOUR_MUTATING_WEBHOOK_PATH_SECRET>
         port: 443
     namespaceSelector:
       matchLabels:
@@ -432,7 +459,7 @@ webhooks:
       service:
         namespace: pod-migration-system
         name: webhook-service
-        path: /mutate-v1-pod-scheduling-gate
+        path: /mutate-v1-pod-scheduling-gate/<YOUR_MUTATING_WEBHOOK_PATH_SECRET>
         port: 443
     namespaceSelector:
       matchLabels:
@@ -459,7 +486,7 @@ webhooks:
       service:
         namespace: pod-migration-system
         name: webhook-service
-        path: /mutate-v1-pod-status
+        path: /mutate-v1-pod-status/<YOUR_MUTATING_WEBHOOK_PATH_SECRET>
         port: 443
     objectSelector:
       matchLabels:
@@ -496,7 +523,7 @@ webhooks:
       service:
         namespace: pod-migration-system
         name: webhook-service
-        path: /mutate-v1-pod-fence
+        path: /mutate-v1-pod-fence/<YOUR_MUTATING_WEBHOOK_PATH_SECRET>
         port: 443
     objectSelector:
       matchLabels:
@@ -774,6 +801,9 @@ spec:
 # webhook, and the webhook's own API calls queue behind them until the webhook
 # times out and fails open. A dedicated, non-lendable level keeps those calls
 # moving. (GKE rejects user FlowSchemas that reference workload-high.)
+# Keep the PriorityLevelConfiguration before the FlowSchema: GKE rejects a
+# FlowSchema whose priority level doesn't exist yet, and the README's Track B/C
+# kustomization applies the resources in this order (sortOptions: fifo).
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: PriorityLevelConfiguration
 metadata:

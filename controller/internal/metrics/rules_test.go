@@ -76,6 +76,7 @@ func initSampleMetrics() {
 	MigratableTotalRunningPods.WithLabelValues("default")
 	MigratableCoverageRatio.WithLabelValues("default")
 	ApplicationDowntimeSeconds.WithLabelValues("gke_pod_snapshots", "warm")
+	WebhookRejectedRequestsTotal.WithLabelValues("unknown")
 }
 
 func TestPrometheusRulesIntegrity(t *testing.T) {
@@ -134,6 +135,12 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 	knownExternalMetrics := map[string]map[string]bool{
 		"up": {
 			"job": true,
+		},
+		// controller-runtime's webhook metrics, served by the controller.
+		"controller_runtime_webhook_requests_total": {
+			"job":     true,
+			"code":    true,
+			"webhook": true,
 		},
 		"kube_pod_status_reason": {
 			"reason":    true,

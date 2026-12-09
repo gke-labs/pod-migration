@@ -6,19 +6,21 @@ This directory houses operational runbooks for `pod-migration-controller`. Each 
 
 ## 1. Alerting Catalog & Runbook Matrix
 
-| Alert Name                                     | Severity   | Primary Metric / Trigger                                                                     | Runbook Link                                               |
-| ---------------------------------------------- | ---------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| **`PodMigrationPhaseDurationElevated`**        | `warning`  | `pod_migration_phase_duration_seconds` (P95 > 300s on completion)                            | [pmj-phase-stuck.md](pmj-phase-stuck.md)                   |
-| **`PodMigrationJobTimeoutsHigh`**              | `warning`  | `pod_migration_outcomes_total{outcome=~"timeout\|budget_timeout"}`                           | [pmj-phase-stuck.md](pmj-phase-stuck.md)                   |
-| **`PodMigrationBudgetExhaustedHigh`**          | `warning`  | `pod_migration_budget_checks_total{result="budget_exhausted"}`                               | [pmj-phase-stuck.md](pmj-phase-stuck.md)                   |
-| **`PodMigrationControllerDown`**               | `critical` | `up{job="pod-migration-controller"} == 0`                                                    | [pmj-phase-stuck.md](pmj-phase-stuck.md)                   |
-| **`PodMigrationSchedulingGateWedged`**         | `warning`  | `kube_pod_status_reason{reason="SchedulingGated"}` (> 10m)                                   | [orphaned-scheduling-gate.md](orphaned-scheduling-gate.md) |
-| **`PodMigrationHighColdFallbackRatio`**        | `warning`  | `pod_migration_outcomes_total{outcome=~"fallback\|succeeded_without_restore\|restore_lost"}` | [high-cold-fallback-ratio.md](high-cold-fallback-ratio.md) |
-| **`PodMigrationRestoreCrashFallbackDetected`** | `warning`  | `pod_migration_restore_crash_fallback_total` (> 0)                                           | [high-cold-fallback-ratio.md](high-cold-fallback-ratio.md) |
-| **`PodMigrationRestoreCrashSignatureDrift`**   | `info`     | `pod_migration_restore_crash_unmatched_total` (> 0)                                          | [high-cold-fallback-ratio.md](high-cold-fallback-ratio.md) |
-| **`PodMigrationSnapshotStorageErrors`**        | `warning`  | `pod_migration_restore_verdicts_total{verdict=~"snapshot_deleting\|snapshot_gone\|failed"}`  | [snapshot-storage-errors.md](snapshot-storage-errors.md)   |
-| **`PodMigrationJobFailuresHigh`**              | `warning`  | `pod_migration_outcomes_total{outcome="failed"}`                                             | [snapshot-storage-errors.md](snapshot-storage-errors.md)   |
-| **`PodMigrationInvariantViolationDetected`**   | `critical` | `pod_migration_invariant_violations_total` (> 0)                                             | [invariant-violations.md](invariant-violations.md)         |
+| Alert Name                                     | Severity   | Primary Metric / Trigger                                                                     | Runbook Link                                                       |
+| ---------------------------------------------- | ---------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| **`PodMigrationPhaseDurationElevated`**        | `warning`  | `pod_migration_phase_duration_seconds` (P95 > 300s on completion)                            | [pmj-phase-stuck.md](pmj-phase-stuck.md)                           |
+| **`PodMigrationJobTimeoutsHigh`**              | `warning`  | `pod_migration_outcomes_total{outcome=~"timeout\|budget_timeout"}`                           | [pmj-phase-stuck.md](pmj-phase-stuck.md)                           |
+| **`PodMigrationBudgetExhaustedHigh`**          | `warning`  | `pod_migration_budget_checks_total{result="budget_exhausted"}`                               | [pmj-phase-stuck.md](pmj-phase-stuck.md)                           |
+| **`PodMigrationControllerDown`**               | `critical` | `up{job="pod-migration-controller"} == 0`                                                    | [pmj-phase-stuck.md](pmj-phase-stuck.md)                           |
+| **`PodMigrationSchedulingGateWedged`**         | `warning`  | `kube_pod_status_reason{reason="SchedulingGated"}` (> 10m)                                   | [orphaned-scheduling-gate.md](orphaned-scheduling-gate.md)         |
+| **`PodMigrationHighColdFallbackRatio`**        | `warning`  | `pod_migration_outcomes_total{outcome=~"fallback\|succeeded_without_restore\|restore_lost"}` | [high-cold-fallback-ratio.md](high-cold-fallback-ratio.md)         |
+| **`PodMigrationRestoreCrashFallbackDetected`** | `warning`  | `pod_migration_restore_crash_fallback_total` (> 0)                                           | [high-cold-fallback-ratio.md](high-cold-fallback-ratio.md)         |
+| **`PodMigrationRestoreCrashSignatureDrift`**   | `info`     | `pod_migration_restore_crash_unmatched_total` (> 0)                                          | [high-cold-fallback-ratio.md](high-cold-fallback-ratio.md)         |
+| **`PodMigrationSnapshotStorageErrors`**        | `warning`  | `pod_migration_restore_verdicts_total{verdict=~"snapshot_deleting\|snapshot_gone\|failed"}`  | [snapshot-storage-errors.md](snapshot-storage-errors.md)           |
+| **`PodMigrationJobFailuresHigh`**              | `warning`  | `pod_migration_outcomes_total{outcome="failed"}`                                             | [snapshot-storage-errors.md](snapshot-storage-errors.md)           |
+| **`PodMigrationInvariantViolationDetected`**   | `critical` | `pod_migration_invariant_violations_total` (> 0)                                             | [invariant-violations.md](invariant-violations.md)                 |
+| **`PodMigrationWebhookRequestsRejected`**      | `warning`  | `pod_migration_webhook_rejected_requests_total` (> 0, a webhook served none in 15m)          | [webhook-path-secret-rotation.md](webhook-path-secret-rotation.md) |
+| **`PodMigrationWebhookUnexpectedRequests`**    | `info`     | `pod_migration_webhook_rejected_requests_total` (> 0 for 30m while served, or `unknown`)     | [webhook-path-secret-rotation.md](webhook-path-secret-rotation.md) |
 
 ---
 

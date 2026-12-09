@@ -26,6 +26,8 @@ The controller is implemented as a custom Operator consisting of the following c
 
 ### 1. Webhooks
 
+The controller serves each webhook below only at its path followed by `/<secret>`, and answers `404` to any other path. The secrets are generated at install time (see [Step 3](#step-3-deploy-the-pod-migration-controller)): the eviction webhook, the only one that creates objects, has one of its own, and the mutating webhooks share the other.
+
 - **Eviction Interception Webhook (`/validate-v1-pod-eviction`)**: Handled by `EvictionGate`. Intercepts Pod eviction API calls in namespaces labeled `pod-migration.gke.io/managed: "true"`. If the Pod is opted-in (`pod-migration.gke.io/enabled: "true"`), it denies the eviction request with `429 (Too Many Requests)` to block immediate destruction, and spawns a `PodMigrationJob` (PMJ) CR to orchestrate the migration flow. A Pod without a resolved parent workload (a bare Pod with no `controller: true` owner reference, or an orphaned Pod whose controller is missing, UID-mismatched, invalid, or no longer selects it) has nothing to recreate it, so the webhook migrates it only when its node is cordoned or the cluster autoscaler is draining it (`ToBeDeletedByClusterAutoscaler` taint); on any other node, it allows the eviction without a migration (`pod_migration_skipped_total{reason="bare_pod_not_draining"}`). When eviction is requested by a Vertical Pod Autoscaler updater (callers configured via `--vpa-updater-callers`, default `system:serviceaccount:kube-system:vpa-updater,system:serviceaccount:vpa:vpa-updater,system:vpa-updater`), the webhook skips live migration and allows the eviction cold immediately (`metrics.RecordMigrationSkipped("vpa_resize_eviction", ...)`), emitting a `MigrationSkippedVPAResize` warning event on the Pod so the workload can restart cold with its newly recommended container sizes (#332). GKE managed VPA authenticates as user `system:vpa-updater`. Additional updater identities can be specified via `--vpa-updater-callers`. A replacement Pod that its own migration is still restoring isn't migrated again until that migration concludes: if its new node is also being drained (or for a non-drain eviction), the webhook answers `429` so the evictor retries once restore concludes (#162); if it is a same-name replacement (`StatefulSet`) already off the cordoned origin node and onto an uncordoned node, the webhook answers `404 (Not Found)` so `kubectl drain` on the origin node sees the original Pod is gone and exits cleanly without re-migrating the replacement.
 - **Replacement Webhook (`/mutate-v1-pod-scheduling-gate`)**: Handled by `PodGateInjector`. Intercepts Pod creation requests. For replacement pods matched to an active `PodMigrationJob`, it injects the `gke.io/pod-migration-gate` scheduling gate (and scrubs untrusted `<group>/ps-name` restore annotations across registered engines) to hold the pod in a pending state until checkpoint readiness and volume detachment complete, preventing replica collisions; by default (`--shorten-restored-readiness-delay=true`), it also sets `readinessProbe.initialDelaySeconds` to `0` on the replacement's containers and restartable sidecar init containers unless the pod sets `pod-migration.gke.io/preserve-readiness-delay: "true"`, leaving liveness and startup probes untouched (#141). On warm replacement pods matched to a job in `Evicting` or `Restoring` with origin container resources recorded at fence time, it preserves those container resource allocations across warm moves against VPA admission recommendations (#332). On scale-up pods, it stamps per-engine cold-start bypasses (each gVisor scale-up may evaluate the webhook up to four times across reinvocations). The webhook is split across two entries matching namespaces labeled `pod-migration.gke.io/managed: "true"` with `reinvocationPolicy: IfNeeded` (#303):
   - `mpodgate.podmigration.gke.io` (gVisor `runtimeClassName: gvisor`, `failurePolicy: Fail`): guarantees that gVisor scale-ups receive the cold-start bypass annotation (`podsnapshot.gke.io/ps-name: ""`) at creation (#151). The cost of `failurePolicy: Fail` is that during a controller outage, ALL gVisor pod creations in managed namespaces are blocked.
@@ -245,10 +247,12 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
           --from-literal=k1="$(openssl rand -base64 48)"
    ```
 5. **Apply Controller Manifests (CRDs + Controller)**:
-   Apply the release's `controller-install.yaml`, which bundles the controller CRDs, deployment, RBAC, and webhook manifests. If running the CRIU engine, apply it through the kustomization with your CRIU flags (see [Step 3](#step-3-deploy-the-pod-migration-controller)): applying `controller-install.yaml` on its own drops them, and CRIU Pods are then evicted without a migration.
+   Apply the release's `controller-install.yaml`, which bundles the controller CRDs, deployment, RBAC, and webhook manifests. If running the CRIU engine, apply it through the kustomization with your CRIU flags (see [Step 3](#step-3-deploy-the-pod-migration-controller)): applying `controller-install.yaml` on its own drops them, and CRIU Pods are then evicted without a migration. Fill in the webhook path secrets with `patches/fill-webhook-path-secrets.sh` (see [Step 3](#step-3-deploy-the-pod-migration-controller)): it keeps the ones in the cluster if an earlier release installed them, and generates them otherwise.
    ```bash
-   kubectl apply -f controller-install.yaml   # CRIU, instead: cp controller-install.yaml controller-overlay/ && kubectl apply -k controller-overlay/
+   patches/fill-webhook-path-secrets.sh < controller-install.yaml | kubectl apply -f -
+   # CRIU, instead: write the output to controller-overlay/controller-install.yaml (under umask 077), then kubectl apply -k controller-overlay/
    ```
+   _Note_: The first upgrade to a release with the webhook path secrets moves every webhook to its new path. Until the rollout finishes, a replica of the previous build still serves the old paths, so for a minute or two some webhook calls get a `404`: an eviction goes ahead without a migration, gVisor Pod creation in managed namespaces is refused, and a fenced Pod's status updates wait. Upgrade while nothing is being drained and no migration is in flight (step 1).
    _Note_: Webhook configuration names (`mutating-webhook-configuration` and `validating-webhook-configuration`) are preserved in place, so nothing needs deleting and `kubectl apply` cleanly updates them without orphaned configurations. (During a rolling upgrade, a `reinvocationPolicy: IfNeeded` config can briefly reach an older controller replica before rollout completes; this is transient).
 6. **Apply Engine Manifests and Storage Grants (CRIU)**:
    If running the CRIU engine, apply the release's `criu-engine-install.yaml` (which bundles the CRIU CRDs, engine, and agent) with your Workload Identity values (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)), so that the engine, the agent and the holder all come from the same release. If the agent used the nodes' service account for its bucket before, first move the engine to a bucket of its own (see **Upgrading** under [Storage credentials](engines/criu/README.md#storage-credentials)). Drain CRIU nodes only after the agent rollout finishes: a migration whose checkpoint and restore run on agents of different versions can start cold (see **Upgrading** under [Archive signing](engines/criu/README.md#archive-signing)).
@@ -261,6 +265,8 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
    kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
    ```
    _Important_: The agent exits at startup while a Workload Identity placeholder is left in place. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
+
+   If this step created the CRIU CRDs (the cluster's first CRIU install), restart the controller as in [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c): it watches only the snapshot CRDs that existed when it started.
 
    Then, if your CRIU bucket grants the engine's service accounts by namespace and name (as an earlier `patches/setup-criu-storage.sh` did, and as the manual steps in earlier versions of `engines/criu/README.md` had you do), run the current script on it. A grant by name also matches same-named service accounts in the project's other clusters. The script grants the two service accounts by UID and removes the grants by name, so another cluster that used the same bucket loses access to it: give that cluster a bucket of its own first (see **Upgrading from grants by name** under [Storage credentials](engines/criu/README.md#storage-credentials), and **Upgrading** there if the agent still used the nodes' VM service account):
    ```bash
@@ -287,7 +293,7 @@ Follow these steps to deploy the Pod Migration Controller for a new installation
 | Track | Cluster (see [Prerequisites](#prerequisites)) | Snapshot storage | Controller flags (Step 3) | CRIU steps (Step 4) |
 | :--- | :--- | :--- | :--- | :--- |
 | **A: GKE Pod Snapshots (gVisor)** | GKE Standard `1.36.0-gke.2253000` or later, with `--enable-pod-snapshots` and a gVisor node pool | `patches/setup-storage.sh` (Step 2) | None (defaults) | None |
-| **B: CRIU (test clusters)** | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu` | Opt-in label, signing key, filled `criu-engine-install.yaml`, `criu-ready` check, CRIU bucket |
+| **B: CRIU (test clusters)** | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu` | Opt-in label, signing key, filled `criu-engine-install.yaml`, controller restart, CRIU bucket, `criu-ready` check |
 | **C: Both (test clusters)** | Separate gVisor and CRIU node pools; one engine per namespace | Both scripts, two buckets (Steps 2 and 4) | `--migratable-runtime-classes=gvisor,@default`<br>`--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu` | As Track B |
 
 > [!WARNING]
@@ -352,10 +358,12 @@ _This script performs the following:_
 
 The controller manager orchestrates the migration lifecycle and hosts the admission webhooks. `controller-install.yaml` includes both the controller CRDs and the controller Deployment, RBAC, and webhook configurations.
 
+**Webhook path secrets.** The controller serves each admission webhook only at its path followed by `/<secret>` and answers `404` to any other path, so a Pod that can reach the webhook port can't call the webhooks. There are two secrets: one for the eviction webhook, the only one that creates objects, and one shared by the mutating webhooks. Each sits in a key (`eviction`, `mutating`) of the `pod-migration-webhook-path` Secret, which the controller reads at startup through `--eviction-webhook-path-secret-file` and `--mutating-webhook-path-secret-file`, and in the webhook paths, which `controller-install.yaml` marks with `<YOUR_EVICTION_WEBHOOK_PATH_SECRET>` and `<YOUR_MUTATING_WEBHOOK_PATH_SECRET>`. Fill them in with `patches/fill-webhook-path-secrets.sh` from the checkout of Step 1: it generates both on a new cluster, keeps the cluster's when it has them (a new value without a controller restart would make every call to that webhook fail), and never puts a secret on a command line. Only cluster administrators can read the secrets by default, but when the API server can't reach the controller, the error of a `failurePolicy: Fail` webhook includes its full URL and goes back to the caller and into Events such as `FailedCreate`: rotate the mutating webhooks' secret after such an outage. The eviction webhook fails open, so its URL stays out of those errors. The API server's own log still records the URL of every failed call, the eviction webhook's included: where people other than cluster administrators can read control plane logs, rotate both. Where your cluster enforces NetworkPolicy, also allow only the control plane to reach the controller's webhook port, 9443. To change a secret, see [Rotating the webhook path secrets](docs/runbooks/webhook-path-secret-rotation.md).
+
 **Track A** uses the controller's default flags:
 
 ```bash
-kubectl apply -f controller-install.yaml
+patches/fill-webhook-path-secrets.sh < controller-install.yaml | kubectl apply -f -
 kubectl rollout status deployment/pod-migration-controller -n pod-migration-system
 ```
 
@@ -363,7 +371,7 @@ kubectl rollout status deployment/pod-migration-controller -n pod-migration-syst
 
 ```bash
 mkdir -p controller-overlay
-cp controller-install.yaml controller-overlay/
+(umask 077 && patches/fill-webhook-path-secrets.sh < controller-install.yaml > controller-overlay/controller-install.yaml)
 cat > controller-overlay/kustomization.yaml <<'EOF'
 resources: [controller-install.yaml]
 patches:
@@ -371,9 +379,19 @@ patches:
   patch: |-
     - {op: add, path: /spec/template/spec/containers/0/args/-, value: "--migratable-runtime-classes=@default"}
     - {op: add, path: /spec/template/spec/containers/0/args/-, value: "--runtime-class-engines=@default=criu"}
+sortOptions:
+  order: fifo
 EOF
 kubectl apply -k controller-overlay/
 kubectl rollout status deployment/pod-migration-controller -n pod-migration-system
+```
+
+`controller-overlay/controller-install.yaml` now holds the secrets, readable only by you: keep it out of version control and shared storage.
+
+Keep `sortOptions` (kubectl 1.27 or later): it applies the resources in `controller-install.yaml`'s order. Kustomize's default order puts the controller's FlowSchema before the PriorityLevelConfiguration it uses, and on GKE an admission webhook rejects a FlowSchema whose priority level doesn't exist yet. The first `kubectl apply -k` then fails after applying everything else, so the FlowSchema is easy to miss, and without it the eviction webhook's API calls can queue behind other evictions during a drain. If an earlier apply failed this way, run `kubectl apply -k controller-overlay/` again. Check that both exist:
+
+```bash
+kubectl get prioritylevelconfiguration,flowschema pod-migration-controller
 ```
 
 #### Step 4: Deploy the CRIU Engine (Tracks B and C)
@@ -410,6 +428,13 @@ sed -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
     criu-engine-install.yaml | kubectl apply -f -
 kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
+```
+
+**Restart the controller.** The controller picks the snapshot CRDs it watches when it starts, and it started in Step 3, before the CRIU CRDs existed: at startup it logged `PodSnapshot CRD not registered; skipping watch and falling back to polling` for `criu.podmigration.gke.io`. Until it restarts, it notices a finished CRIU checkpoint only on its 30-second recheck, which adds up to 30 seconds to the application pause of every CRIU migration, and it doesn't put back a CRIU storage object that it manages if someone deletes or edits it:
+
+```bash
+kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
+kubectl -n pod-migration-system rollout status deployment/pod-migration-controller
 ```
 
 **Configure the CRIU bucket.** The experimental CRIU engine needs a bucket of its own that grants object access to its two service accounts by UID, and to nobody else: an archive is a full memory dump. Run the script with `<CONTEXT>` set to the kubectl context of the engine's cluster (the script reads the UIDs of the engine's service accounts there), and point only `PodMigration`s of namespaces served by CRIU at this bucket (see [Storage credentials](engines/criu/README.md#storage-credentials)):
@@ -450,16 +475,17 @@ kubectl apply -f patches/gke-pod-snapshot-admission-webhook.yaml
 
 ### Build from Source
 
-To run a build of `main` instead of a release, build and push the images yourself, and apply the source manifests from your checkout in place of the release assets, replacing their `<YOUR_*_IMAGE>` placeholders. For the controller (Step 3):
+To run a build of `main` instead of a release, build and push the images yourself, and apply the source manifests from your checkout in place of the release assets, replacing their `<YOUR_*_IMAGE>` placeholders. Fill in the controller's webhook path secrets with `patches/fill-webhook-path-secrets.sh` (see Step 3), which keeps the cluster's. For the controller (Step 3; `make -C controller deploy IMG=...` does the same):
 
 ```bash
 make -C controller docker-build IMG=<YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>
 docker push <YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>
 kubectl apply -f controller/config/crd/bases/
-sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>|' controller/deploy.yaml | kubectl apply -f -
+sed 's|<YOUR_CONTROLLER_IMAGE>|<YOUR_REGISTRY>/pod-migration-controller:<YOUR_TAG>|' controller/deploy.yaml |
+  patches/fill-webhook-path-secrets.sh | kubectl apply -f -
 ```
 
-To add the CRIU flags, write the `sed` output to `controller-overlay/controller-install.yaml` and apply the kustomization of Step 3 instead. For the CRIU engine, build its three images and apply `engines/criu/deploy/` as described in [Building & Testing](engines/criu/README.md#building--testing) and [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster).
+To add the CRIU flags, write the output of `patches/fill-webhook-path-secrets.sh` to `controller-overlay/controller-install.yaml` and apply the kustomization of Step 3 instead. For the CRIU engine, build its three images and apply `engines/criu/deploy/` as described in [Building & Testing](engines/criu/README.md#building--testing) and [Installing on a Test Cluster](engines/criu/README.md#installing-on-a-test-cluster), then restart the controller as in [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c).
 
 ---
 
@@ -777,7 +803,7 @@ When running workloads under the Kubernetes **Vertical Pod Autoscaler (VPA)** al
              minAllowed:
                memory: 512Mi # Reserve headroom for checkpoint memory dumps
      ```
-   - **Alternative**: Configure VPA `controlledValues: RequestsOnly` in `updatePolicy`, allowing VPA to adjust container requests for cluster scheduling and bin-packing while leaving memory and CPU limits fixed to the provisioned container spec.
+   - **Alternative**: Configure VPA `controlledValues: RequestsOnly` in `resourcePolicy.containerPolicies[]` (next to `minAllowed`), allowing VPA to adjust container requests for cluster scheduling and bin-packing while leaving memory and CPU limits fixed to the provisioned container spec.
 
 ### Step 2: Trigger Migration via Eviction
 
@@ -1026,6 +1052,7 @@ The controller registers Prometheus metrics on the standard controller-runtime m
 | `pod_migration_source_fenced_seconds`           | Histogram | `outcome` (`migrated`, `unfenced`)                                                                                                                                        | Time a source spent fenced: until the migration moved on to restoring, or until a failed migration returned it to service.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `pod_migration_application_downtime_seconds`    | Histogram | `engine`, `outcome` (`RestoreVerified`, `RestoreInferred`, `ColdStart`)                                                                                                   | Application pause duration (traffic stopped on source until replacement became Ready) in seconds (1s resolution, from whole-second RFC3339 timestamps), measuring actual service downtime. `ColdStart` samples are recorded once the replacement pod becomes `Ready` (which can be after job conclusion); cold replacements are observed for up to 5 minutes after job conclusion (checked when the controller reconciles), after which backfill is skipped.                                                                                                                                                                                                                                                                                                                                                                          |
 | `pod_migration_skipped_total`                   | Counter   | `reason`, `engine`                                                                                                                                                        | Total number of migration trigger evaluations that skipped live migration (by decision), labeled by canonical reason (`not_opted_in`, `unsupported_runtime`, `multi_container`, `host_network`, `node_not_ready`, `no_ready_policy`, `unfenced_engine`, `readiness_gates_unsatisfied`, `pdb_timed_out`, `vpa_resize_eviction`, `owner_unreadable`, `no_replica_key`, `ambiguous_replica_key`, `budget_exceeded`, `unknown_memory`, `already_restored`, `missing_command`, `ineligible`, `bare_pod_not_draining`) and engine. Counts evaluations per trigger event (decisions): repeated drain attempts retried every 5s on a PDB block or spot preemptions are counted on each decision, and non-opted-in pods evicted in user namespaces count under `not_opted_in`. Terminal jobs and unreadable pods fail open or cold-evict without moving this counter. |
+| `pod_migration_webhook_rejected_requests_total` | Counter   | `webhook`                                                                                                                                                                 | Requests to the webhook server answered `404`. A request whose path is a webhook's path followed by another secret, as a webhook configuration with a stale secret sends, counts under that webhook's path; any other path, a webhook's path without a secret included, counts as `unknown`. The label never holds what the caller sent. A rise after you rotate a secret means the API server still calls the old paths (see [Rotating the webhook path secrets](docs/runbooks/webhook-path-secret-rotation.md)).                                                                                                                                                                                                                                                                                                                    |
 | `pod_migration_covered_running_pods`            | Gauge     | `namespace`                                                                                                                                                               | Number of running pods in a migratable namespace covered by a Ready migration policy and eligible runtime.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `pod_migration_total_running_pods`              | Gauge     | `namespace`                                                                                                                                                               | Total number of running pods in a migratable namespace.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `pod_migration_coverage_ratio`                  | Gauge     | `namespace`                                                                                                                                                               | Share of running pods in a migratable namespace covered by a Ready migration policy and eligible runtime (0.0 to 1.0). Evaluated periodically (default 30s, flag `--coverage-refresh-interval`; 0 turns refresh off, otherwise at least 5s); "covered" checks workload opt-in, running status, supported runtime class, engine eligibility, and fencing allowance (readiness gates and replica-key ambiguity are evaluated at trigger time).                                                                                                                                                                                                                                                                                                                                                                                          |

@@ -206,7 +206,7 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		// Cache miss: query the live API server to prevent duplicate PMJ creation across HA replicas
 		err = a.APIReader.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: jobName}, job)
 	}
-	restartedAfterBudgetWait := false
+	var expiredJob *pmv1alpha1.PodMigrationJob
 	if err == nil {
 		logger.Info("Migration job already exists for current pod instance", "job", jobName, "phase", job.Status.Phase)
 		switch {
@@ -218,13 +218,9 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 			// The job waited in Pending for the PodDisruptionBudget until its
 			// deadline and checkpointed nothing (#42). The evictor is still asking,
 			// so replace the expired job instead of falling back to a cold eviction.
-			uid := job.UID
-			if delErr := a.Client.Delete(ctx, job, client.Preconditions{UID: &uid}); delErr != nil && !apierrors.IsNotFound(delErr) {
-				logger.Error(delErr, "Failed to delete a job that timed out waiting for the disruption budget", "job", jobName)
-				return denied429("replacing a migration job that timed out waiting for the PodDisruptionBudget, retrying")
-			}
-			logger.Info("Replacing a job that timed out waiting for the disruption budget", "job", jobName)
-			restartedAfterBudgetWait = true
+			// It's deleted right before the new job is created, once the checks
+			// below have decided to start one.
+			expiredJob = job
 		case job.Status.Phase == pmv1alpha1.PodMigrationJobPhaseFailed ||
 			job.Status.Phase == pmv1alpha1.PodMigrationJobPhaseSucceededWithoutRestore:
 			logger.Info("Migration job concluded without restore, allowing eviction (fail-open)", "job", jobName, "phase", job.Status.Phase)
@@ -453,6 +449,15 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		}
 	}
 
+	if expiredJob != nil {
+		uid := expiredJob.UID
+		if delErr := a.Client.Delete(ctx, expiredJob, client.Preconditions{UID: &uid}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			logger.Error(delErr, "Failed to delete a job that timed out waiting for the disruption budget", "job", jobName)
+			return denied429("replacing a migration job that timed out waiting for the PodDisruptionBudget, retrying")
+		}
+		logger.Info("Replacing a job that timed out waiting for the disruption budget", "job", jobName)
+	}
+
 	// Create new PodMigrationJob
 	logger.Info("Creating PodMigrationJob", "job", jobName)
 	jobLabels, jobAnnotations := util.BuildPMJLabelsAndAnnotationsForPolicy(
@@ -490,7 +495,7 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 		return denied429("failed to create migration job, retrying")
 	}
 
-	if restartedAfterBudgetWait && a.Recorder != nil {
+	if expiredJob != nil && a.Recorder != nil {
 		a.Recorder.Event(pod, corev1.EventTypeNormal, "MigrationRestartedAfterBudgetWait",
 			"The previous migration job timed out waiting for the PodDisruptionBudget without a checkpoint; started a new one")
 	}
@@ -668,6 +673,9 @@ func (a *EvictionGate) InjectDecoder(d admission.Decoder) error {
 	return nil
 }
 
+// EvictionPath is the path of the eviction webhook on the webhook server.
+const EvictionPath = "/validate-v1-pod-eviction"
+
 // SetupEvictionWebhookWithManager registers the webhook on the manager.
 // runtimeClasses selects which pods are migrated; nil means gVisor only.
 // engines provides the snapshot engine for each pod; nil means GKE Pod
@@ -679,7 +687,7 @@ func SetupEvictionWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader, 
 	}
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
-		"/validate-v1-pod-eviction",
+		EvictionPath,
 		newEvictionWebhook(&EvictionGate{
 			Client:                  mgr.GetClient(),
 			APIReader:               apiReader,
