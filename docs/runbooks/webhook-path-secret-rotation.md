@@ -119,7 +119,7 @@ During a rotation, the old replicas are gone within one rollout, so it stays qui
 1. Check that the webhook configurations and the Secret agree, as in [Verification](#4-verification) step 1.
 2. If they agree, the replica started before the Secret last changed, for example when a manifest was applied with a new value and only some replicas restarted since: restart the controller as in Step 3.
 3. If they don't agree, a manifest was applied with other values, or without its placeholders filled in. Fill it in again with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values. If it reports that the Secret has no valid key, pass `--rotate` with the key it names, or `both`. Apply it, and restart the controller as in Step 3.
-4. If they agree and every replica started after the last change, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443.
+4. If they agree and every replica started after the last change, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)).
 
 ## 8. If Unexpected Requests Reach the Webhooks
 
@@ -133,5 +133,5 @@ The `PodMigrationWebhookUnexpectedRequests` alert (`info`) fires when, for 30 mi
      -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\n"}{end}' | grep pod-migration-system
    ```
    Only `mutating-webhook-configuration` and `validating-webhook-configuration` should be listed. Remove any other, or fill it in as in Step 2.
-4. The controller doesn't record who sent a rejected request. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443. With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
+4. The controller doesn't record who sent a rejected request. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)). With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
 5. If whatever sends the requests may have seen a secret, rotate it as in [Procedure](#3-procedure).

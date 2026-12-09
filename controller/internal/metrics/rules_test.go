@@ -149,6 +149,11 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 		},
 	}
 
+	knownTargetLabels := map[string]bool{
+		"job":      true,
+		"instance": true,
+	}
+
 	knownLabelValues := map[string]map[string]bool{
 		"pod_migration_outcomes_total:outcome": {
 			"succeeded":                 true,
@@ -311,7 +316,7 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 						// Check label name validity against the live registry
 						if strings.HasPrefix(baseMetric, "pod_migration_") {
 							if validLabels, ok := registryMetrics[baseMetric]; ok {
-								if !validLabels[lbl] {
+								if !validLabels[lbl] && !knownTargetLabels[lbl] {
 									t.Errorf("alert %q: metric %q has unknown label name %q (valid labels from registry: %v)", rule.Alert, rawMetric, lbl, validLabels)
 								}
 							}
