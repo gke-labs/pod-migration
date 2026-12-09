@@ -107,12 +107,12 @@ awk '
     echo "ERROR: no running pod-migration-controller pods found" >&2
     exit 1
   fi
-  for pod in ${pods}; do
+  for pod in $(printf '%s' "${pods}"); do
     echo "Waiting for ${pod} to reload secrets..."
     start_time="$(date +%s)"
     while true; do
       pod_start="$(kubectl -n pod-migration-system get pod "${pod}" -o jsonpath='{.status.startTime}' 2>/dev/null)" || true
-      if [ -n "${pod_start}" ] && [ "${pod_start}" \> "${APPLY_TIME}" ]; then
+      if [[ -n "${pod_start}" && "${pod_start}" > "${APPLY_TIME}" ]]; then
         echo "${pod} started after APPLY_TIME (loaded new secret at startup)."
         break
       fi
@@ -203,12 +203,12 @@ awk '
     echo "ERROR: no running pod-migration-controller pods found" >&2
     exit 1
   fi
-  for pod in ${pods}; do
+  for pod in $(printf '%s' "${pods}"); do
     echo "Waiting for ${pod} to reload secrets..."
     start_time="$(date +%s)"
     while true; do
       pod_start="$(kubectl -n pod-migration-system get pod "${pod}" -o jsonpath='{.status.startTime}' 2>/dev/null)" || true
-      if [ -n "${pod_start}" ] && [ "${pod_start}" \> "${APPLY_TIME}" ]; then
+      if [[ -n "${pod_start}" && "${pod_start}" > "${APPLY_TIME}" ]]; then
         echo "${pod} started after APPLY_TIME (loaded new secret at startup)."
         break
       fi
