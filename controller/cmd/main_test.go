@@ -24,10 +24,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -41,6 +44,7 @@ import (
 	"github.com/gke-labs/pod-migration/controller/internal/controller"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
 	"github.com/gke-labs/pod-migration/controller/internal/snapshot"
+	pmwebhook "github.com/gke-labs/pod-migration/controller/internal/webhook"
 )
 
 func TestValidateCRIUAPIGroup(t *testing.T) {
@@ -380,5 +384,72 @@ func TestWebhookServerServesHTTP1Only(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no application protocol") {
 		t.Errorf("client offering only HTTP/2: %v; want the handshake refused for lack of a common protocol", err)
+	}
+}
+
+type testMsgSink struct {
+	logr.LogSink
+	infos  []string
+	errors []string
+}
+
+func (s *testMsgSink) Init(info logr.RuntimeInfo) {}
+func (s *testMsgSink) Enabled(level int) bool      { return true }
+func (s *testMsgSink) Info(level int, msg string, keysAndValues ...any) {
+	s.infos = append(s.infos, msg)
+}
+func (s *testMsgSink) Error(err error, msg string, keysAndValues ...any) {
+	s.errors = append(s.errors, msg)
+}
+func (s *testMsgSink) WithValues(keysAndValues ...any) logr.LogSink { return s }
+func (s *testMsgSink) WithName(name string) logr.LogSink            { return s }
+
+func TestNewWebhookServer_ConfiguresReloadAndLogger(t *testing.T) {
+	const secretE1 = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
+	const secretM1 = "3a5c7e9b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c"
+	const secretM2 = "f0e1d2c3b4a5968778695a4b3c2d1e0fa1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+
+	dir := t.TempDir()
+	evictionFile := filepath.Join(dir, "eviction")
+	mutatingFile := filepath.Join(dir, "mutating")
+	if err := os.WriteFile(evictionFile, []byte(secretE1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretM1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := &testMsgSink{}
+	logger := logr.New(sink)
+	secrets := map[string]string{
+		pmwebhook.EvictionPath:       secretE1,
+		pmwebhook.SchedulingGatePath: secretM1,
+	}
+
+	// 1. With reloadInterval > 0, EnableReload and SetLogger are configured:
+	server := newWebhookServer(webhook.Options{}, secrets, evictionFile, mutatingFile, 5*time.Second, 10*time.Minute, logger)
+
+	if err := os.WriteFile(mutatingFile, []byte(secretM2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := server.Reload()
+	if err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true when reload is enabled")
+	}
+	if len(sink.infos) == 0 || !strings.Contains(sink.infos[0], "reloaded webhook path secrets") {
+		t.Fatalf("expected logger to receive reload info log, got: %v", sink.infos)
+	}
+
+	// 2. With reloadInterval == 0, reload is not enabled:
+	serverNoReload := newWebhookServer(webhook.Options{}, secrets, evictionFile, mutatingFile, 0, 10*time.Minute, logger)
+	changed, err = serverNoReload.Reload()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if changed {
+		t.Fatal("expected changed=false when reload interval is 0")
 	}
 }

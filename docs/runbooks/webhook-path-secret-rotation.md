@@ -78,38 +78,54 @@ The script gives the secret that `--rotate` names a new value from `openssl rand
 
 Apply the Secret first so controller replicas can reload it from the mounted volume without putting secrets on the command line:
 
+> **Timeout and retry note:** If the wait loop below times out, re-run _only_ the wait loop with the original `APPLY_TIME`. Do not re-run Step 3 from the beginning (which resets `APPLY_TIME` and re-applies an unchanged Secret, so replicas that already reloaded won't log again) and do not re-run Step 2 with `--rotate` (which generates a second new secret, immediately evicting the original in-use secret from the controller's single previous-secret slot before the webhook configurations carry the first new value).
+
 ```bash
 # Record apply timestamp in UTC ISO-8601 for log inspection:
 APPLY_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 # Extract and apply only the Secret from the rendered manifest:
-awk 'BEGIN {RS="(^|\n)---\n"; ORS="\n---\n"} /kind: Secret/ && /name: pod-migration-webhook-path/ {print}' \
-  controller-install.rendered.yaml | kubectl apply -f -
+awk '
+  function flush() {
+    if (doc ~ /(^|\n)kind:[ \t]*Secret(\n|$)/ && doc ~ /(^|\n)[ \t]*name:[ \t]*pod-migration-webhook-path(\n|$)/) printf "---\n%s", doc
+    doc = ""
+  }
+  /^---[ \t]*$/ { flush(); next }
+  { doc = doc $0 "\n" }
+  END { flush() }
+' controller-install.rendered.yaml | kubectl apply -f -
 # CRIU: replace controller-install.rendered.yaml with controller-overlay/controller-install.yaml
 
 # Kubelet typically projects Secret volume updates within 1-2 minutes.
 # Wait until every controller replica logs the reload before updating webhook configurations:
-TIMEOUT_SECONDS=180
-for pod in $(kubectl -n pod-migration-system get pods -l app=pod-migration-controller -o jsonpath='{.items[*].metadata.name}'); do
-  echo "Waiting for ${pod} to reload secrets..."
-  start_time="$(date +%s)"
-  while true; do
-    logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
-    if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
-      echo "${pod} reloaded."
-      break
-    fi
-    if printf '%s\n' "${logs}" | grep -q "failed to reload webhook path secrets"; then
-      echo "ERROR: ${pod} failed to reload webhook path secrets. Check replica logs: kubectl -n pod-migration-system logs ${pod} -c manager" >&2
-      exit 1
-    fi
-    if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
-      echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
-      exit 1
-    fi
-    sleep 5
+(
+  TIMEOUT_SECONDS=180
+  pods="$(kubectl -n pod-migration-system get pods -l app=pod-migration-controller --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}')"
+  if [ -z "${pods}" ]; then
+    echo "ERROR: no running pod-migration-controller pods found" >&2
+    exit 1
+  fi
+  for pod in ${pods}; do
+    echo "Waiting for ${pod} to reload secrets..."
+    start_time="$(date +%s)"
+    while true; do
+      logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
+      if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
+        echo "${pod} reloaded."
+        break
+      fi
+      if printf '%s\n' "${logs}" | grep -q "failed to reload webhook path secrets"; then
+        echo "ERROR: ${pod} failed to reload webhook path secrets. Check replica logs: kubectl -n pod-migration-system logs ${pod} -c manager" >&2
+        exit 1
+      fi
+      if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
+        echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
+        exit 1
+      fi
+      sleep 5
+    done
   done
-done
+)
 ```
 
 Once all controller replicas have reloaded the secret, update the webhook configurations:
@@ -159,34 +175,50 @@ Fill in the manifest with the old secrets, then apply the Secret first, wait for
 ```bash
 (umask 077 && EVICTION_WEBHOOK_PATH_SECRET="${OLD_EVICTION}" MUTATING_WEBHOOK_PATH_SECRET="${OLD_MUTATING}" \
   patches/fill-webhook-path-secrets.sh --rotate both < controller-install.yaml > controller-install.rendered.yaml)
+# CRIU: write the output to controller-overlay/controller-install.yaml instead, also under umask 077.
 
 APPLY_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-awk 'BEGIN {RS="(^|\n)---\n"; ORS="\n---\n"} /kind: Secret/ && /name: pod-migration-webhook-path/ {print}' \
-  controller-install.rendered.yaml | kubectl apply -f -
+awk '
+  function flush() {
+    if (doc ~ /(^|\n)kind:[ \t]*Secret(\n|$)/ && doc ~ /(^|\n)[ \t]*name:[ \t]*pod-migration-webhook-path(\n|$)/) printf "---\n%s", doc
+    doc = ""
+  }
+  /^---[ \t]*$/ { flush(); next }
+  { doc = doc $0 "\n" }
+  END { flush() }
+' controller-install.rendered.yaml | kubectl apply -f -
+# CRIU: replace controller-install.rendered.yaml with controller-overlay/controller-install.yaml
 
-TIMEOUT_SECONDS=180
-for pod in $(kubectl -n pod-migration-system get pods -l app=pod-migration-controller -o jsonpath='{.items[*].metadata.name}'); do
-  echo "Waiting for ${pod} to reload secrets..."
-  start_time="$(date +%s)"
-  while true; do
-    logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
-    if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
-      echo "${pod} reloaded."
-      break
-    fi
-    if printf '%s\n' "${logs}" | grep -q "failed to reload webhook path secrets"; then
-      echo "ERROR: ${pod} failed to reload webhook path secrets. Check replica logs: kubectl -n pod-migration-system logs ${pod} -c manager" >&2
-      exit 1
-    fi
-    if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
-      echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
-      exit 1
-    fi
-    sleep 5
+(
+  TIMEOUT_SECONDS=180
+  pods="$(kubectl -n pod-migration-system get pods -l app=pod-migration-controller --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}')"
+  if [ -z "${pods}" ]; then
+    echo "ERROR: no running pod-migration-controller pods found" >&2
+    exit 1
+  fi
+  for pod in ${pods}; do
+    echo "Waiting for ${pod} to reload secrets..."
+    start_time="$(date +%s)"
+    while true; do
+      logs="$(kubectl -n pod-migration-system logs "${pod}" -c manager --since-time="${APPLY_TIME}" 2>/dev/null)" || true
+      if printf '%s\n' "${logs}" | grep -q "reloaded webhook path secrets"; then
+        echo "${pod} reloaded."
+        break
+      fi
+      if printf '%s\n' "${logs}" | grep -q "failed to reload webhook path secrets"; then
+        echo "ERROR: ${pod} failed to reload webhook path secrets. Check replica logs: kubectl -n pod-migration-system logs ${pod} -c manager" >&2
+        exit 1
+      fi
+      if (( $(date +%s) - start_time >= TIMEOUT_SECONDS )); then
+        echo "ERROR: timed out waiting for ${pod} to reload webhook path secrets" >&2
+        exit 1
+      fi
+      sleep 5
+    done
   done
-done
+)
 
-kubectl apply -f controller-install.rendered.yaml
+kubectl apply -f controller-install.rendered.yaml   # CRIU: kubectl apply -k controller-overlay/
 ```
 
 ## 7. If Webhook Requests Are Rejected

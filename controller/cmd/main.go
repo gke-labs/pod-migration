@@ -38,6 +38,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
+
 	// Import every API group whose types we need to read/write/serialize.
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -171,7 +173,7 @@ func main() {
 	flag.StringVar(&evictionSecretFile, "eviction-webhook-path-secret-file", "", "File that holds the eviction webhook's path secret. The eviction webhook is served only at its path followed by /<secret>, and any other path answers 404, so a caller needs the webhook configuration, which holds the same secret, to call it. Required, and must differ from the mutating webhooks' secret: the controller refuses to start if the file is missing, empty, or isn't 32 to 128 lowercase letters, digits and '-', starting and ending with a letter or digit (the API server only accepts such webhook paths). Fill it in with patches/fill-webhook-path-secrets.sh (see the install guide).")
 	flag.StringVar(&mutatingSecretFile, "mutating-webhook-path-secret-file", "", "File that holds the path secret shared by the mutating webhooks (scheduling gate, pod status and fence), each served only at its path followed by /<secret>. Required, with the same rules as --eviction-webhook-path-secret-file.")
 	flag.DurationVar(&webhookPathSecretReloadInterval, "webhook-path-secret-reload-interval", pmwebhook.DefaultWebhookPathSecretReloadInterval, "How often the controller checks the webhook path secret files for updates. When changed, the new secrets are loaded dynamically without restarting the controller. 0 turns periodic reload off; otherwise at least 1s.")
-	flag.DurationVar(&webhookPathSecretGracePeriod, "webhook-path-secret-grace-period", pmwebhook.DefaultWebhookPathSecretGracePeriod, fmt.Sprintf("How long after reloading a new secret from the webhook path secret files the controller continues accepting the previous secret (default %s; at most %s). Allows secret rotation without dropped webhook calls.", pmwebhook.DefaultWebhookPathSecretGracePeriod, pmwebhook.MaxWebhookPathSecretGracePeriod))
+	flag.DurationVar(&webhookPathSecretGracePeriod, "webhook-path-secret-grace-period", pmwebhook.DefaultWebhookPathSecretGracePeriod, fmt.Sprintf("How long after reloading a new secret from the webhook path secret files the controller continues accepting the previous secret (at most %s). Allows secret rotation without dropped webhook calls.", pmwebhook.MaxWebhookPathSecretGracePeriod))
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -299,11 +301,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	webhookServer := pmwebhook.NewSecretPathServer(webhookServerOptions(), webhookPathSecrets)
-	if (evictionSecretFile != "" || mutatingSecretFile != "") && webhookPathSecretReloadInterval > 0 {
-		webhookServer.EnableReload(evictionSecretFile, mutatingSecretFile, webhookPathSecretReloadInterval, webhookPathSecretGracePeriod)
-		webhookServer.SetLogger(setupLog.WithName("webhook-secret"))
-	}
+	webhookServer := newWebhookServer(webhookServerOptions(), webhookPathSecrets, evictionSecretFile, mutatingSecretFile, webhookPathSecretReloadInterval, webhookPathSecretGracePeriod, setupLog)
 
 	restConfig := ctrl.GetConfigOrDie()
 	restConfig.QPS = float32(clientGoQPS)
@@ -546,6 +544,15 @@ func main() {
 		setupLog.Error(err, "manager exited")
 		os.Exit(1)
 	}
+}
+
+func newWebhookServer(opts webhook.Options, secrets map[string]string, evictionFile, mutatingFile string, reloadInterval, gracePeriod time.Duration, log logr.Logger) *pmwebhook.SecretPathServer {
+	s := pmwebhook.NewSecretPathServer(opts, secrets)
+	if (evictionFile != "" || mutatingFile != "") && reloadInterval > 0 {
+		s.EnableReload(evictionFile, mutatingFile, reloadInterval, gracePeriod)
+		s.SetLogger(log.WithName("webhook-secret"))
+	}
+	return s
 }
 
 func validateCRIUAPIGroup(group string) error {

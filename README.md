@@ -256,6 +256,7 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
    _Note_: Webhook configuration names (`mutating-webhook-configuration` and `validating-webhook-configuration`) are preserved in place, so nothing needs deleting and `kubectl apply` cleanly updates them without orphaned configurations. (During a rolling upgrade, a `reinvocationPolicy: IfNeeded` config can briefly reach an older controller replica before rollout completes; this is transient).
 6. **Apply Engine Manifests and Storage Grants (CRIU)**:
    If running the CRIU engine, apply the release's `criu-engine-install.yaml` (which bundles the CRIU CRDs, engine, and agent) with your Workload Identity values (see [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c)), so that the engine, the agent and the holder all come from the same release. If the agent used the nodes' service account for its bucket before, first move the engine to a bucket of its own (see **Upgrading** under [Storage credentials](engines/criu/README.md#storage-credentials)). Drain CRIU nodes only after the agent rollout finishes: a migration whose checkpoint and restore run on agents of different versions can start cold (see **Upgrading** under [Archive signing](engines/criu/README.md#archive-signing)).
+
    ```bash
    WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
    IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
@@ -264,14 +265,17 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
        criu-engine-install.yaml | kubectl apply -f -
    kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
    ```
+
    _Important_: The agent exits at startup while a Workload Identity placeholder is left in place. Without applying the CRIU manifest, `restore-inject` retains its legacy `objectSelector` and will miss replacement pods whose opt-in label is stamped by downstream webhooks.
 
    If this step created the CRIU CRDs (the cluster's first CRIU install), restart the controller as in [Step 4](#step-4-deploy-the-criu-engine-tracks-b-and-c): it watches only the snapshot CRDs that existed when it started.
 
    Then, if your CRIU bucket grants the engine's service accounts by namespace and name (as an earlier `patches/setup-criu-storage.sh` did, and as the manual steps in earlier versions of `engines/criu/README.md` had you do), run the current script on it. A grant by name also matches same-named service accounts in the project's other clusters. The script grants the two service accounts by UID and removes the grants by name, so another cluster that used the same bucket loses access to it: give that cluster a bucket of its own first (see **Upgrading from grants by name** under [Storage credentials](engines/criu/README.md#storage-credentials), and **Upgrading** there if the agent still used the nodes' VM service account):
+
    ```bash
    CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME>
    ```
+
 7. **Verify Upgrade**:
    Verify that the live webhook configurations require `pod-migration.gke.io/managed: "true"`:
    ```bash
@@ -290,11 +294,11 @@ Follow these ordered steps when upgrading a cluster that runs a pre-alpha build 
 
 Follow these steps to deploy the Pod Migration Controller for a new installation once the prerequisites are met. You install from the assets of a [GitHub Release](https://github.com/gke-labs/pod-migration/releases), whose manifests pin the release's images to the release version (and immutable `@sha256` digest when published by the release workflow). Pick the track for the engines you run:
 
-| Track | Cluster (see [Prerequisites](#prerequisites)) | Snapshot storage | Controller flags (Step 3) | CRIU steps (Step 4) |
-| :--- | :--- | :--- | :--- | :--- |
-| **A: GKE Pod Snapshots (gVisor)** | GKE Standard `1.36.0-gke.2253000` or later, with `--enable-pod-snapshots` and a gVisor node pool | `patches/setup-storage.sh` (Step 2) | None (defaults) | None |
-| **B: CRIU (test clusters)** | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu` | Opt-in label, signing key, filled `criu-engine-install.yaml`, controller restart, CRIU bucket, `criu-ready` check |
-| **C: Both (test clusters)** | Separate gVisor and CRIU node pools; one engine per namespace | Both scripts, two buckets (Steps 2 and 4) | `--migratable-runtime-classes=gvisor,@default`<br>`--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu` | As Track B |
+| Track                             | Cluster (see [Prerequisites](#prerequisites))                                                                                                                                           | Snapshot storage                                                     | Controller flags (Step 3)                                                                                          | CRIU steps (Step 4)                                                                                               |
+| :-------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
+| **A: GKE Pod Snapshots (gVisor)** | GKE Standard `1.36.0-gke.2253000` or later, with `--enable-pod-snapshots` and a gVisor node pool                                                                                        | `patches/setup-storage.sh` (Step 2)                                  | None (defaults)                                                                                                    | None                                                                                                              |
+| **B: CRIU (test clusters)**       | GKE Standard with CRIU nodes (Ubuntu or COS), Workload Identity and the GKE metadata server. On kind, use the [End-to-end test on kind](engines/criu/README.md#end-to-end-test-on-kind) | `patches/setup-criu-storage.sh` (Step 4, after deploying the engine) | `--migratable-runtime-classes=@default`<br>`--runtime-class-engines=@default=criu`                                 | Opt-in label, signing key, filled `criu-engine-install.yaml`, controller restart, CRIU bucket, `criu-ready` check |
+| **C: Both (test clusters)**       | Separate gVisor and CRIU node pools; one engine per namespace                                                                                                                           | Both scripts, two buckets (Steps 2 and 4)                            | `--migratable-runtime-classes=gvisor,@default`<br>`--runtime-class-engines=gvisor=gke-pod-snapshots,@default=criu` | As Track B                                                                                                        |
 
 > [!WARNING]
 > Tracks B and C install the experimental CRIU engine: use them only on non-production test clusters. See [Known Limitations (v0.1.0-alpha)](docs/threat-model-criu.md#7-known-limitations-v010-alpha).

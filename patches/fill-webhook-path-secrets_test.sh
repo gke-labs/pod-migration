@@ -46,13 +46,23 @@ mkdir -p "${TMP}/bin"
 cat >"${TMP}/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${FAKE_ARGS_LOG}"
-if [[ -n "${FAKE_CONTEXT:-}" ]]; then
-  if [[ "${1:-}" != "--context" || "${2:-}" != "${FAKE_CONTEXT}" ]]; then
-    echo "fake kubectl: expected --context ${FAKE_CONTEXT}: $*" >&2
-    exit 2
-  fi
-  shift 2
-fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --request-timeout=5s)
+      shift
+      ;;
+    --context)
+      if [[ -z "${FAKE_CONTEXT:-}" || "${2:-}" != "${FAKE_CONTEXT}" ]]; then
+        echo "fake kubectl: expected --context ${FAKE_CONTEXT:-<none>}: $*" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 if [[ "${FAKE_STATE}" == "error" ]]; then
   echo "The connection to the server was refused" >&2
   exit 1
@@ -202,6 +212,7 @@ grep -Fq "restart it after applying" "${TMP}/err" || fail "rotate both unreachab
 run both --rotate both || fail "rotate both with Secret: exit $?: $(cat "${TMP}/err")"
 check_filled "rotate both with Secret" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
 grep -Fq "reload the Secret dynamically" "${TMP}/err" || fail "rotate both with Secret: stderr doesn't mention dynamic reload"
+grep -Fq -- "--request-timeout=5s" "${TMP}/kubectl-args" || fail "kubectl calls did not include --request-timeout=5s"
 
 run none --rotate both || fail "rotate both without Secret: exit $?: $(cat "${TMP}/err")"
 check_filled "rotate both without Secret" "$(secret_in_output eviction)" "$(secret_in_output mutating)"

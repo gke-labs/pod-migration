@@ -248,10 +248,23 @@ func (s *SecretPathServer) Start(ctx context.Context) error {
 	hasReload := (s.evictionFile != "" || s.mutatingFile != "") && s.reloadInterval > 0
 	s.mu.RUnlock()
 
-	if hasReload {
-		go s.runReloader(ctx)
+	if !hasReload {
+		return s.Server.Start(ctx)
 	}
-	return s.Server.Start(ctx)
+
+	reloadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runReloader(reloadCtx)
+	}()
+
+	err := s.Server.Start(ctx)
+	cancel()
+	<-done
+	return err
 }
 
 func (s *SecretPathServer) runReloader(ctx context.Context) {

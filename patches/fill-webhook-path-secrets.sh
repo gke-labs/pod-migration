@@ -60,9 +60,8 @@ cluster that doesn't have it yet.
 
 Options:
   --rotate WHICH     Give the eviction secret, the mutating secret, or both a
-                     new value. With both, the cluster isn't read. Running
-                     controller replicas reload dynamically (see
-                     docs/runbooks/webhook-path-secret-rotation.md).
+                     new value. Running controller replicas reload dynamically
+                     (see docs/runbooks/webhook-path-secret-rotation.md).
   --context CONTEXT  kubectl context of the cluster (default: current context);
                      apply the output with the same context
   -h, --help         Show this help message
@@ -78,7 +77,7 @@ EOF
 }
 
 ROTATE=""
-KUBECTL=(kubectl)
+KUBECTL=(kubectl --request-timeout=5s)
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rotate)
@@ -126,11 +125,11 @@ valid() {
   [[ "$1" =~ ^[a-z0-9][a-z0-9-]{30,126}[a-z0-9]$ ]]
 }
 
-# The cluster's Secret is read unless both secrets get new values.
+# When keeping existing secrets, the cluster's Secret is required.
 CLUSTER_HAS_SECRET=0
 if ! rotating eviction || ! rotating mutating; then
   if ! found="$("${KUBECTL[@]}" -n "${NAMESPACE}" get secret "${SECRET_NAME}" --ignore-not-found -o name)"; then
-    echo "ERROR: couldn't read the ${SECRET_NAME} Secret: check kubectl's context. For a cluster without the controller, --rotate both gives both secrets new values without reading it; on a running controller, restart it after applying (see docs/runbooks/webhook-path-secret-rotation.md)" >&2
+    echo "ERROR: couldn't read the ${SECRET_NAME} Secret: check kubectl's context. For a cluster without the controller, --rotate both generates fresh values; on a running controller, restart it after applying (see docs/runbooks/webhook-path-secret-rotation.md)" >&2
     exit 1
   fi
   if [[ -n "${found}" ]]; then
@@ -228,7 +227,7 @@ cat "${WORK}/out"
 echo "Webhook path secrets: eviction ${EVICTION_SOURCE}, mutating ${MUTATING_SOURCE}." >&2
 if [[ "${EVICTION_SOURCE}" != "kept the cluster's" || "${MUTATING_SOURCE}" != "kept the cluster's" ]]; then
   if [[ "${CLUSTER_HAS_SECRET}" -eq 1 ]]; then
-    echo "Running controller replicas reload the Secret dynamically (see docs/runbooks/webhook-path-secret-rotation.md)." >&2
+    echo "Running controller replicas reload the Secret dynamically. Apply the Secret first, wait for replicas to reload, then apply the webhook configurations (see docs/runbooks/webhook-path-secret-rotation.md)." >&2
   else
     echo "If the controller is already running, restart it after applying the output: kubectl -n ${NAMESPACE} rollout restart deployment/pod-migration-controller" >&2
   fi

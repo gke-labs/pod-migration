@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
@@ -767,6 +768,23 @@ func TestSecretPathServer_PeriodicReloader(t *testing.T) {
 	}
 }
 
+type testMsgSink struct {
+	logr.LogSink
+	infos  []string
+	errors []string
+}
+
+func (s *testMsgSink) Init(info logr.RuntimeInfo) {}
+func (s *testMsgSink) Enabled(level int) bool      { return true }
+func (s *testMsgSink) Info(level int, msg string, keysAndValues ...any) {
+	s.infos = append(s.infos, msg)
+}
+func (s *testMsgSink) Error(err error, msg string, keysAndValues ...any) {
+	s.errors = append(s.errors, msg)
+}
+func (s *testMsgSink) WithValues(keysAndValues ...any) logr.LogSink { return s }
+func (s *testMsgSink) WithName(name string) logr.LogSink            { return s }
+
 // TestSecretPathServer_Reload_RejectsOverlappingSecrets verifies that reloads
 // which cause eviction and mutating secrets to overlap (whether current or in
 // grace period) are rejected and keep active secrets unchanged.
@@ -774,6 +792,7 @@ func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
 	const secretE = "9f2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b2d4f6e8a1c3e5b7d9f0a2c4e6b8d1f"
 	const secretM = "f0e1d2c3b4a5968778695a4b3c2d1e0fa1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
 	const secretX = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+	const secretY = "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c"
 
 	dir := t.TempDir()
 	evictionFile := filepath.Join(dir, "eviction")
@@ -785,10 +804,14 @@ func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	sink := &testMsgSink{}
+	logger := logr.New(sink)
+
 	s := NewSecretPathServer(ctrlwebhook.Options{}, WebhookPathSecrets(secretE, secretM))
 	s.Register(EvictionPath, &recordingHandler{})
 	s.Register(SchedulingGatePath, &recordingHandler{})
 	s.EnableReload(evictionFile, mutatingFile, 5*time.Second, 10*time.Minute)
+	s.SetLogger(logger)
 
 	// Case 1: Identical secrets in both files on reload.
 	if err := os.WriteFile(evictionFile, []byte(secretX), 0o600); err != nil {
@@ -804,6 +827,16 @@ func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
 	if reloaded {
 		t.Error("expected reloaded=false on error")
 	}
+	// Verify error log recorded.
+	if len(sink.errors) != 1 || !strings.Contains(sink.errors[0], "failed to reload webhook path secrets") {
+		t.Fatalf("expected error log recorded, got: %v", sink.errors)
+	}
+	// Verify error rate limiting: second reload with same error is not logged.
+	_, _ = s.Reload()
+	if len(sink.errors) != 1 {
+		t.Fatalf("expected error log rate limited (still 1), got: %d", len(sink.errors))
+	}
+
 	// Active secrets unchanged.
 	if rec := serveThroughFront(s, EvictionPath+"/"+secretE); rec.Code != http.StatusOK {
 		t.Errorf("secretE should still work: %d", rec.Code)
@@ -827,6 +860,21 @@ func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
 		t.Error("expected reloaded=false on error")
 	}
 
+	// Case 2b: Mirror of Case 2: New mutating secret matches current eviction secret in grace period.
+	if err := os.WriteFile(evictionFile, []byte(secretX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail when new mutating equals current eviction in grace period")
+	}
+	if reloaded {
+		t.Error("expected reloaded=false on error")
+	}
+
 	// Case 3: Swap: new eviction is current mutating, new mutating is current eviction.
 	if err := os.WriteFile(evictionFile, []byte(secretM), 0o600); err != nil {
 		t.Fatal(err)
@@ -840,6 +888,83 @@ func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
 	}
 	if reloaded {
 		t.Error("expected reloaded=false on error")
+	}
+
+	// Reset files back to valid secrets and execute a clean reload to verify success info log.
+	if err := os.WriteFile(evictionFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err != nil || !reloaded {
+		t.Fatalf("clean reload failed: %v, reloaded=%v", err, reloaded)
+	}
+	if len(sink.infos) == 0 || !strings.Contains(sink.infos[0], "reloaded webhook path secrets from file") {
+		t.Fatalf("expected info log on successful reload, got: %v", sink.infos)
+	}
+
+	// Case 4: Two-step in-grace overlap:
+	// Mutating was rotated secretM -> secretX above. Previous secret for mutating is secretM (in grace).
+	// Now attempt to rotate eviction: secretE -> secretM (while mutating stays secretX).
+	// Mutating does not change, but its unexpired previous secret is secretM.
+	// New eviction secret matches mutating's previous secret; must be rejected.
+	if err := os.WriteFile(evictionFile, []byte(secretM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail when new eviction equals mutating previous secret in grace period")
+	}
+	if reloaded {
+		t.Error("expected reloaded=false on error")
+	}
+
+	// Case 5: Mirror two-step in-grace overlap:
+	// Rotate eviction secretE -> secretY cleanly.
+	if err := os.WriteFile(evictionFile, []byte(secretY), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err != nil || !reloaded {
+		t.Fatalf("clean eviction rotation failed: %v", err)
+	}
+	// Now eviction's previous secret is secretE (in grace).
+	// Try rotating mutating secretX -> secretE (while eviction stays secretY).
+	// New mutating secret matches eviction's previous secret; must be rejected.
+	if err := os.WriteFile(mutatingFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = s.Reload()
+	if err == nil {
+		t.Fatal("expected Reload to fail when new mutating equals eviction previous secret in grace period")
+	}
+	if reloaded {
+		t.Error("expected reloaded=false on error")
+	}
+
+	// Case 6: grace == 0: with zero grace period, previous secrets are not kept in grace.
+	sZero := NewSecretPathServer(ctrlwebhook.Options{}, WebhookPathSecrets(secretE, secretM))
+	sZero.EnableReload(evictionFile, mutatingFile, 5*time.Second, 0)
+	if err := os.WriteFile(evictionFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mutatingFile, []byte(secretX), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Rotate mutating secretM -> secretX cleanly.
+	reloaded, err = sZero.Reload()
+	if err != nil || !reloaded {
+		t.Fatalf("sZero reload failed: %v", err)
+	}
+	// With grace == 0, secretM is not in grace. Now rotate eviction secretE -> secretM.
+	if err := os.WriteFile(evictionFile, []byte(secretM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = sZero.Reload()
+	if err != nil || !reloaded {
+		t.Fatalf("expected sZero Reload to succeed when grace == 0 (no previous secret overlap), got err=%v", err)
 	}
 }
 
