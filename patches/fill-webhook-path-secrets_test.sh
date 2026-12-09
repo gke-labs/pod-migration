@@ -46,6 +46,7 @@ mkdir -p "${TMP}/bin"
 cat >"${TMP}/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${FAKE_ARGS_LOG}"
+seen_context=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --request-timeout=5s)
@@ -56,6 +57,7 @@ while [[ $# -gt 0 ]]; do
         echo "fake kubectl: expected --context ${FAKE_CONTEXT:-<none>}: $*" >&2
         exit 2
       fi
+      seen_context=1
       shift 2
       ;;
     *)
@@ -63,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+if [[ -n "${FAKE_CONTEXT:-}" && "${seen_context}" -ne 1 ]]; then
+  echo "fake kubectl: expected --context ${FAKE_CONTEXT}: $*" >&2
+  exit 2
+fi
 if [[ "${FAKE_STATE}" == "error" ]]; then
   echo "The connection to the server was refused" >&2
   exit 1

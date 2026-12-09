@@ -775,7 +775,7 @@ type testMsgSink struct {
 }
 
 func (s *testMsgSink) Init(info logr.RuntimeInfo) {}
-func (s *testMsgSink) Enabled(level int) bool      { return true }
+func (s *testMsgSink) Enabled(level int) bool     { return true }
 func (s *testMsgSink) Info(level int, msg string, keysAndValues ...any) {
 	s.infos = append(s.infos, msg)
 }
@@ -944,27 +944,19 @@ func TestSecretPathServer_Reload_RejectsOverlappingSecrets(t *testing.T) {
 		t.Error("expected reloaded=false on error")
 	}
 
-	// Case 6: grace == 0: with zero grace period, previous secrets are not kept in grace.
+	// Case 6: grace == 0: swapping both secrets in one reload succeeds because grace == 0
+	// excludes departing current secrets from candidate overlap checks (pinning the grace > 0 guards).
 	sZero := NewSecretPathServer(ctrlwebhook.Options{}, WebhookPathSecrets(secretE, secretM))
 	sZero.EnableReload(evictionFile, mutatingFile, 5*time.Second, 0)
-	if err := os.WriteFile(evictionFile, []byte(secretE), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(mutatingFile, []byte(secretX), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Rotate mutating secretM -> secretX cleanly.
-	reloaded, err = sZero.Reload()
-	if err != nil || !reloaded {
-		t.Fatalf("sZero reload failed: %v", err)
-	}
-	// With grace == 0, secretM is not in grace. Now rotate eviction secretE -> secretM.
 	if err := os.WriteFile(evictionFile, []byte(secretM), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(mutatingFile, []byte(secretE), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	reloaded, err = sZero.Reload()
 	if err != nil || !reloaded {
-		t.Fatalf("expected sZero Reload to succeed when grace == 0 (no previous secret overlap), got err=%v", err)
+		t.Fatalf("expected sZero Reload (grace == 0) to succeed when swapping both secrets in one reload, got err=%v", err)
 	}
 }
 

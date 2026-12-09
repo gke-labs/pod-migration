@@ -394,7 +394,7 @@ type testMsgSink struct {
 }
 
 func (s *testMsgSink) Init(info logr.RuntimeInfo) {}
-func (s *testMsgSink) Enabled(level int) bool      { return true }
+func (s *testMsgSink) Enabled(level int) bool     { return true }
 func (s *testMsgSink) Info(level int, msg string, keysAndValues ...any) {
 	s.infos = append(s.infos, msg)
 }

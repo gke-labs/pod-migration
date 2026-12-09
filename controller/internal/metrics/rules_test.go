@@ -77,7 +77,7 @@ func initSampleMetrics() {
 	MigratableCoverageRatio.WithLabelValues("default")
 	ApplicationDowntimeSeconds.WithLabelValues("gke_pod_snapshots", "warm")
 	WebhookRejectedRequestsTotal.WithLabelValues("unknown")
-	WebhookPreviousSecretRequestsTotal.WithLabelValues("unknown")
+	WebhookPreviousSecretRequestsTotal.WithLabelValues("/validate-v1-pod-eviction")
 }
 
 func TestPrometheusRulesIntegrity(t *testing.T) {

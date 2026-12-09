@@ -10,7 +10,7 @@ Each secret lives in two places, which must match:
 - its key (`eviction` or `mutating`) in the `pod-migration-webhook-path` Secret in `pod-migration-system`, which each controller replica reads at startup and reloads dynamically when it changes, and
 - the paths of its webhooks, which the API server calls.
 
-The controller dynamically reloads the mounted Secret (checked every 5s by default) and accepts both the active and previous secrets for a 10-minute grace period (`--webhook-path-secret-grace-period`). Rotating a secret means updating the Secret first, waiting until controller replicas reload it, and then updating the webhook configurations: no controller restart and zero failed calls. Each secret can be rotated on its own.
+The controller dynamically reloads the mounted Secret (checked every 5s by default) and accepts both the active and previous secrets for a 10-minute grace period (`--webhook-path-secret-grace-period`). Rotating a secret means updating the Secret first, waiting until controller replicas reload it, and then updating the webhook configurations: webhook calls succeed continuously during the transition without controller restarts, provided configurations are updated before the grace period expires. Each secret can be rotated on its own.
 
 ## Alerts Covered
 
@@ -79,6 +79,8 @@ The script gives the secret that `--rotate` names a new value from `openssl rand
 Apply the Secret first so controller replicas can reload it from the mounted volume without putting secrets on the command line:
 
 > **Timeout and retry note:** If the wait loop below times out, re-run _only_ the wait loop with the original `APPLY_TIME`. Do not re-run Step 3 from the beginning (which resets `APPLY_TIME` and re-applies an unchanged Secret, so replicas that already reloaded won't log again) and do not re-run Step 2 with `--rotate` (which generates a second new secret, immediately evicting the original in-use secret from the controller's single previous-secret slot before the webhook configurations carry the first new value).
+>
+> **Compromise and leak note:** The previous secret remains accepted on each replica until its grace timer expires. If rotating because a secret was compromised or leaked, apply the webhook configurations below and then immediately restart the controller deployment (`kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller`) so replicas discard the previous secret without waiting for grace expiry.
 
 ```bash
 # Record apply timestamp in UTC ISO-8601 for log inspection:
@@ -134,7 +136,7 @@ Once all controller replicas have reloaded the secret, update the webhook config
 kubectl apply -f controller-install.rendered.yaml   # CRIU: kubectl apply -k controller-overlay/
 ```
 
-Because each controller replica keeps accepting the previous secret for the grace period (`--webhook-path-secret-grace-period`), all webhook calls succeed continuously during the transition without controller restarts.
+Because each controller replica keeps accepting the previous secret for the grace period (`--webhook-path-secret-grace-period`), all webhook calls succeed continuously during the transition without controller restarts, as long as configurations are updated before the grace period expires and replicas do not restart mid-rotation (restarted replicas only load active secrets).
 
 ## 4. Verification
 
@@ -217,7 +219,11 @@ awk '
     done
   done
 )
+```
 
+Once all controller replicas have reloaded the secret, update the webhook configurations:
+
+```bash
 kubectl apply -f controller-install.rendered.yaml   # CRIU: kubectl apply -k controller-overlay/
 ```
 
