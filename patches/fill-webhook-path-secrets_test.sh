@@ -34,6 +34,7 @@ M1="3a5c7e9b1d3f5a7c9e0b2d4f6a8c1e3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a4c"
 # cluster whose pod-migration-webhook-path Secret is FAKE_STATE:
 #   both           the Secret holds FAKE_EVICTION and FAKE_MUTATING
 #   eviction-only  the Secret has no mutating key
+#   both-invalid   the Secret holds placeholders for both keys
 #   none           no Secret and no webhook configuration (a new cluster)
 #   none-plain     no Secret, webhook configuration on plain paths (an
 #                  install from before the webhook path secrets)
@@ -63,11 +64,16 @@ case "$*" in
     exit 0
     ;;
   "-n pod-migration-system get secret pod-migration-webhook-path -o jsonpath={.data.eviction}")
-    printf '%s' "${FAKE_EVICTION}" | base64 | tr -d '\n'
+    if [[ "${FAKE_STATE}" == "both-invalid" ]]; then
+      printf '%s' "<YOUR_EVICTION_WEBHOOK_PATH_SECRET>" | base64 | tr -d '\n'
+    else
+      printf '%s' "${FAKE_EVICTION}" | base64 | tr -d '\n'
+    fi
     exit 0
     ;;
   "-n pod-migration-system get secret pod-migration-webhook-path -o jsonpath={.data.mutating}")
     if [[ "${FAKE_STATE}" == "both" ]]; then printf '%s' "${FAKE_MUTATING}" | base64 | tr -d '\n'; fi
+    if [[ "${FAKE_STATE}" == "both-invalid" ]]; then printf '%s' "<YOUR_MUTATING_WEBHOOK_PATH_SECRET>" | base64 | tr -d '\n'; fi
     exit 0
     ;;
   "get validatingwebhookconfiguration validating-webhook-configuration --ignore-not-found -o jsonpath={.webhooks[*].clientConfig.service.path}")
@@ -83,8 +89,8 @@ exit 2
 EOF
 chmod +x "${TMP}/bin/kubectl"
 
-# awk runs through a wrapper that also logs its arguments to FAKE_ARGS_LOG, to
-# check that the secrets reach it through its environment only.
+# awk and sed run through wrappers that also log their arguments to
+# FAKE_ARGS_LOG, to check that the secrets reach them through environment only.
 REAL_AWK="$(command -v awk)"
 export REAL_AWK
 cat >"${TMP}/bin/awk" <<'EOF'
@@ -93,6 +99,15 @@ printf '%s\n' "$*" >>"${FAKE_ARGS_LOG}"
 exec "${REAL_AWK}" "$@"
 EOF
 chmod +x "${TMP}/bin/awk"
+
+REAL_SED="$(command -v sed)"
+export REAL_SED
+cat >"${TMP}/bin/sed" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_ARGS_LOG}"
+exec "${REAL_SED}" "$@"
+EOF
+chmod +x "${TMP}/bin/sed"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -224,6 +239,11 @@ check_refused "Secret without a mutating key" "has no valid mutating key: pass -
 run eviction-only --rotate mutating || fail "Secret without a mutating key, --rotate mutating: exit $?"
 check_filled "Secret without a mutating key, --rotate mutating" "${E1}" "$(secret_in_output mutating)"
 
+if run both-invalid; then fail "Secret with both keys invalid: succeeded"; fi
+check_refused "Secret with both keys invalid" "has no valid eviction or mutating key: pass --rotate both"
+run both-invalid --rotate both || fail "Secret with both keys invalid, --rotate both: exit $?"
+check_filled "Secret with both keys invalid, --rotate both" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
+
 if run error; then fail "unreachable cluster: succeeded"; fi
 check_refused "unreachable cluster" "couldn't read the pod-migration-webhook-path Secret"
 
@@ -270,5 +290,10 @@ if run none --rotate all; then fail "unknown --rotate value: succeeded"; fi
 check_refused "unknown --rotate value" "--rotate takes eviction, mutating or both"
 if run none --rotate ""; then fail "empty --rotate value: succeeded"; fi
 check_refused "empty --rotate value" "--rotate needs eviction, mutating or both"
+
+# 7. No secret variable is passed as a command argument in the target script.
+if grep -nE '\<(sed|awk|kubectl|cat|grep|printf|echo)[[:space:]]+.*\$[{]?(EVICTION_SECRET|MUTATING_SECRET|RESOLVED)[}]?' "${TARGET}" | grep -v 'awk '\''{'; then
+  fail "secret variable passed directly as command argument in ${TARGET}"
+fi
 
 echo "PASS: fill-webhook-path-secrets.sh"

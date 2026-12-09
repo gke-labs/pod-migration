@@ -104,15 +104,20 @@ func TestSecretPathServer_ServesEachWebhookOnlyAtItsSecretPath(t *testing.T) {
 		"secret followed by a slash":       EvictionPath + "/" + testEvictionSecret + "/",
 		"secret followed by a segment":     EvictionPath + "/" + testEvictionSecret + "/x",
 		"secret alone":                     "/" + testEvictionSecret,
-		"mutating secret on eviction path": EvictionPath + "/" + testMutatingSecret,
-		"eviction secret on mutating path": SchedulingGatePath + "/" + testEvictionSecret,
-		"secret on an unregistered path":   "/mutate-v1-pod-other/" + testMutatingSecret,
+		"mutating secret on eviction path":     EvictionPath + "/" + testMutatingSecret,
+		"eviction secret on mutating path":     SchedulingGatePath + "/" + testEvictionSecret,
+		"secret on an unregistered path":       "/mutate-v1-pod-other/" + testMutatingSecret,
+		"double slash prefix without secret":   "//" + strings.TrimPrefix(EvictionPath, "/"),
+		"double slash suffix without secret":   EvictionPath + "//",
+		"dot dot traversal without secret":     EvictionPath + "/../" + strings.TrimPrefix(EvictionPath, "/"),
+		"encoded slash without secret":         EvictionPath + "%2F",
+		"encoded slash with wrong secret":      EvictionPath + "%2Fwrong",
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := eviction.calls + gate.calls
 			rec := serveThroughFront(s, target)
-			if rec.Code != http.StatusNotFound {
-				t.Errorf("code = %d, want 404", rec.Code)
+			if rec.Code != http.StatusNotFound && rec.Code != http.StatusTemporaryRedirect {
+				t.Errorf("code = %d, want 404 or redirect", rec.Code)
 			}
 			if eviction.calls+gate.calls != calls {
 				t.Error("a webhook handler was called")
@@ -122,6 +127,20 @@ func TestSecretPathServer_ServesEachWebhookOnlyAtItsSecretPath(t *testing.T) {
 				if strings.Contains(body, leak) {
 					t.Errorf("404 body %q echoes the path", body)
 				}
+			}
+		})
+	}
+
+	for _, method := range []string{http.MethodHead, http.MethodConnect} {
+		t.Run("method "+method, func(t *testing.T) {
+			calls := eviction.calls + gate.calls
+			rec := httptest.NewRecorder()
+			s.front.ServeHTTP(rec, httptest.NewRequest(method, EvictionPath, nil))
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("method %s code = %d, want 404", method, rec.Code)
+			}
+			if eviction.calls+gate.calls != calls {
+				t.Error("a webhook handler was called")
 			}
 		})
 	}
@@ -352,7 +371,8 @@ func TestLoadWebhookPathSecrets(t *testing.T) {
 		"eviction placeholder left in": {content: EvictionWebhookPathSecretPlaceholder, wantErr: "still holds its placeholder"},
 		"mutating placeholder left in": {content: MutatingWebhookPathSecretPlaceholder, wantErr: "still holds its placeholder"},
 		"too short":                    {content: testEvictionSecret[:31], wantErr: "must be 32 to 128 characters long"},
-		"too long":                     {content: strings.Repeat(testEvictionSecret, 3), wantErr: "must be 32 to 128 characters long"},
+		"too long (129 chars)":         {content: strings.Repeat("a", 129), wantErr: "must be 32 to 128 characters long"},
+		"too long (192 chars)":         {content: strings.Repeat(testEvictionSecret, 3), wantErr: "must be 32 to 128 characters long"},
 		"slash":                        {content: testEvictionSecret[:40] + "/" + testEvictionSecret[:10], wantErr: "may only contain"},
 		"percent":                      {content: testEvictionSecret[:40] + "%2F" + testEvictionSecret[:10], wantErr: "may only contain"},
 		"standard base64 with padding": {content: "q83vEjRWeJq8+/DeYWJjZGVmZ2hpamtsbW5vcHFy==", wantErr: "may only contain"},
@@ -439,6 +459,12 @@ func TestValidateWebhookPathSecret_OnlyAcceptsPathSegmentsTheAPIServerAccepts(t 
 	}
 	if err := ValidateWebhookPathSecret(testEvictionSecret); err != nil {
 		t.Fatalf("ValidateWebhookPathSecret rejects a secret from openssl rand -hex 32: %v", err)
+	}
+	if err := ValidateWebhookPathSecret(strings.Repeat("a", 129)); err == nil || !strings.Contains(err.Error(), "must be 32 to 128 characters long") {
+		t.Errorf("ValidateWebhookPathSecret accepts 129 chars: %v", err)
+	}
+	if err := ValidateWebhookPathSecret(strings.Repeat("a", 31)); err == nil || !strings.Contains(err.Error(), "must be 32 to 128 characters long") {
+		t.Errorf("ValidateWebhookPathSecret accepts 31 chars: %v", err)
 	}
 }
 
