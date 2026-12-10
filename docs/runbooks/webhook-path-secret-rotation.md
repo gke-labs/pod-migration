@@ -43,23 +43,6 @@ If the webhook configurations are updated before the controller replicas have re
 | `veviction` (eviction)        | eviction | `Ignore`        | The eviction goes ahead without a migration (a cold eviction).                                                                 |
 | `mpodgate` (gVisor Pods)      | mutating | `Fail`          | Creating a gVisor Pod in a managed namespace is refused. Workload controllers retry.                                           |
 | `mpodgate-runc` (other Pods)  | mutating | `Ignore`        | The Pod is created without the scheduling gate; a replacement starts cold.                                                     |
-| `mpodstatus` (Job Pod status) | mutating | `Ignore`        | A migrating Job Pod's exit code isn't rewritten: the Job counts the Pod as succeeded and doesn't recreate it.                  |
-| `mpodfence` (fenced Pods)     | mutating | `Fail`          | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
-
-Only the webhooks of the rotated secret are affected. Updating the Secret first and confirming that all replicas have reloaded avoids this window, subject to the two operational limits above (applying the webhook configurations before the grace period expires, and avoiding replica restarts mid-rotation).
-
-Because the controller accepts both the active and previous secret during the grace period, webhook calls using the old path or the new path succeed with `200 OK`. However, two operational limits apply:
-
-- **The grace timer starts when each replica reloads, not when the webhook configurations change.** Taking longer than `--webhook-path-secret-grace-period` (default 10m) between applying the Secret and applying the webhook configurations causes the old secret to expire on reloaded replicas. Any subsequent call to the old path answers `404`, which breaks `failurePolicy: Fail` webhooks (`mpodgate` and `mpodfence`).
-- **A replica that restarts mid-rotation has no previous secret.** A replica starting up reads only the newly mounted secret from its volume; it does not inherit the previous in-memory secret. Any call routed to that restarted replica on the old path will answer `404` until webhook configurations are updated.
-
-If the webhook configurations are updated before the controller replicas have reloaded the Secret, calls to un-reloaded replicas will get a `404` until the Secret is reloaded:
-
-| Webhook                       | Secret   | `failurePolicy` | Effect if paths change before controller reloads                                                                               |
-| ----------------------------- | -------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `veviction` (eviction)        | eviction | `Ignore`        | The eviction goes ahead without a migration (a cold eviction).                                                                 |
-| `mpodgate` (gVisor Pods)      | mutating | `Fail`          | Creating a gVisor Pod in a managed namespace is refused. Workload controllers retry.                                           |
-| `mpodgate-runc` (other Pods)  | mutating | `Ignore`        | The Pod is created without the scheduling gate; a replacement starts cold.                                                     |
 | `mpodstatus` (Job Pod status) | mutating | `Ignore`        | A migrating Job Pod's exit code isn't rewritten, so it counts toward `backoffLimit`.                                           |
 | `mpodfence` (fenced Pods)     | mutating | `Fail`          | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
 
