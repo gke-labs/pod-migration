@@ -216,6 +216,24 @@ subjects:
     name: pod-migrate-psengine-controller
     namespace: pod-migration-criu-system
 ---
+# The webhook path secret. /psengine-restore-inject is served only at its path
+# followed by /<secret>, so a caller that can reach the webhook port can't call
+# the webhook without it. Fill in the placeholder, here and in the webhook path,
+# with patches/fill-webhook-path-secrets.sh before applying (see README.md,
+# "Deploy the CRIU Engine").
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pod-migrate-psengine-webhook-path
+  namespace: pod-migration-criu-system
+  labels:
+    app: pod-migrate-psengine
+    pod-migrate.io/component: psengine
+type: Opaque
+stringData:
+  # Quoted so that YAML always reads the value as a string.
+  secret: "<YOUR_WEBHOOK_PATH_SECRET>"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -244,6 +262,7 @@ spec:
             - --leader-elect=true
             - --enable-webhooks=true
             - --holder-image=<YOUR_CRIU_HOLDER_IMAGE>
+            - --webhook-path-secret-file=/etc/pod-migration/webhook-path/secret
           ports:
             - name: webhook
               containerPort: 9443
@@ -272,10 +291,16 @@ spec:
             - name: webhook-cert
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
+            - name: webhook-path
+              mountPath: /etc/pod-migration/webhook-path
+              readOnly: true
       volumes:
         - name: webhook-cert
           secret:
             secretName: pod-migrate-psengine-webhook-cert
+        - name: webhook-path
+          secret:
+            secretName: pod-migrate-psengine-webhook-path
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -488,7 +513,7 @@ webhooks:
       service:
         name: pod-migrate-psengine-webhook
         namespace: pod-migration-criu-system
-        path: /psengine-restore-inject
+        path: /psengine-restore-inject/<YOUR_WEBHOOK_PATH_SECRET>
         port: 443
     rules:
       - apiGroups: [""]
