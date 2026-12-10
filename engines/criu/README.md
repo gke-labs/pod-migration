@@ -1566,6 +1566,8 @@ first (see Upgrading under [Archive signing](#archive-signing)). Set
 bucket for the CRIU engine alone, which grants those two service accounts, by
 UID, and nobody else (see [Storage credentials](#storage-credentials)):
 
+**Webhook path secret.** Like the controller, the engine serves `/psengine-restore-inject` only at its path followed by `/<secret>` and answers `404` to any other path. Fill in the webhook path secret with `patches/fill-webhook-path-secrets.sh`: it keeps the one in the cluster if an earlier release installed it, and generates one otherwise (`<YOUR_WEBHOOK_PATH_SECRET>`). Where your cluster enforces NetworkPolicy, allow only the control plane to reach the engine's webhook port, 9443.
+
 ```bash
 WORKLOAD_POOL="<PROJECT_ID>.svc.id.goog"
 IDENTITY_PROVIDER="https://container.googleapis.com/v1/projects/<PROJECT_ID>/locations/<LOCATION>/clusters/<CLUSTER>"
@@ -1579,9 +1581,10 @@ sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|${ENGINE_IMG}|g" \
     -e "s|<YOUR_CRIU_HOLDER_IMAGE>|${HOLDER_IMG}|g" \
     -e "s|<YOUR_WORKLOAD_POOL>|${WORKLOAD_POOL}|g" \
     -e "s|<YOUR_IDENTITY_PROVIDER>|${IDENTITY_PROVIDER}|g" \
-    engines/criu/deploy/deploy.yaml | kubectl apply -f -
+    engines/criu/deploy/deploy.yaml | patches/fill-webhook-path-secrets.sh | kubectl apply -f -
 # The cluster you just applied deploy.yaml to:
 CRIU_KUBE_CONTEXT="$(kubectl config current-context)" ./patches/setup-criu-storage.sh <PROJECT_ID> <BUCKET_NAME> <REGION>
+kubectl -n pod-migration-criu-system rollout status deployment/pod-migrate-psengine
 kubectl -n pod-migration-criu-system rollout status ds/pod-migrate-agent
 ```
 
