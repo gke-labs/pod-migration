@@ -36,12 +36,28 @@ mkdir -p "${TMP}/bin"
 cat >"${TMP}/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${FAKE_ARGS_LOG}"
-if [[ -n "${FAKE_CONTEXT:-}" ]]; then
-  if [[ "${1:-}" != "--context" || "${2:-}" != "${FAKE_CONTEXT}" ]]; then
-    echo "fake kubectl: expected --context ${FAKE_CONTEXT}: $*" >&2
-    exit 2
-  fi
-  shift 2
+seen_context=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --request-timeout=5s)
+      shift
+      ;;
+    --context)
+      if [[ -z "${FAKE_CONTEXT:-}" || "${2:-}" != "${FAKE_CONTEXT}" ]]; then
+        echo "fake kubectl: expected --context ${FAKE_CONTEXT:-<none>}: $*" >&2
+        exit 2
+      fi
+      seen_context=1
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+if [[ -n "${FAKE_CONTEXT:-}" && "${seen_context}" -ne 1 ]]; then
+  echo "fake kubectl: expected --context ${FAKE_CONTEXT}: $*" >&2
+  exit 2
 fi
 if [[ "${FAKE_STATE}" == "error" ]]; then
   echo "The connection to the server was refused" >&2
@@ -202,10 +218,20 @@ NEW_E="$(secret_in_output eviction)"
 hex64 "${NEW_E}" && [[ "${NEW_E}" != "${E1}" && "${NEW_E}" != "${M1}" ]] || fail "rotate eviction: no new eviction secret"
 check_filled "rotate eviction" "${NEW_E}" "${M1}"
 
-# 4. --rotate both never reads the cluster.
-run error --rotate both || fail "rotate both: exit $?: $(cat "${TMP}/err")"
-if grep -qE '(^|[[:space:]])get[[:space:]]' "${TMP}/kubectl-args"; then fail "rotate both: called kubectl"; fi
-check_filled "rotate both" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
+# 4. --rotate both gives both secrets new values even if kubectl fails,
+# and detects whether the cluster has the Secret.
+run error --rotate both || fail "rotate both unreachable: exit $?: $(cat "${TMP}/err")"
+check_filled "rotate both unreachable" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
+grep -Fq "restart it after applying" "${TMP}/err" || fail "rotate both unreachable: stderr doesn't mention restarting"
+
+run both --rotate both || fail "rotate both with Secret: exit $?: $(cat "${TMP}/err")"
+check_filled "rotate both with Secret" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
+grep -Fq "reload the Secret dynamically" "${TMP}/err" || fail "rotate both with Secret: stderr doesn't mention dynamic reload"
+grep -Fq -- "--request-timeout=5s" "${TMP}/kubectl-args" || fail "kubectl calls did not include --request-timeout=5s"
+
+run none --rotate both || fail "rotate both without Secret: exit $?: $(cat "${TMP}/err")"
+check_filled "rotate both without Secret" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
+grep -Fq "restart it after applying" "${TMP}/err" || fail "rotate both without Secret: stderr doesn't mention restarting"
 
 # 5. The environment sets a secret that the cluster doesn't hold yet, or that
 # --rotate names (a rollback), and may repeat the cluster's.

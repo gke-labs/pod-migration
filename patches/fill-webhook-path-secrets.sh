@@ -42,8 +42,10 @@
 #
 # It never prints a secret or puts one on a command line, and writes nothing
 # to stdout unless every check passes. The output holds the secrets: keep it
-# out of version control and shared storage. After changing a secret, restart
-# the affected component (see docs/runbooks/webhook-path-secret-rotation.md).
+# out of version control and shared storage. When rotating secrets on a running
+# cluster, the controller reloads them dynamically (see
+# docs/runbooks/webhook-path-secret-rotation.md); after changing the CRIU engine's
+# secret, restart the engine.
 
 set -euo pipefail
 
@@ -68,8 +70,9 @@ Options:
   --rotate WHICH     Give the eviction secret, the mutating secret, the CRIU
                      engine secret, both controller secrets, or all secrets a
                      new value. With both or all, the respective cluster Secrets
-                     aren't read. Restart the affected components after applying
-                     the output.
+                     aren't read. Running controller replicas reload dynamically
+                     (see docs/runbooks/webhook-path-secret-rotation.md); restart
+                     the CRIU engine after applying its new secret.
   --context CONTEXT  kubectl context of the cluster (default: current context);
                      apply the output with the same context
   -h, --help         Show this help message
@@ -85,7 +88,7 @@ EOF
 }
 
 ROTATE=""
-KUBECTL=(kubectl)
+KUBECTL=(kubectl --request-timeout=5s)
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --rotate)
@@ -207,6 +210,12 @@ if [[ "${HAS_EVICTION}" -eq 1 ]]; then
           exit 1
         fi
       done
+    fi
+  else
+    # Both secrets are rotating. If the cluster is reachable and already has the
+    # Secret, running controller replicas will reload it dynamically.
+    if found="$("${KUBECTL[@]}" -n "${NAMESPACE}" get secret "${SECRET_NAME}" --ignore-not-found -o name 2>/dev/null)" && [[ -n "${found}" ]]; then
+      CLUSTER_HAS_SECRET=1
     fi
   fi
 
@@ -334,10 +343,7 @@ if [[ "${HAS_CRIU}" -eq 1 ]]; then
 fi
 
 # The secrets reach awk through its environment, not its command line.
-PM_EVICTION_SECRET="${EVICTION_SECRET}" \
-PM_MUTATING_SECRET="${MUTATING_SECRET}" \
-PM_CRIU_SECRET="${CRIU_SECRET}" \
-awk '{
+PM_EVICTION_SECRET="${EVICTION_SECRET}" PM_MUTATING_SECRET="${MUTATING_SECRET}" PM_CRIU_SECRET="${CRIU_SECRET}" awk '{
   if (ENVIRON["PM_EVICTION_SECRET"] != "") {
     gsub(/<YOUR_EVICTION_WEBHOOK_PATH_SECRET>/, ENVIRON["PM_EVICTION_SECRET"])
   }
@@ -367,7 +373,11 @@ fi
 echo "Webhook path secrets: ${summary}." >&2
 
 if [[ "${HAS_EVICTION}" -eq 1 && ("${EVICTION_SOURCE}" != "kept the cluster's" || "${MUTATING_SOURCE}" != "kept the cluster's") ]]; then
-  echo "If the controller is already running, restart it after applying the output: kubectl -n ${NAMESPACE} rollout restart deployment/pod-migration-controller" >&2
+  if [[ "${CLUSTER_HAS_SECRET}" -eq 1 ]]; then
+    echo "Running controller replicas reload the Secret dynamically. Apply the Secret first, wait for replicas to reload, then apply the webhook configurations (see docs/runbooks/webhook-path-secret-rotation.md)." >&2
+  else
+    echo "If the controller is already running, restart it after applying the output: kubectl -n ${NAMESPACE} rollout restart deployment/pod-migration-controller" >&2
+  fi
 fi
 if [[ "${HAS_CRIU}" -eq 1 && "${CRIU_SOURCE}" != "kept the cluster's" ]]; then
   echo "If the CRIU engine is already running, restart it after applying the output: kubectl -n ${CRIU_NAMESPACE} rollout restart deployment/pod-migrate-psengine" >&2

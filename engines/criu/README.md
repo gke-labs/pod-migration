@@ -1094,7 +1094,20 @@ agent's log does. The reasons:
 | `ArchiveDigestMismatch`        | `spec.json` or `checkpoint.tar` doesn't match the digests in the signed manifest.                                                                                               |
 | `ArchiveRejected`              | The archive exceeded a download, unpack or `rootfs-diff.tar` byte, entry, name-length or header-metadata limit, contained a disallowed entry (`..` traversal, absolute path, symlink, hardlink, device node, FIFO, or sparse entry), or `checkpoint.tar` was unreadable or missing required checkpoint files. The `rootfs-diff.tar` limits are checked only here, at restore, not when the checkpoint is taken. Truncated or corrupt `rootfs-diff.tar` streams and other malformed-archive errors still report `RestoreFailed`. |
 | `NodePostureUnsafe`            | The node's containerd has a known unsafe restore path, or wasn't confirmed safe with CRIU installed within 30 s (C10 R4); see the node's `pod-migrate.io/criu-reason`.          |
+| `RestoreIncompatibleNode` | A genuine archive, refused because this node's CPU model (`model name` in `/proc/cpuinfo`) isn't the one recorded in its manifest (#294). The PodMigrationJob concludes with this reason instead of `FallbackToColdStart`; see below. |
 | `RestoreFailed`                | Any other failure.                                                                                                                                                              |
+
+For `RestoreIncompatibleNode` only, the PodMigrationJob's `Restored`
+condition takes the reason too, and the controller records
+`RestoreIncompatibleNode` Warning events on the job and on the pod whose
+message starts with
+`engine=criu fact=cpu-model node=<node> sourceNode=<node>: `, for
+controllers that place workloads to read (see [Signals for external
+controllers](../../README.md#signals-for-external-controllers)). The agent's
+own `RestoreFailed` event on the pod names both CPU models. The replacement
+still starts cold, as for any refusal. The admission policy on
+`pod-migrate.io/psengine-restore-reason` doesn't list values, so this reason
+needed no policy change, and is as protected as the others.
 
 **Upgrading.** An agent from before archive signing can't read a signed
 manifest, and an agent with it refuses an unsigned one, so a migration whose
@@ -1305,6 +1318,15 @@ The engine's readiness on the target (`pod-migrate.io/criu-ready`) isn't a
 constraint yet: a node whose agent reports `criu-ready=false`, or a labeled
 node whose agent stopped and left its labels, still meets them, and its
 restore falls back to a cold start as before.
+
+**When no compatible node takes the replacement.** The job concludes
+`PlacementTimeout`, as described in the main README, and its condition and
+Warning events start with `engine=criu requirements=<keys>: `, naming the
+label keys above that the nodes that could take the replacement fail: for
+example `criu.pod-migrate.io/kernel-version-code` for a node with an older
+kernel, or `missing-cpu.criu.pod-migrate.io/avx512f` for one without AVX-512.
+More than 8 flag keys are listed as `missing-cpu.criu.pod-migrate.io/*`
+(#294).
 
 **Limits.** Node labels only exist once the agent has published them, so:
 
