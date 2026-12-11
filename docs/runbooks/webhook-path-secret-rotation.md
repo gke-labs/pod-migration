@@ -249,24 +249,25 @@ During a rotation, replicas reload within minutes and accept previous secrets du
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
    ```
 3. If they don't agree, a manifest was applied with other values, or without its placeholders filled in. Fill it in again with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values. If it reports that the Secret has no valid key, pass `--rotate` with the key it names, or `both`. Apply the Secret, wait for reload, and apply the configurations as in Step 3.
-4. If they agree and every replica has reloaded the secret, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443.
+4. If they agree and every replica has reloaded the secret, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)).
 
 ## 8. If Unexpected Requests Reach the Webhooks
 
 The `PodMigrationWebhookUnexpectedRequests` alert (`info`) fires when, for 30 minutes, requests for a webhook that carry another secret keep getting a `404` while other calls to the same webhook succeed, or requests keep arriving on other paths (`webhook="unknown"`), a webhook's path without a secret included. A rotation's minute or two of rejected calls doesn't reach the alert.
 
-1. A controller replica may have failed to reload the Secret. Check replica logs for reload errors (`failed to reload webhook path secrets`), or restart the deployment to force a clean reload:
+1. Check that the webhook configurations and the Secret agree, as in [Verification](#4-verification) step 1. If the webhook configurations were reverted to plain paths without secrets, requests to those bare paths are rejected with `webhook="unknown"` (and never match `PodMigrationWebhookRequestsRejected`). Re-apply the configurations with `patches/fill-webhook-path-secrets.sh` as in Step 2 and Step 3.
+2. A controller replica may have failed to reload the Secret. Check replica logs for reload errors (`failed to reload webhook path secrets`), or restart the deployment to force a clean reload:
    ```bash
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
    ```
-2. Otherwise something other than the API server calls the webhook port. Look for another webhook configuration that still calls the controller, with paths it no longer serves, for example from an earlier install or under another name:
+3. Otherwise something other than the API server calls the webhook port. Look for another webhook configuration that still calls the controller, with paths it no longer serves, for example from an earlier install or under another name:
    ```bash
    kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations \
      -o jsonpath='{range .items[*]}{.kind}/{.metadata.name}{"\t"}{.webhooks[*].clientConfig.service.namespace}{"\n"}{end}' | grep pod-migration-system
    ```
    Only `mutating-webhook-configuration` and `validating-webhook-configuration` should be listed. Remove any other, or fill it in as in Step 2.
-3. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443. With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
-4. If whatever sends the requests may have seen a secret (a compromise or leak), rotate it as in [Procedure](#3-procedure). **Important:** When rotating after a compromise, the previous secret must not remain valid during the grace period. Immediately after applying the new webhook configurations in Step 3, restart the controller deployment:
+4. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)). With network policy logging, for example on GKE Dataplane V2, the denied connections then show where the requests come from.
+5. If whatever sends the requests may have seen a secret (a compromise or leak), rotate it as in [Procedure](#3-procedure). **Important:** When rotating after a compromise, the previous secret must not remain valid during the grace period. Immediately after applying the new webhook configurations in Step 3, restart the controller deployment:
    ```bash
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
    ```

@@ -98,24 +98,32 @@ func TestSecretPathServer_ServesEachWebhookOnlyAtItsSecretPath(t *testing.T) {
 		t.Fatalf("scheduling gate secret path: code=%d calls=%d, want 200 and one call", rec.Code, gate.calls)
 	}
 
-	for name, target := range map[string]string{
-		"no secret":                        EvictionPath,
-		"no secret, trailing slash":        EvictionPath + "/",
-		"wrong secret":                     EvictionPath + "/" + strings.Repeat("0", len(testEvictionSecret)),
-		"secret cut short":                 EvictionPath + "/" + testEvictionSecret[:len(testEvictionSecret)-1],
-		"secret with a character added":    EvictionPath + "/" + testEvictionSecret + "0",
-		"secret followed by a slash":       EvictionPath + "/" + testEvictionSecret + "/",
-		"secret followed by a segment":     EvictionPath + "/" + testEvictionSecret + "/x",
-		"secret alone":                     "/" + testEvictionSecret,
-		"mutating secret on eviction path": EvictionPath + "/" + testMutatingSecret,
-		"eviction secret on mutating path": SchedulingGatePath + "/" + testEvictionSecret,
-		"secret on an unregistered path":   "/mutate-v1-pod-other/" + testMutatingSecret,
+	for name, tc := range map[string]struct {
+		target   string
+		wantCode int
+	}{
+		"no secret":                          {target: EvictionPath, wantCode: http.StatusNotFound},
+		"no secret, trailing slash":          {target: EvictionPath + "/", wantCode: http.StatusNotFound},
+		"wrong secret":                       {target: EvictionPath + "/" + strings.Repeat("0", len(testEvictionSecret)), wantCode: http.StatusNotFound},
+		"secret cut short":                   {target: EvictionPath + "/" + testEvictionSecret[:len(testEvictionSecret)-1], wantCode: http.StatusNotFound},
+		"secret with a character added":      {target: EvictionPath + "/" + testEvictionSecret + "0", wantCode: http.StatusNotFound},
+		"secret followed by a slash":         {target: EvictionPath + "/" + testEvictionSecret + "/", wantCode: http.StatusNotFound},
+		"secret followed by a segment":       {target: EvictionPath + "/" + testEvictionSecret + "/x", wantCode: http.StatusNotFound},
+		"secret alone":                       {target: "/" + testEvictionSecret, wantCode: http.StatusNotFound},
+		"mutating secret on eviction path":   {target: EvictionPath + "/" + testMutatingSecret, wantCode: http.StatusNotFound},
+		"eviction secret on mutating path":   {target: SchedulingGatePath + "/" + testEvictionSecret, wantCode: http.StatusNotFound},
+		"secret on an unregistered path":     {target: "/mutate-v1-pod-other/" + testMutatingSecret, wantCode: http.StatusNotFound},
+		"double slash prefix without secret": {target: "//" + strings.TrimPrefix(EvictionPath, "/"), wantCode: http.StatusTemporaryRedirect},
+		"double slash suffix without secret": {target: EvictionPath + "//", wantCode: http.StatusTemporaryRedirect},
+		"dot dot traversal without secret":   {target: EvictionPath + "/../" + strings.TrimPrefix(EvictionPath, "/"), wantCode: http.StatusTemporaryRedirect},
+		"encoded slash without secret":       {target: EvictionPath + "%2F", wantCode: http.StatusNotFound},
+		"encoded slash with wrong secret":    {target: EvictionPath + "%2Fwrong", wantCode: http.StatusNotFound},
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := eviction.calls + gate.calls
-			rec := serveThroughFront(s, target)
-			if rec.Code != http.StatusNotFound {
-				t.Errorf("code = %d, want 404", rec.Code)
+			rec := serveThroughFront(s, tc.target)
+			if rec.Code != tc.wantCode {
+				t.Errorf("code = %d, want %d", rec.Code, tc.wantCode)
 			}
 			if eviction.calls+gate.calls != calls {
 				t.Error("a webhook handler was called")
@@ -125,6 +133,63 @@ func TestSecretPathServer_ServesEachWebhookOnlyAtItsSecretPath(t *testing.T) {
 				if strings.Contains(body, leak) {
 					t.Errorf("404 body %q echoes the path", body)
 				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		method   string
+		target   string
+		wantCode int
+		wantCall bool
+	}{
+		{
+			name:     "HEAD with secret",
+			method:   http.MethodHead,
+			target:   EvictionPath + "/" + testEvictionSecret,
+			wantCode: http.StatusOK,
+			wantCall: true,
+		},
+		{
+			name:     "CONNECT with secret path",
+			method:   http.MethodConnect,
+			target:   EvictionPath + "/" + testEvictionSecret,
+			wantCode: http.StatusOK,
+			wantCall: true,
+		},
+		{
+			name:     "CONNECT with asterisk target",
+			method:   http.MethodConnect,
+			target:   "*",
+			wantCode: http.StatusBadRequest,
+			wantCall: false,
+		},
+		{
+			name:     "CONNECT with authority target",
+			method:   http.MethodConnect,
+			target:   "example.com:443",
+			wantCode: http.StatusNotFound,
+			wantCall: false,
+		},
+		{
+			name:     "CONNECT with absolute URI and secret",
+			method:   http.MethodConnect,
+			target:   "http://example.com" + EvictionPath + "/" + testEvictionSecret,
+			wantCode: http.StatusNotFound,
+			wantCall: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := eviction.calls + gate.calls
+			rec := httptest.NewRecorder()
+			s.front.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+			if rec.Code != tc.wantCode {
+				t.Errorf("method %s code = %d, want %d", tc.method, rec.Code, tc.wantCode)
+			}
+			called := eviction.calls+gate.calls > calls
+			if called != tc.wantCall {
+				t.Errorf("method %s handler called = %v, want %v", tc.method, called, tc.wantCall)
 			}
 		})
 	}
@@ -355,7 +420,8 @@ func TestLoadWebhookPathSecrets(t *testing.T) {
 		"eviction placeholder left in": {content: EvictionWebhookPathSecretPlaceholder, wantErr: "still holds its placeholder"},
 		"mutating placeholder left in": {content: MutatingWebhookPathSecretPlaceholder, wantErr: "still holds its placeholder"},
 		"too short":                    {content: testEvictionSecret[:31], wantErr: "must be 32 to 128 characters long"},
-		"too long":                     {content: strings.Repeat(testEvictionSecret, 3), wantErr: "must be 32 to 128 characters long"},
+		"too long (129 chars)":         {content: strings.Repeat("a", 129), wantErr: "must be 32 to 128 characters long"},
+		"too long (192 chars)":         {content: strings.Repeat(testEvictionSecret, 3), wantErr: "must be 32 to 128 characters long"},
 		"slash":                        {content: testEvictionSecret[:40] + "/" + testEvictionSecret[:10], wantErr: "may only contain"},
 		"percent":                      {content: testEvictionSecret[:40] + "%2F" + testEvictionSecret[:10], wantErr: "may only contain"},
 		"standard base64 with padding": {content: "q83vEjRWeJq8+/DeYWJjZGVmZ2hpamtsbW5vcHFy==", wantErr: "may only contain"},
@@ -442,6 +508,12 @@ func TestValidateWebhookPathSecret_OnlyAcceptsPathSegmentsTheAPIServerAccepts(t 
 	}
 	if err := ValidateWebhookPathSecret(testEvictionSecret); err != nil {
 		t.Fatalf("ValidateWebhookPathSecret rejects a secret from openssl rand -hex 32: %v", err)
+	}
+	if err := ValidateWebhookPathSecret(strings.Repeat("a", 129)); err == nil || !strings.Contains(err.Error(), "must be 32 to 128 characters long") {
+		t.Errorf("ValidateWebhookPathSecret accepts 129 chars: %v", err)
+	}
+	if err := ValidateWebhookPathSecret(strings.Repeat("a", 31)); err == nil || !strings.Contains(err.Error(), "must be 32 to 128 characters long") {
+		t.Errorf("ValidateWebhookPathSecret accepts 31 chars: %v", err)
 	}
 }
 
