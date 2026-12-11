@@ -17,8 +17,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -41,8 +38,7 @@ import (
 const GKEPodSnapshotsName = "gke-pod-snapshots"
 
 const (
-	gkeGroup   = "podsnapshot.gke.io"
-	gkeVersion = "v1"
+	gkeGroup = "podsnapshot.gke.io"
 
 	// gkeRuntimeClass is the runtime class GKE Pod Snapshots supports.
 	gkeRuntimeClass = "gvisor"
@@ -51,10 +47,6 @@ const (
 	// agent creates a pod's sandbox, a snapshot name in it means "restore
 	// from that snapshot", and an empty value means "start cold".
 	gkeRestoreAnnotation = "podsnapshot.gke.io/ps-name"
-
-	// migrationEnabledLabel opts a pod into migration. The generated policy
-	// selects the pods that carry it.
-	migrationEnabledLabel = "pod-migration.gke.io/enabled"
 )
 
 // GKEPodSnapshots is the GKE Pod Snapshots engine, for gVisor pods. Each
@@ -215,114 +207,45 @@ func (*GKEPodSnapshots) NamespaceResources(pm *pmv1alpha1.PodMigration) ([]*unst
 	if pm == nil {
 		return nil, errors.New("rendering namespace resources for a nil PodMigration")
 	}
-	location := pm.Spec.Storage.Location
-	bucket, path, err := util.ParseStorageLocation(location)
-	if err != nil {
-		return nil, &StorageLocationError{
-			Location: location,
-			Message:  err.Error(),
-		}
-	}
-	gcs := map[string]interface{}{
-		"bucket": bucket,
-	}
-	if path != "" {
-		gcs["path"] = path
-	}
+	var extraGCS map[string]interface{}
 	if pm.Spec.Storage.TokenSource != "" {
 		tokenSource := strings.TrimSpace(pm.Spec.Storage.TokenSource)
 		switch tokenSource {
 		case "podKSA", "federatedP4SA":
-			gcs["tokenSource"] = tokenSource
+			extraGCS = map[string]interface{}{"tokenSource": tokenSource}
 		default:
 			return nil, &StorageLocationError{
-				Location: location,
+				Location: pm.Spec.Storage.Location,
 				Message:  fmt.Sprintf("invalid tokenSource: %q (must be podKSA or federatedP4SA)", tokenSource),
 			}
 		}
 	}
-
-	storageConfigName := PodSnapshotStorageConfigName(pm.Namespace, pm.Name)
-	storageConfig := &unstructured.Unstructured{}
-	storageConfig.SetGroupVersionKind(gkeGVK("PodSnapshotStorageConfig"))
-	storageConfig.SetName(storageConfigName)
-	storageConfig.SetLabels(map[string]string{OwnerUIDLabel: string(pm.UID)})
-	storageConfig.Object["spec"] = map[string]interface{}{
-		"snapshotStorageConfig": map[string]interface{}{
-			"gcs": gcs,
-		},
-	}
-
-	policy := &unstructured.Unstructured{}
-	policy.SetGroupVersionKind(gkeGVK("PodSnapshotPolicy"))
-	policy.SetName(PodSnapshotPolicyName(pm.Name))
-	policy.SetNamespace(pm.Namespace)
-	policy.Object["spec"] = map[string]interface{}{
-		"storageConfigName": storageConfigName,
-		"selector": map[string]interface{}{
-			"matchExpressions": []interface{}{
-				map[string]interface{}{
-					"key":      migrationEnabledLabel,
-					"operator": "In",
-					"values":   []interface{}{"true"},
-				},
-			},
-		},
-		"triggerConfig": map[string]interface{}{
-			"type":           "manual",
-			"postCheckpoint": "stop",
-		},
-	}
-
-	return []*unstructured.Unstructured{storageConfig, policy}, nil
+	return renderPodSnapshotNamespaceResources(pm, podSnapshotResourcesSpec{
+		Group:             gkeGroup,
+		StorageConfigName: PodSnapshotStorageConfigName(pm.Namespace, pm.Name),
+		PolicyName:        PodSnapshotPolicyName(pm.Name),
+		ExtraGCSFields:    extraGCS,
+	})
 }
 
 // OrderRestore implements RestoreOrderer: it sets the restore annotation to
 // the job's snapshot.
 func (*GKEPodSnapshots) OrderRestore(pod *corev1.Pod, job *pmv1alpha1.PodMigrationJob) error {
-	if pod == nil || job == nil {
-		return errors.New("ordering a restore needs a pod and a job")
-	}
-	if job.Status.SnapshotRef == "" {
-		return fmt.Errorf("job %s/%s has no snapshot to restore", job.Namespace, job.Name)
-	}
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
-	pod.Annotations[gkeRestoreAnnotation] = job.Status.SnapshotRef
-	return nil
+	return orderRestoreAnnotation(gkeRestoreAnnotation, pod, job)
 }
 
 // OrderColdStartBypass implements RestoreOrderer: an empty restore
 // annotation makes GKE Pod Snapshots start the pod cold, even when a
 // snapshot matches it. It also replaces a stale snapshot name.
 func (*GKEPodSnapshots) OrderColdStartBypass(pod *corev1.Pod) error {
-	if pod == nil {
-		return errors.New("ordering a cold start needs a pod")
-	}
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
-	pod.Annotations[gkeRestoreAnnotation] = ""
-	return nil
+	return orderColdStartBypassAnnotation(gkeRestoreAnnotation, pod)
 }
 
 // InspectRestoreOrder implements RestoreOrderer: a non-empty
 // podsnapshot.gke.io/ps-name annotation orders a restore of that snapshot, and
 // an explicit empty value orders a cold-start bypass.
 func (*GKEPodSnapshots) InspectRestoreOrder(pod *corev1.Pod) (snapshotRef string, coldStartBypass bool, present bool) {
-	if pod == nil || pod.Annotations == nil {
-		return "", false, false
-	}
-	val, exists := pod.Annotations[gkeRestoreAnnotation]
-	if !exists {
-		return "", false, false
-	}
-	trimmed := strings.TrimSpace(val)
-	if trimmed == "" {
-		return "", true, true
-	}
-	return trimmed, false, true
+	return inspectRestoreOrderAnnotation(gkeRestoreAnnotation, pod)
 }
 
 // Placement implements PlacementAdvisor. A gVisor checkpoint restored on a
@@ -451,17 +374,11 @@ func podReady(pod *corev1.Pod) bool {
 // the PodMigration namespace/name. It's a hash, so PodMigrations with the
 // same name in different namespaces don't collide.
 func PodSnapshotStorageConfigName(namespace, name string) string {
-	h := sha256.New()
-	h.Write([]byte(fmt.Sprintf("%s/%s", namespace, name)))
-	return fmt.Sprintf("pssc-%s", hex.EncodeToString(h.Sum(nil))[:16])
+	return podSnapshotStorageConfigName("pssc-", namespace, name)
 }
 
 // PodSnapshotPolicyName names the PodSnapshotPolicy of the PodMigration
 // name, in the PodMigration's namespace.
 func PodSnapshotPolicyName(name string) string {
 	return fmt.Sprintf("psp-%s-manual", name)
-}
-
-func gkeGVK(kind string) schema.GroupVersionKind {
-	return schema.GroupVersionKind{Group: gkeGroup, Version: gkeVersion, Kind: kind}
 }
