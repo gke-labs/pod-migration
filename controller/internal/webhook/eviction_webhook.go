@@ -287,8 +287,9 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 	// cut into an active migration or gate a replacement mid-flight.
 	//
 	// Note: req.UserInfo.Username is populated by the kube-apiserver in AdmissionReview.
-	// The webhook trusts this field because the API server is the only caller reaching
-	// this endpoint (protected via mTLS, NetworkPolicy, and path secret; see #384).
+	// The webhook trusts this field because the webhook is served only at its path
+	// secret (#384), so only the API server can call it, and the optional NetworkPolicy
+	// (#389) narrows that further.
 	// Delegating caller filtering to API server matchConditions on veviction would cause
 	// VPA evictions to bypass the webhook entirely, forfeiting the active-job and
 	// restoring-job checks above as well as the skipped metric and event signals.
