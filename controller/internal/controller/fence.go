@@ -401,23 +401,12 @@ func (r *PodMigrationJobReconciler) triggerFailure(job *pmv1alpha1.PodMigrationJ
 func (r *PodMigrationJobReconciler) failSnapshotting(ctx context.Context, req ctrl.Request, job, origJob *pmv1alpha1.PodMigrationJob, reason, message string) (ctrl.Result, error) {
 	log.FromContext(ctx).Info("Failing migration job before its checkpoint completed", "reason", reason, "message", message)
 	_ = r.getSnapshotProvider(job).Cleanup(ctx, job, job.Spec.PodRef.Name)
-	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-	now := metav1.Now()
-	job.Status.CompletionTime = &now
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: job.Generation,
-	})
-	if err := r.patchStatus(ctx, job, origJob); err != nil {
+	if err := r.failJob(ctx, job, origJob, failJobOptions{
+		Reason:  reason,
+		Message: message,
+	}); err != nil {
 		return r.handleStatusError(ctx, err, "Failed to update job status to Failed")
 	}
-	metrics.MarkPMJInactive(req.NamespacedName.String())
-	metrics.RecordOutcome("failed")
-	r.recordPreviousPhaseDuration(job, pmv1alpha1.PodMigrationJobPhaseSnapshotting)
-	r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "%s", message)
 	return ctrl.Result{Requeue: true}, nil
 }
 
@@ -789,27 +778,14 @@ func (r *PodMigrationJobReconciler) finalizeSourceFence(ctx context.Context, job
 	// allows eviction instead of rejecting with 429 (#167), and resolveSourceFence
 	// applies the standard failure settlement rules.
 	if !invariants.IsTerminalPhase(job.Status.Phase) {
-		prevPhase := job.Status.Phase
-		job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-		now := metav1.Now()
-		if job.Status.CompletionTime == nil {
-			job.Status.CompletionTime = &now
-		}
-		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-			Type:               "Ready",
-			Status:             metav1.ConditionFalse,
-			Reason:             "Deleted",
-			Message:            "PodMigrationJob was deleted before migration completed",
-			ObservedGeneration: job.Generation,
-		})
-		if err := r.patchStatus(ctx, job, origJob); err != nil {
+		if err := r.failJob(ctx, job, origJob, failJobOptions{
+			Reason:  "Deleted",
+			Message: "PodMigrationJob was deleted before migration completed",
+			Outcome: "deleted",
+		}); err != nil {
 			return ctrl.Result{}, err
 		}
 		*origJob = *job.DeepCopy()
-		metrics.MarkPMJInactive(job.Namespace + "/" + job.Name)
-		metrics.RecordOutcome("deleted")
-		r.recordPreviousPhaseDuration(job, prevPhase)
-		r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "PodMigrationJob was deleted before migration completed")
 	}
 
 	res, handled, err := r.resolveSourceFence(ctx, job, origJob)
