@@ -1095,4 +1095,5 @@ Reference Prometheus alerting rules are packaged in [`monitoring/prometheus-rule
 ## 9. Releases & Licensing
 
 - **Release Process**: Step-by-step instructions for building, validating, and publishing official releases are documented in [docs/release-process.md](docs/release-process.md).
+- **Engine Benchmarks**: The v0.1.0-alpha comparative benchmark of CRIU against GKE Pod Snapshots across counter and stateful workloads is documented in [docs/benchmarks/v0.1.0-alpha.md](docs/benchmarks/v0.1.0-alpha.md).
 - **Third-Party Licenses & GPL Source Availability**: The complete software inventory of published container images, license disclosures, and instructions for obtaining matching GPL/LGPL source code are documented in [docs/third-party-licenses.md](docs/third-party-licenses.md).
