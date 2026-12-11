@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -27,6 +28,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1753,5 +1755,427 @@ func TestPodGateInjector_OperatorOwned_APIReaderFallback_OwnerForbidden_ScrubsAn
 	}
 	if !scrubbedAssignedPMJ {
 		t.Errorf("Expected assigned-pmj annotation to be scrubbed, got patches: %+v", resp.Patches)
+	}
+}
+
+func TestRestoreOriginContainerResources(t *testing.T) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+				{
+					Name: "sidecar",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Origin resources recorded from source pod (e.g. rightsized to 500m / 1Gi)
+	originRecs := []pmv1alpha1.ContainerResourceRecord{
+		{
+			Name: "worker",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+			},
+		},
+		{
+			Name: "sidecar",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("50m"),
+			},
+		},
+	}
+
+	restored := restoreOriginContainerResources(pod, originRecs)
+	if restored != 1 {
+		t.Fatalf("restoreOriginContainerResources returned %d, want 1 container mutated", restored)
+	}
+
+	worker := pod.Spec.Containers[0]
+	if worker.Resources.Requests[corev1.ResourceCPU] != resource.MustParse("500m") {
+		t.Errorf("worker request CPU = %v, want 500m", worker.Resources.Requests[corev1.ResourceCPU])
+	}
+	if worker.Resources.Requests[corev1.ResourceMemory] != resource.MustParse("1Gi") {
+		t.Errorf("worker request Memory = %v, want 1Gi", worker.Resources.Requests[corev1.ResourceMemory])
+	}
+	if worker.Resources.Limits[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("worker limit Memory = %v, want 2Gi", worker.Resources.Limits[corev1.ResourceMemory])
+	}
+
+	// Idempotent: second call restores 0 because values already match
+	if second := restoreOriginContainerResources(pod, originRecs); second != 0 {
+		t.Errorf("second restore call returned %d, want 0", second)
+	}
+
+	// Semantic equality check: 1024Mi == 1Gi, 500m == 0.5; .Cmp equality reports no change (#332)
+	podEquiv := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "worker",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("0.5"),
+							corev1.ResourceMemory: resource.MustParse("1024Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("2048Mi"),
+						},
+					},
+				},
+				{
+					Name: "sidecar",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("50m"),
+						},
+					},
+				},
+			},
+		},
+	}
+	if equivRestored := restoreOriginContainerResources(podEquiv, originRecs); equivRestored != 0 {
+		t.Errorf("restoreOriginContainerResources returned %d for semantically equal quantities, want 0", equivRestored)
+	}
+
+	// Nil / empty checks
+	if restoreOriginContainerResources(nil, originRecs) != 0 {
+		t.Errorf("nil pod should return 0")
+	}
+	if restoreOriginContainerResources(pod, nil) != 0 {
+		t.Errorf("nil originRecs should return 0")
+	}
+}
+
+// TestPodGateInjector_Handle_RestoresOriginContainerResources tests the Handle wiring (#332 item 5):
+// when a replacement pod is admitted with an assigned PMJ in Restoring phase carrying OriginContainerResources,
+// Handle must generate patches restoring the origin resources. When the PMJ is Failed or lacks a snapshot ref,
+// it must NOT restore old resources, allowing the replacement to run with its newly recommended sizes.
+func TestPodGateInjector_Handle_RestoresOriginContainerResources(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	namespace := "default"
+	pmjName := "pmj-warm-restore"
+
+	pmj := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pmjName,
+			Namespace: namespace,
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-123",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseRestoring,
+			SnapshotRef: "snapshot-123",
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+
+	// Workload owner (ReplicaSet)
+	isController := true
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs",
+			Namespace: namespace,
+			UID:       "rs-uid-123",
+		},
+	}
+
+	// Replacement pod with VPA-downsized specs (100m / 256Mi)
+	replacementPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-repl",
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app":                          "web",
+				"pod-migration.gke.io/enabled": "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "web-rs",
+					UID:        "rs-uid-123",
+					Controller: &isController,
+				},
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "web:latest",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&pmv1alpha1.PodMigrationJob{}, util.PMJParentKeyIndexKey, util.PMJParentKeyIndexValue).
+		WithIndex(&corev1.Pod{}, util.PodAssignedPMJIndexKey, util.PodAssignedPMJIndexValue).
+		WithObjects(pmj, rs).
+		Build()
+	injector := &PodGateInjector{
+		Client:    fakeClient,
+		APIReader: fakeClient,
+		decoder:   admission.NewDecoder(scheme),
+	}
+
+	podBytes, err := json.Marshal(replacementPod)
+	if err != nil {
+		t.Fatalf("failed to marshal replacement pod: %v", err)
+	}
+
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-req-uid"),
+			Namespace: namespace,
+			Name:      "web-rs-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: podBytes,
+			},
+		},
+	}
+
+	resp := injector.Handle(context.Background(), req)
+	if !resp.Allowed {
+		t.Fatalf("Handle rejected admission: %v", resp.Result)
+	}
+
+	// Verify patches contain resource restorations
+	var restoredCPU, restoredMemReq, restoredMemLim bool
+	for _, p := range resp.Patches {
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			valStr := fmt.Sprintf("%v", p.Value)
+			if strings.Contains(valStr, "500m") {
+				restoredCPU = true
+			}
+			if strings.Contains(valStr, "1Gi") {
+				restoredMemReq = true
+			}
+			if strings.Contains(valStr, "2Gi") {
+				restoredMemLim = true
+			}
+		}
+	}
+	if !restoredCPU || !restoredMemReq || !restoredMemLim {
+		t.Errorf("Handle failed to restore container resources on warm replacement; patches = %+v", resp.Patches)
+	}
+
+	// Edge case 1: replacement matching an active PMJ in Snapshotting (even with SnapshotRef set)
+	// must be gated and assigned to the PMJ, but must NOT restore origin resources (#332 item 1).
+	// This pins the phase requirement (Evicting/Restoring) independently of SnapshotRef != "".
+	snapshottingNamespace := "snap-ns"
+	pmjSnapshotting := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pmj-snapshotting",
+			Namespace: snapshottingNamespace,
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs-snap",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-snap",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod-snap"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseSnapshotting,
+			SnapshotRef: "snapshot-active-123", // Set: snapshot ref present but phase is still Snapshotting
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+	rsSnap := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-snap",
+			Namespace: snapshottingNamespace,
+			UID:       "rs-uid-snap",
+		},
+	}
+	_ = fakeClient.Create(context.Background(), pmjSnapshotting)
+	_ = fakeClient.Create(context.Background(), rsSnap)
+
+	snapPod := replacementPod.DeepCopy()
+	snapPod.Namespace = snapshottingNamespace
+	snapPod.Name = "web-rs-snap-repl"
+	snapPod.OwnerReferences[0].Name = "web-rs-snap"
+	snapPod.OwnerReferences[0].UID = "rs-uid-snap"
+	snapBytes, _ := json.Marshal(snapPod)
+
+	reqSnap := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-snap-uid"),
+			Namespace: snapshottingNamespace,
+			Name:      "web-rs-snap-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: snapBytes,
+			},
+		},
+	}
+	respSnap := injector.Handle(context.Background(), reqSnap)
+	if !respSnap.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respSnap.Result)
+	}
+
+	var assignedToPMJ, hasGate bool
+	for _, p := range respSnap.Patches {
+		if strings.Contains(p.Path, "/metadata/annotations") && strings.Contains(fmt.Sprintf("%v", p.Value), "pmj-snapshotting") {
+			assignedToPMJ = true
+		}
+		if strings.Contains(p.Path, "/spec/schedulingGates") {
+			hasGate = true
+		}
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			t.Errorf("Early replacement in Snapshotting unexpectedly received resource restoration patch: %+v", p)
+		}
+	}
+	if !assignedToPMJ || !hasGate {
+		t.Errorf("Expected replacement to be assigned to PMJ and gated, got patches: %+v", respSnap.Patches)
+	}
+
+	// Edge case 2: replacement matching an active PMJ in Evicting with an empty SnapshotRef
+	// must be gated and assigned to the PMJ, but must NOT restore origin resources (#332 item 1).
+	// This pins the SnapshotRef != "" requirement independently of the phase check.
+	evictingNamespace := "evict-ns"
+	pmjEvictingNoSnap := &pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pmj-evicting-nosnap",
+			Namespace: evictingNamespace,
+			Labels: map[string]string{
+				util.LabelParentName: "web-rs-evict",
+				util.LabelParentKind: "ReplicaSet",
+				util.LabelParentUID:  "rs-uid-evict",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{
+			PodRef: corev1.LocalObjectReference{Name: "origin-pod-evict"},
+		},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:       pmv1alpha1.PodMigrationJobPhaseEvicting,
+			SnapshotRef: "", // Empty: snapshot reference missing
+			OriginContainerResources: []pmv1alpha1.ContainerResourceRecord{
+				{
+					Name: "app",
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			},
+		},
+	}
+	rsEvict := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs-evict",
+			Namespace: evictingNamespace,
+			UID:       "rs-uid-evict",
+		},
+	}
+	_ = fakeClient.Create(context.Background(), pmjEvictingNoSnap)
+	_ = fakeClient.Create(context.Background(), rsEvict)
+
+	evictPod := replacementPod.DeepCopy()
+	evictPod.Namespace = evictingNamespace
+	evictPod.Name = "web-rs-evict-repl"
+	evictPod.OwnerReferences[0].Name = "web-rs-evict"
+	evictPod.OwnerReferences[0].UID = "rs-uid-evict"
+	evictBytes, _ := json.Marshal(evictPod)
+
+	reqEvict := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       types.UID("adm-evict-uid"),
+			Namespace: evictingNamespace,
+			Name:      "web-rs-evict-repl",
+			Operation: admissionv1.Create,
+			Object: runtime.RawExtension{
+				Raw: evictBytes,
+			},
+		},
+	}
+	respEvict := injector.Handle(context.Background(), reqEvict)
+	if !respEvict.Allowed {
+		t.Fatalf("Handle rejected admission: %v", respEvict.Result)
+	}
+
+	var assignedToEvictPMJ, hasEvictGate bool
+	for _, p := range respEvict.Patches {
+		if strings.Contains(p.Path, "/metadata/annotations") && strings.Contains(fmt.Sprintf("%v", p.Value), "pmj-evicting-nosnap") {
+			assignedToEvictPMJ = true
+		}
+		if strings.Contains(p.Path, "/spec/schedulingGates") {
+			hasEvictGate = true
+		}
+		if strings.Contains(p.Path, "/spec/containers/0/resources") {
+			t.Errorf("Evicting replacement without SnapshotRef unexpectedly received resource restoration patch: %+v", p)
+		}
+	}
+	if !assignedToEvictPMJ || !hasEvictGate {
+		t.Errorf("Expected replacement to be assigned to PMJ and gated, got patches: %+v", respEvict.Patches)
 	}
 }

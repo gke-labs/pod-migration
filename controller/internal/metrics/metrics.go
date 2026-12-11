@@ -159,9 +159,9 @@ var (
 	// live migration by canonical reason and engine (by decision).
 	// Reasons: not_opted_in | unsupported_runtime | multi_container | host_network |
 	// node_not_ready | no_ready_policy | unfenced_engine | readiness_gates_unsatisfied |
-	// pdb_timed_out | owner_unreadable | no_replica_key | ambiguous_replica_key |
-	// already_restored | missing_command | unknown_memory | budget_exceeded |
-	// ineligible | bare_pod_not_draining
+	// pdb_timed_out | owner_unreadable | vpa_resize_eviction | no_replica_key |
+	// ambiguous_replica_key | already_restored | missing_command | unknown_memory |
+	// budget_exceeded | ineligible | bare_pod_not_draining
 	// Engines: gke-pod-snapshots | criu | none
 	SkippedMigrationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "pod_migration_skipped_total",

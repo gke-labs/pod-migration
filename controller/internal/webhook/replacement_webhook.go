@@ -26,11 +26,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
 	"github.com/gke-labs/pod-migration/controller/internal/util"
 )
@@ -314,9 +316,34 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 
-	// If the pod was already gated and assigned to this PMJ, and neither scrubbing
-	// nor readiness-delay clearing required mutation, reinvocation is a clean no-op.
-	if alreadyGatedAndAssigned && !scrubbed && cleared == 0 {
+	var pmj *pmv1alpha1.PodMigrationJob
+	jobObj := &pmv1alpha1.PodMigrationJob{}
+	if err := a.Client.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: assignedPMJ}, jobObj); err == nil {
+		pmj = jobObj
+	} else if apierrors.IsNotFound(err) && a.APIReader != nil {
+		if errReader := a.APIReader.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: assignedPMJ}, jobObj); errReader == nil {
+			pmj = jobObj
+		}
+	}
+	restoredResources := 0
+	// Only restore origin container resources if the PMJ is warm-restoring a completed snapshot (#332).
+	// If the migration failed or completed without restore, the replacement is released cold and should
+	// retain the workload's latest resource specs rather than being pinned to old sizes.
+	if pmj != nil &&
+		(pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseEvicting || pmj.Status.Phase == pmv1alpha1.PodMigrationJobPhaseRestoring) &&
+		pmj.Status.SnapshotRef != "" &&
+		len(pmj.Status.OriginContainerResources) > 0 {
+		restoredResources = restoreOriginContainerResources(pod, pmj.Status.OriginContainerResources)
+		if restoredResources > 0 {
+			logger.Info("Preserved origin container resources from PodMigrationJob onto warm replacement pod",
+				"pmj", assignedPMJ, "containers", restoredResources)
+		}
+	}
+
+	// If the pod was already gated and assigned to this PMJ, and neither scrubbing,
+	// readiness-delay clearing, nor origin container resource restoration required mutation,
+	// reinvocation is a clean no-op.
+	if alreadyGatedAndAssigned && !scrubbed && cleared == 0 && restoredResources == 0 {
 		logger.Info("Pod already has the scheduling gate and PMJ assignment, bypassing")
 		return admission.Allowed("scheduling gate already present")
 	}
@@ -340,6 +367,79 @@ func (a *PodGateInjector) Handle(ctx context.Context, req admission.Request) adm
 	}
 
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaledPod)
+}
+
+// resourceListsEqual compares two ResourceLists by quantity value (.Cmp) rather than reflect.DeepEqual (#332).
+func resourceListsEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.Cmp(vb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreOriginContainerResources restores the recorded source pod container requests
+// and limits onto the replacement pod's matching containers (#332). This guarantees that
+// even if downstream mutating webhooks (such as Vertical Pod Autoscaler) size new pods from
+// their current recommendations, warm replacement pods preserve the exact resource allocations
+// under which their checkpoints were taken.
+func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) int {
+	if pod == nil || len(originResources) == 0 {
+		return 0
+	}
+	byName := make(map[string]pmv1alpha1.ContainerResourceRecord, len(originResources))
+	for _, rec := range originResources {
+		byName[rec.Name] = rec
+	}
+	restored := 0
+
+	applyToContainer := func(c *corev1.Container) {
+		rec, ok := byName[c.Name]
+		if !ok {
+			return
+		}
+		mutated := false
+		if len(rec.Requests) > 0 && !resourceListsEqual(c.Resources.Requests, rec.Requests) {
+			c.Resources.Requests = rec.Requests.DeepCopy()
+			mutated = true
+		}
+		if len(rec.Limits) > 0 && !resourceListsEqual(c.Resources.Limits, rec.Limits) {
+			c.Resources.Limits = rec.Limits.DeepCopy()
+			mutated = true
+		}
+		if mutated {
+			restored++
+		}
+	}
+
+	for i := range pod.Spec.Containers {
+		applyToContainer(&pod.Spec.Containers[i])
+	}
+	for i := range pod.Spec.InitContainers {
+		applyToContainer(&pod.Spec.InitContainers[i])
+	}
+
+	if podRec, ok := byName[""]; ok && pod.Spec.Resources != nil {
+		mutated := false
+		if len(podRec.Requests) > 0 && !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
+			pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
+			mutated = true
+		}
+		if len(podRec.Limits) > 0 && !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
+			pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
+			mutated = true
+		}
+		if mutated {
+			restored++
+		}
+	}
+
+	return restored
 }
 
 // clearReadinessInitialDelay sets readinessProbe.initialDelaySeconds to 0 on

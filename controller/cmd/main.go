@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -138,6 +139,7 @@ func main() {
 		storageIsolationMode            string
 		allowBucketRootStorage          bool
 		bucketRootBindingsRaw           string
+		vpaUpdaterCallersRaw            string
 		showVersion                     bool
 		evictionSecretFile              string
 		mutatingSecretFile              string
@@ -169,6 +171,7 @@ func main() {
 	flag.StringVar(&storageIsolationMode, "storage-isolation-mode", controller.DefaultStorageIsolationMode, "Deprecated: multi-tenant storage isolation mode for cross-namespace storage location conflicts: warn (default) or enforce. PodMigrations that pass namespace scoping and the --allow-bucket-root-storage-namespaces bucket reservation can't produce such a conflict, so this flag has no effect and will be removed in a future release.")
 	flag.StringVar(&bucketRootBindingsRaw, "allow-bucket-root-storage-namespaces", "", "Comma-separated <namespace>=<bucket> entries, e.g. team-a=team-a-snapshots. Each entry lets that namespace's PodMigrations use the root of that bucket (gs://bucket or gs://bucket/) as their storage location, without namespace path scoping, and reserves the bucket for the namespace: PodMigrations in every other namespace are refused any location on it (BucketReservedForRootStorage). Only appropriate when exactly one namespace can create PodMigrations on that bucket; a bucket bound to two namespaces is refused at startup. Every other bucket keeps the gs://<bucket>/<namespace>/... requirement. The pod-migration-storage-location admission policy rejects the bucket root regardless. Empty (the default) binds nothing.")
 	flag.BoolVar(&allowBucketRootStorage, "allow-bucket-root-storage", false, "Deprecated: use --allow-bucket-root-storage-namespaces. No longer allows any namespace by itself; when true, --allow-bucket-root-storage-namespaces must bind at least one namespace to its bucket or the controller refuses to start. Only appropriate when exactly one namespace can create PodMigrations on that bucket.")
+	flag.StringVar(&vpaUpdaterCallersRaw, "vpa-updater-callers", "system:serviceaccount:kube-system:vpa-updater,system:serviceaccount:vpa:vpa-updater,system:vpa-updater", "Comma-separated usernames / service accounts of VPA updater callers whose evictions bypass live migration to allow cold restart with new sizes (#332)")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit.")
 	flag.StringVar(&evictionSecretFile, "eviction-webhook-path-secret-file", "", "File that holds the eviction webhook's path secret. The eviction webhook is served only at its path followed by /<secret>, and any other path answers 404, so a caller needs the webhook configuration, which holds the same secret, to call it. Required, and must differ from the mutating webhooks' secret: the controller refuses to start if the file is missing, empty, or isn't 32 to 128 lowercase letters, digits and '-', starting and ending with a letter or digit (the API server only accepts such webhook paths). Fill it in with patches/fill-webhook-path-secrets.sh (see the install guide).")
 	flag.StringVar(&mutatingSecretFile, "mutating-webhook-path-secret-file", "", "File that holds the path secret shared by the mutating webhooks (scheduling gate, pod status and fence), each served only at its path followed by /<secret>. Required, with the same rules as --eviction-webhook-path-secret-file.")
@@ -495,7 +498,14 @@ func main() {
 	}
 
 	// --- Webhooks ------------------------------------------------------------
-	if err := pmwebhook.SetupEvictionWebhookWithManager(mgr, mgr.GetAPIReader(), migrationTimeout, runtimeClassPolicy, engines); err != nil {
+	var vpaUpdaterCallers []string
+	for _, caller := range strings.Split(vpaUpdaterCallersRaw, ",") {
+		caller = strings.TrimSpace(caller)
+		if caller != "" {
+			vpaUpdaterCallers = append(vpaUpdaterCallers, caller)
+		}
+	}
+	if err := pmwebhook.SetupEvictionWebhookWithManager(mgr, mgr.GetAPIReader(), migrationTimeout, runtimeClassPolicy, engines, vpaUpdaterCallers); err != nil {
 		setupLog.Error(err, "unable to register eviction webhook")
 		os.Exit(1)
 	}
