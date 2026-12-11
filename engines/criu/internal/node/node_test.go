@@ -155,17 +155,28 @@ func TestNode_DemoteAndRecoverOnContainerdRestart(t *testing.T) {
 		t.Fatalf("expected bootstrapped still 1, got %d", bootstrapped)
 	}
 
-	// 4. Simulate containerd restart: remove socket and create new one (new inode)
-	if err := os.Remove(sockPath); err != nil {
-		t.Fatalf("remove sock: %v", err)
+	// 4. Simulate containerd restart: create the replacement socket while the
+	// old file still exists, then rename it into place. Removing first and
+	// creating a dummy file does not guarantee a new inode because the
+	// filesystem (especially under concurrent test I/O) can still hand the
+	// freed inode back to sock2.
+	oldIno, err := getSocketInode(sockPath)
+	if err != nil {
+		t.Fatalf("stat sock1: %v", err)
 	}
-	// Consume the freed inode with a dummy file to ensure the new socket receives a distinct inode
-	dummy := filepath.Join(tmpDir, "dummy")
-	if err := os.WriteFile(dummy, []byte("dummy"), 0o600); err != nil {
-		t.Fatalf("write dummy: %v", err)
-	}
-	if err := os.WriteFile(sockPath, []byte("sock2"), 0o600); err != nil {
+	newSockPath := filepath.Join(tmpDir, "containerd.sock.new")
+	if err := os.WriteFile(newSockPath, []byte("sock2"), 0o600); err != nil {
 		t.Fatalf("write sock2: %v", err)
+	}
+	if err := os.Rename(newSockPath, sockPath); err != nil {
+		t.Fatalf("replace sock: %v", err)
+	}
+	newIno, err := getSocketInode(sockPath)
+	if err != nil {
+		t.Fatalf("stat sock2: %v", err)
+	}
+	if newIno == oldIno {
+		t.Fatalf("expected distinct inode after replacing socket, still got %d", newIno)
 	}
 
 	// 5. Probe after containerd restart: new inode detected, triggers re-bootstrap!
