@@ -15,7 +15,11 @@
 
 name: Auto-assign reviewers
 
-on:
+# pull_request_target is required so the workflow can request reviewers on fork
+# PRs. It is safe here because the job never checks out PR code, never
+# interpolates untrusted PR fields into shell scripts, and only holds
+# pull-requests: write.
+on: # zizmor: ignore[dangerous-triggers]
   pull_request_target:
     types: [opened, ready_for_review]
 
