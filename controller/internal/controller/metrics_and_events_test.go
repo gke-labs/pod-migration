@@ -2613,3 +2613,161 @@ func TestMetrics_ApplicationDowntime_ColdStartBackfill_TransientRetryTiming(t *t
 		t.Errorf("expected ReplacementReadyTime %v, got %v", readyTime, updatedJob.Status.ReplacementReadyTime)
 	}
 }
+
+func TestFailJob(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	existingCompletion := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	tests := []struct {
+		name               string
+		initialPhase       pmv1alpha1.PodMigrationJobPhase
+		initialCompletion  *metav1.Time
+		opts               failJobOptions
+		failStatusPatch    bool
+		wantOutcome        string
+		wantEventSubstring string
+		wantNoEvent        bool
+	}{
+		{
+			name:         "defaults and literal percent in message",
+			initialPhase: pmv1alpha1.PodMigrationJobPhasePending,
+			opts: failJobOptions{
+				Reason:  "PodNotFound",
+				Message: "pod failed 100% of %s checks",
+			},
+			wantOutcome:        "failed",
+			wantEventSubstring: "pod failed 100% of %s checks",
+		},
+		{
+			name:              "preserves completion time, extra conditions, custom outcome and event",
+			initialPhase:      pmv1alpha1.PodMigrationJobPhaseSnapshotting,
+			initialCompletion: &existingCompletion,
+			opts: failJobOptions{
+				Reason:       "Deleted",
+				Message:      "job deleted",
+				Outcome:      "deleted",
+				EventMessage: "custom failure event",
+				ExtraConditions: []metav1.Condition{{
+					Type:    ConditionSourceFenced,
+					Status:  metav1.ConditionTrue,
+					Reason:  util.ReasonFenceKept,
+					Message: "kept fenced",
+				}},
+			},
+			wantOutcome:        "deleted",
+			wantEventSubstring: "custom failure event",
+		},
+		{
+			name:         "skip event suppresses MigrationFailed",
+			initialPhase: pmv1alpha1.PodMigrationJobPhaseEvicting,
+			opts: failJobOptions{
+				Reason:    invariants.EventReasonInvariantViolation,
+				Message:   "[I1:test] violated",
+				SkipEvent: true,
+			},
+			wantOutcome: "failed",
+			wantNoEvent: true,
+		},
+		{
+			name:            "patch error skips metrics and events",
+			initialPhase:    pmv1alpha1.PodMigrationJobPhasePending,
+			failStatusPatch: true,
+			opts: failJobOptions{
+				Reason:  "Timeout",
+				Message: "timed out",
+				Outcome: "timeout",
+			},
+			wantOutcome: "timeout",
+			wantNoEvent: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &pmv1alpha1.PodMigrationJob{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "pmj-fail-helper",
+					Namespace:         "default",
+					Generation:        3,
+					CreationTimestamp: metav1.NewTime(time.Now().Add(-10 * time.Second)),
+				},
+				Spec: pmv1alpha1.PodMigrationJobSpec{
+					PodRef: corev1.LocalObjectReference{Name: "app-pod"},
+				},
+				Status: pmv1alpha1.PodMigrationJobStatus{
+					Phase:          tc.initialPhase,
+					CompletionTime: tc.initialCompletion.DeepCopy(),
+				},
+			}
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(job)
+			if !tc.failStatusPatch {
+				builder = builder.WithObjects(job)
+			}
+			fakeClient := builder.Build()
+			recorder := record.NewFakeRecorder(10)
+			r := &PodMigrationJobReconciler{
+				Client:   fakeClient,
+				Scheme:   scheme,
+				Recorder: recorder,
+			}
+
+			origJob := job.DeepCopy()
+			outcomeBefore := testutil.ToFloat64(metrics.OutcomesTotal.WithLabelValues(tc.wantOutcome))
+			err := r.failJob(context.Background(), job, origJob, tc.opts)
+
+			if tc.failStatusPatch {
+				if err == nil {
+					t.Fatalf("expected patch error, got nil")
+				}
+				if got := testutil.ToFloat64(metrics.OutcomesTotal.WithLabelValues(tc.wantOutcome)); got != outcomeBefore {
+					t.Errorf("expected outcome %q metric unchanged on patch error, got %v (before %v)", tc.wantOutcome, got, outcomeBefore)
+				}
+				if events := drainEvents(recorder.Events); len(events) != 0 {
+					t.Errorf("expected no events on patch error, got %v", events)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("failJob returned unexpected error: %v", err)
+			}
+
+			var persisted pmv1alpha1.PodMigrationJob
+			if err := fakeClient.Get(context.Background(), types.NamespacedName{Namespace: job.Namespace, Name: job.Name}, &persisted); err != nil {
+				t.Fatalf("get persisted job: %v", err)
+			}
+			if persisted.Status.Phase != pmv1alpha1.PodMigrationJobPhaseFailed {
+				t.Errorf("phase = %s, want Failed", persisted.Status.Phase)
+			}
+			if persisted.Status.CompletionTime == nil {
+				t.Fatalf("expected CompletionTime to be set")
+			}
+			if tc.initialCompletion != nil && !persisted.Status.CompletionTime.Equal(tc.initialCompletion) {
+				t.Errorf("CompletionTime = %v, want preserved %v", persisted.Status.CompletionTime, tc.initialCompletion)
+			}
+			ready := meta.FindStatusCondition(persisted.Status.Conditions, "Ready")
+			if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != tc.opts.Reason || ready.Message != tc.opts.Message || ready.ObservedGeneration != job.Generation {
+				t.Errorf("unexpected Ready condition: %+v", ready)
+			}
+			for _, extra := range tc.opts.ExtraConditions {
+				got := meta.FindStatusCondition(persisted.Status.Conditions, extra.Type)
+				if got == nil || got.Status != extra.Status || got.Reason != extra.Reason {
+					t.Errorf("missing or mismatched extra condition %s: %+v", extra.Type, got)
+				}
+			}
+			if got := testutil.ToFloat64(metrics.OutcomesTotal.WithLabelValues(tc.wantOutcome)); got != outcomeBefore+1 {
+				t.Errorf("outcome %q metric = %v, want %v", tc.wantOutcome, got, outcomeBefore+1)
+			}
+			events := drainEvents(recorder.Events)
+			if tc.wantNoEvent {
+				if len(events) != 0 {
+					t.Errorf("expected no events, got %v", events)
+				}
+			} else if len(events) != 1 || !strings.Contains(events[0], "MigrationFailed") || !strings.Contains(events[0], tc.wantEventSubstring) {
+				t.Errorf("events = %v, want single MigrationFailed containing %q", events, tc.wantEventSubstring)
+			}
+		})
+	}
+}
