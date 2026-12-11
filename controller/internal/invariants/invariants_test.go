@@ -605,6 +605,116 @@ func TestInvariants_I6_RevisionAndIdentityFidelity(t *testing.T) {
 	}
 }
 
+// TestInvariants_I6_ReplacedPodWithSameNameIgnored covers #394:
+// When a workload (such as a StatefulSet pod web-0) is deleted and recreated under
+// the same name while the old job still names the pod, the old job records RestoredPodUID.
+// I6 must match by RestoredPodUID, preventing false ParentControllerUIDMismatch and
+// revision hash violations against the new workload's replacement pod.
+func TestInvariants_I6_ReplacedPodWithSameNameIgnored(t *testing.T) {
+	isCtrl := true
+	job1 := pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pmj-job-1",
+			Labels: map[string]string{
+				LabelPMJPodTemplateHash:     "hash-v1",
+				LabelControllerRevisionHash: "sts-rev-1",
+				LabelJobCompletionIndex:     "0",
+				LabelPMJParentKind:          "StatefulSet",
+				LabelPMJParentUID:           "sts-uid-1",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{TargetPodUID: "uid-source-0"},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:           pmv1alpha1.PodMigrationJobPhaseSucceeded,
+			RestoredPodName: "web-0",
+			RestoredPodUID:  "uid-web-0-v1",
+		},
+	}
+	// Recreated StatefulSet pod web-0 with a new UID and different parent controller UID
+	newWeb0 := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "web-0",
+			UID:       types.UID("uid-web-0-v2"),
+			Labels: map[string]string{
+				LabelPodTemplateHash:        "hash-v2",
+				LabelControllerRevisionHash: "sts-rev-2",
+				LabelJobCompletionIndex:     "1",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					Kind:       "StatefulSet",
+					Name:       "web",
+					UID:        types.UID("sts-uid-2"),
+					Controller: &isCtrl,
+				},
+			},
+		},
+	}
+	s := &ReconcileSnapshot{
+		PrimaryPMJ:    &job1,
+		NamespacePMJs: []pmv1alpha1.PodMigrationJob{job1},
+		NamespacePods: []corev1.Pod{newWeb0},
+	}
+	vs := EvaluateI6(s)
+	if len(vs) != 0 {
+		t.Fatalf("expected no I6 violations for job#1 when web-0 UID does not match RestoredPodUID, got %+v", vs)
+	}
+}
+
+func TestInvariants_I6_MatchedByRestoredPodUIDFiresViolations(t *testing.T) {
+	isCtrl := true
+	job1 := pmv1alpha1.PodMigrationJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pmj-job-1",
+			Labels: map[string]string{
+				LabelPMJPodTemplateHash:     "hash-v1",
+				LabelControllerRevisionHash: "sts-rev-1",
+				LabelJobCompletionIndex:     "0",
+				LabelPMJParentKind:          "StatefulSet",
+				LabelPMJParentUID:           "sts-uid-1",
+			},
+		},
+		Spec: pmv1alpha1.PodMigrationJobSpec{TargetPodUID: "uid-source-0"},
+		Status: pmv1alpha1.PodMigrationJobStatus{
+			Phase:           pmv1alpha1.PodMigrationJobPhaseRestoring,
+			RestoredPodName: "web-0",
+			RestoredPodUID:  "uid-web-0-v1",
+		},
+	}
+	matchingPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "web-0",
+			UID:       types.UID("uid-web-0-v1"),
+			Labels: map[string]string{
+				LabelPodTemplateHash:        "hash-v2",
+				LabelControllerRevisionHash: "sts-rev-2",
+				LabelJobCompletionIndex:     "1",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					Kind:       "StatefulSet",
+					Name:       "web",
+					UID:        types.UID("sts-uid-2"),
+					Controller: &isCtrl,
+				},
+			},
+		},
+	}
+	s := &ReconcileSnapshot{
+		PrimaryPMJ:    &job1,
+		NamespacePMJs: []pmv1alpha1.PodMigrationJob{job1},
+		NamespacePods: []corev1.Pod{matchingPod},
+	}
+	vs := EvaluateI6(s)
+	if len(vs) != 4 {
+		t.Fatalf("expected all 4 I6 identity checks to fire when pod matches RestoredPodUID, got %d: %+v", len(vs), vs)
+	}
+}
+
 func TestInvariants_I7_DisruptionBoundingPDBCompliance(t *testing.T) {
 	// 1. Live detection: PMJ in Restoring while BlockedByPDB condition is still True
 	vsPDB := EvaluateI7(&ReconcileSnapshot{

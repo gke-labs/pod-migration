@@ -900,16 +900,25 @@ func EvaluateI6(s *ReconcileSnapshot) []Violation {
 	pods := allPods(s)
 
 	podByKey := make(map[string]corev1.Pod, len(pods))
+	podByUID := make(map[string]corev1.Pod, len(pods))
 	for _, p := range pods {
 		podByKey[p.Namespace+"/"+p.Name] = p
+		if p.UID != "" {
+			podByUID[string(p.UID)] = p
+		}
 	}
 
 	for _, job := range jobs {
-		targetPodName := job.Status.RestoredPodName
-		if targetPodName == "" {
-			continue
+		var pod corev1.Pod
+		var ok bool
+		if job.Status.RestoredPodUID != "" {
+			pod, ok = podByUID[job.Status.RestoredPodUID]
+			if ok && job.Namespace != "" && pod.Namespace != "" && pod.Namespace != job.Namespace {
+				ok = false
+			}
+		} else if job.Status.RestoredPodName != "" {
+			pod, ok = podByKey[job.Namespace+"/"+job.Status.RestoredPodName]
 		}
-		pod, ok := podByKey[job.Namespace+"/"+targetPodName]
 		if !ok {
 			continue
 		}
