@@ -305,10 +305,6 @@ kubectl apply --dry-run=client -f install.yaml
 
 Note that `criu-engine-install.yaml` and `install.yaml` intentionally retain the Workload Identity pool and identity provider placeholders, which operators substitute with their cluster values at deploy time, and `controller-install.yaml` and `install.yaml` retain the `<YOUR_EVICTION_WEBHOOK_PATH_SECRET>` and `<YOUR_MUTATING_WEBHOOK_PATH_SECRET>` placeholders, which operators fill in with `patches/fill-webhook-path-secrets.sh` (see [Step 3](../README.md#step-3-deploy-the-pod-migration-controller) and [Step 4](../README.md#step-4-deploy-the-criu-engine-tracks-b-and-c) in `README.md`). For end-to-end cluster install validation (Tracks A, B, and C), follow the Fresh Installation steps in [`README.md`](../README.md#fresh-installation).
 
-#### 4. Lift the Alpha Release Freeze (First `v0.1.0-alpha` Cut Only)
-
-Once `v0.1.0-alpha` is tagged and verified, set the repository variable `ALPHA_FREEZE` to `off` (see [`.github/workflows/release-freeze.yaml`](../.github/workflows/release-freeze.yaml)) so queued post-alpha pull requests can pass the `release-freeze` check.
-
 ---
 
 ## 5. Rollback & Re-Cut Guidance (Failed or Yanked Alpha Tags)
