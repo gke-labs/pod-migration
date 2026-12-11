@@ -285,6 +285,13 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 	// causing VPA to repeatedly re-evict the pod.
 	// Placed after the existing-job and restoring-job checks so a VPA eviction cannot
 	// cut into an active migration or gate a replacement mid-flight.
+	//
+	// Note: req.UserInfo.Username is populated by the kube-apiserver in AdmissionReview.
+	// The webhook trusts this field because the API server is the only caller reaching
+	// this endpoint (protected via mTLS, NetworkPolicy, and path secret; see #384).
+	// Delegating caller filtering to API server matchConditions on veviction would cause
+	// VPA evictions to bypass the webhook entirely, forfeiting the active-job and
+	// restoring-job checks above as well as the skipped metric and event signals.
 	if a.isVPAUpdaterCaller(req.UserInfo.Username) {
 		logger.Info("Eviction requested by VPA updater caller, allowing eviction cold without live migration",
 			"caller", req.UserInfo.Username, "pod", req.Name)
