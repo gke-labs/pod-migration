@@ -43,6 +43,7 @@ import (
 	"github.com/moby/sys/mountinfo"
 	"github.com/opencontainers/image-spec/identity"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -497,7 +498,9 @@ func (r *restorer) prepareRootfs(ctx context.Context, imageName, key, bundleDir,
 		}
 	}
 
-	// Create a lease to protect the snapshot from containerd GC.
+	// Create a lease to protect the snapshot from containerd GC. Its ID and
+	// labels are also the node's record of the restore (restoredSnapshot,
+	// SweepOrphans).
 	leaseID := "lease-" + key
 	if r.deleteLeaseFn != nil {
 		_ = r.deleteLeaseFn(ctx, leaseID)
@@ -1071,8 +1074,9 @@ func buildAdaptParams(in restoreInputs, holder *containerRef, rootfsPath, podSli
 // 1. Delete runc container (terminates app process)
 // 2. Unmount all mounts under bundleDir (rootfs overlay, cgroup yard, etc.)
 // 3. Remove containerd snapshot
-// 4. Delete containerd lease
-// 5. Remove bundle directory
+// 4. Remove bundle directory
+// 5. Delete containerd lease. It goes last because it is the node's record of
+// the restore (restoredSnapshot): a retry after a failed step still finds it.
 //
 // If any step fails, cleanup stops immediately and returns the error so caller
 // can retry and resources are not partially deleted while live processes still run.
@@ -1113,7 +1117,12 @@ func (r *restorer) cleanup(ctx context.Context, migrationName, checkpointDir, ta
 			}
 		}
 
-		// 4. Delete containerd lease
+		// 4. Remove bundle directory
+		if err := os.RemoveAll(bundleDir); err != nil {
+			return notes, fmt.Errorf("rm bundle: %w", err)
+		}
+
+		// 5. Delete containerd lease
 		leaseID := "lease-" + id
 		if r.deleteLeaseFn != nil {
 			if err := r.deleteLeaseFn(ctx, leaseID); err != nil && !errdefs.IsNotFound(err) {
@@ -1125,11 +1134,6 @@ func (r *restorer) cleanup(ctx context.Context, migrationName, checkpointDir, ta
 					return notes, fmt.Errorf("lease remove: %w", err)
 				}
 			}
-		}
-
-		// 5. Remove bundle directory
-		if err := os.RemoveAll(bundleDir); err != nil {
-			return notes, fmt.Errorf("rm bundle: %w", err)
 		}
 	}
 	if checkpointDir != "" {
@@ -1193,6 +1197,48 @@ func (r *restorer) IsRunning(ctx context.Context, migrationName string) (bool, e
 	return state.Status == "running", nil
 }
 
+// listLeases lists containerd's leases.
+func (r *restorer) listLeases(ctx context.Context) ([]leases.Lease, error) {
+	if r.listLeasesFn != nil {
+		return r.listLeasesFn(ctx)
+	}
+	if r.cclient != nil {
+		if lm := r.cclient.LeasesService(); lm != nil {
+			return lm.List(ctx)
+		}
+	}
+	return nil, nil
+}
+
+// restoredSnapshot returns the snapshot that this node restored into the pod
+// with the given namespace and UID, or "" if it restored none. The node's
+// record of a restore is its containerd lease: restore labels it with the pod
+// it restores into, and cleanup deletes it last. Leases that can't be listed
+// are an error, never "none".
+func (r *restorer) restoredSnapshot(ctx context.Context, podNamespace string, podUID types.UID) (string, error) {
+	if podUID == "" {
+		return "", nil
+	}
+	if r.listLeasesFn == nil && r.cclient == nil {
+		return "", errors.New("containerd client not initialized")
+	}
+	ctx, cancel := context.WithTimeout(ctx, containerdQueryTimeout)
+	defer cancel()
+	leasesList, err := r.listLeases(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list containerd leases: %w", err)
+	}
+	const prefix = "lease-pm-psengine-"
+	for _, l := range leasesList {
+		if strings.HasPrefix(l.ID, prefix) &&
+			l.Labels["pod-migrate.io/pod-uid"] == string(podUID) &&
+			l.Labels["pod-migrate.io/pod-namespace"] == podNamespace {
+			return strings.TrimPrefix(l.ID, prefix), nil
+		}
+	}
+	return "", nil
+}
+
 // SweepOrphans searches for orphaned restore artifacts (containerd leases, bundle
 // directories, and mounts) whose associated target pod or snapshot no longer exists
 // on this node, and tears them down.
@@ -1204,22 +1250,9 @@ func (r *restorer) SweepOrphans(ctx context.Context, livingPodUIDs, livingSnapsh
 	seenMigrations := make(map[string]bool)
 
 	// 1. Inspect containerd leases
-	var leasesList []leases.Lease
-	if r.listLeasesFn != nil {
-		var err error
-		leasesList, err = r.listLeasesFn(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list containerd leases: %w", err)
-		}
-	} else if r.cclient != nil {
-		lm := r.cclient.LeasesService()
-		if lm != nil {
-			var err error
-			leasesList, err = lm.List(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("list containerd leases: %w", err)
-			}
-		}
+	leasesList, err := r.listLeases(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list containerd leases: %w", err)
 	}
 	for _, l := range leasesList {
 		if !strings.HasPrefix(l.ID, "lease-pm-") {
