@@ -33,8 +33,35 @@ echo "Using Bucket Name: ${BUCKET_NAME}"
 echo "Using Region: ${REGION}"
 echo "Using Storage Mode: ${MODE}"
 
-# 1. Create the GCS bucket if it does not exist
+# Get project number
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+case "${PROJECT_NUMBER}" in
+  "" | *[!0-9]*)
+    echo "Error: couldn't read the project number of ${PROJECT_ID}; nothing was changed." >&2
+    exit 1
+    ;;
+esac
+
+# 1. Create the GCS bucket if it does not exist. Bucket names are global, and
+# describe finds a bucket of any project (--project doesn't filter), so an
+# existing bucket is used only if it belongs to PROJECT_ID.
 if gcloud storage buckets describe "gs://${BUCKET_NAME}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  bucket_project=$(gcloud storage buckets describe "gs://${BUCKET_NAME}" --raw --format='value(projectNumber)') || bucket_project=""
+  if [ -z "${bucket_project}" ]; then
+    echo "Error: couldn't read which project gs://${BUCKET_NAME} belongs to; nothing was changed. Check it with:" >&2
+    echo "  gcloud storage buckets describe gs://${BUCKET_NAME} --raw --format='value(projectNumber)'" >&2
+    echo "It should print ${PROJECT_NUMBER}, the project number of ${PROJECT_ID}. The --raw flag needs gcloud 439.0.0 or later." >&2
+    exit 1
+  fi
+  if [ "${bucket_project}" != "${PROJECT_NUMBER}" ]; then
+    echo "Error: gs://${BUCKET_NAME} already exists, but in another project (project number ${bucket_project}), not in" >&2
+    echo "${PROJECT_ID} (project number ${PROJECT_NUMBER}); nothing was changed. Bucket names are shared by all Cloud Storage" >&2
+    echo "users, and this script only sets up a bucket that belongs to ${PROJECT_ID}. Pass another bucket name as the second argument:" >&2
+    echo "  $0 ${PROJECT_ID} <BUCKET_NAME> ${REGION} ${MODE} ${TENANT_NAMESPACES}" >&2
+    echo "If checkpoints were already stored in gs://${BUCKET_NAME}, the owners of that project can read them: point your" >&2
+    echo "PodMigrations at the new bucket." >&2
+    exit 1
+  fi
   echo "Bucket gs://${BUCKET_NAME} already exists."
 else
   echo "Creating bucket gs://${BUCKET_NAME} with hierarchical namespace..."
@@ -48,9 +75,6 @@ else
   gcloud storage buckets update "gs://${BUCKET_NAME}" \
     --clear-soft-delete
 fi
-
-# Get project number
-PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
 
 # 2. Bind IAM roles based on storage isolation mode (#278)
 GKE_ROBOT_SA="serviceAccount:service-${PROJECT_NUMBER}@container-engine-robot.iam.gserviceaccount.com"
