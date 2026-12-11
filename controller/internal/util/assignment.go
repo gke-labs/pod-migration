@@ -69,6 +69,18 @@ const (
 	TriggerSourceSpotPreemption = "spot-preemption"
 	TriggerSourceEviction       = "eviction-webhook"
 
+	LabelKubeflowWorkspaceName      = "workspaces.kubeflow.org/workspace-name"
+	AnnotationKubeflowWorkspaceName = "workspaces.kubeflow.org/workspace-name"
+	LabelAppManagedBy               = "app.kubernetes.io/managed-by"
+	ValueGKEWorkspaceSnapshotAddon  = "gke-workspace-snapshot-addon"
+
+	WorkloadSourceDirect             = "direct"
+	WorkloadSourceKubeflowWorkspaces = "kubeflow-workspaces"
+
+	MigrationTriggerSpotPreemption = "spotPreemption"
+	MigrationTriggerEviction       = "eviction"
+	MigrationTriggerManual         = "manual"
+
 	// DefaultSpotPreemptionNodeBudget is the baseline memory request budget (15 GiB)
 	// allocated per node during a ~30-second spot preemption window at ~0.5 GB/s checkpoint throughput.
 	DefaultSpotPreemptionNodeBudget = int64(15 * 1024 * 1024 * 1024)
