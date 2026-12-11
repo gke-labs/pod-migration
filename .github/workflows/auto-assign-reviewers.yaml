@@ -23,13 +23,19 @@ on: # zizmor: ignore[dangerous-triggers]
   pull_request_target:
     types: [opened, ready_for_review]
 
-permissions:
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: auto-assign-reviewers-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 jobs:
   assign-reviewers:
     name: Assign 2 reviewers
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
     if: ${{ !github.event.pull_request.draft }}
     steps:
       - name: Request reviewers
@@ -48,6 +54,27 @@ jobs:
             exit 0
           fi
 
+          # GitHub clears requested_reviewers once reviews are submitted, so also
+          # skip if a non-author, non-bot reviewer has already left a decisive
+          # review (APPROVED or CHANGES_REQUESTED) before a draft/ready cycle.
+          decisive_review_count="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            | jq --arg author "$PR_AUTHOR" '
+              [.[][]
+               | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")
+               | select((.user.type // "") != "Bot")
+               | select(((.user.login // "") | ascii_downcase) != ($author | ascii_downcase))
+               | select(((.user.login // "") | endswith("[bot]")) | not)
+              ] | length
+            ')"
+          if [ "$decisive_review_count" -gt 0 ]; then
+            echo "PR #$PR_NUMBER already has $decisive_review_count decisive human review(s); skipping auto-assignment."
+            exit 0
+          fi
+
+          # Every handle in this pool must remain a repository collaborator
+          # (update this list when maintainers change): POST .../requested_reviewers
+          # rejects the entire request with 422 if any single handle is not a
+          # collaborator or has been renamed.
           payload="$(jq -n \
             --arg author "$PR_AUTHOR" \
             --argjson pr_number "$PR_NUMBER" \
@@ -72,4 +99,4 @@ jobs:
           fi
 
           echo "Requesting reviewers for PR #$PR_NUMBER: $(printf '%s\n' "$payload" | jq -r '.reviewers | join(", ")')"
-          printf '%s\n' "$payload" | gh api -X POST "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" --input -
+          printf '%s\n' "$payload" | gh api --silent -X POST "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" --input -

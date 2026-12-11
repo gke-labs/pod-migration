@@ -119,7 +119,7 @@ Before creating or requesting review on a pull request, run a two-pass self-revi
 Record both review passes under `## Self-Review` in the PR description, detailing what was checked and any fixes made.
 
 ### Dual Review Gate
-All PRs require review from automated/peer agents and maintainers (`CODEOWNERS`). Maintainers follow the norm of never merging without explicit maintainer sign-off.
+All PRs require review from automated/peer agents and maintainers (`CODEOWNERS`). Maintainers follow the norm of never merging without explicit maintainer sign-off. Non-draft PRs without existing reviewer assignments or decisive human reviews are automatically assigned 2 reviewers by `.github/workflows/auto-assign-reviewers.yaml`.
 
 ### AI Agent Attribution
 When opening or updating an AI-assisted Pull Request, include the `## Self-Review` section and an AI attribution footer in the PR description:
