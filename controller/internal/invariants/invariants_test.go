@@ -605,6 +605,82 @@ func TestInvariants_I6_RevisionAndIdentityFidelity(t *testing.T) {
 	}
 }
 
+// TestInvariants_I6_MatchesReplacementByUID checks that I6 matches the
+// replacement pod by the job's Status.RestoredPodUID, falling back to the
+// name only when the job records no UID (#394).
+func TestInvariants_I6_MatchesReplacementByUID(t *testing.T) {
+	isCtrl := true
+	job := func(restoredUID string) *pmv1alpha1.PodMigrationJob {
+		return &pmv1alpha1.PodMigrationJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "pmj-web-0",
+				Labels: map[string]string{
+					LabelPMJParentKind: "StatefulSet",
+					LabelPMJParentUID:  "sts-uid-old",
+				},
+			},
+			Status: pmv1alpha1.PodMigrationJobStatus{
+				Phase:           pmv1alpha1.PodMigrationJobPhaseSucceeded,
+				RestoredPodName: "web-0",
+				RestoredPodUID:  restoredUID,
+			},
+		}
+	}
+	pod := func(uid, parentUID string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "web-0",
+				UID:       types.UID(uid),
+				OwnerReferences: []metav1.OwnerReference{{
+					Kind:       "StatefulSet",
+					Name:       "web",
+					UID:        types.UID(parentUID),
+					Controller: &isCtrl,
+				}},
+			},
+		}
+	}
+
+	t.Run("recreated workload with same pod name and different pod UID", func(t *testing.T) {
+		vs := EvaluateI6(&ReconcileSnapshot{
+			PrimaryPMJ: job("pod-uid-old"),
+			PrimaryPod: pod("pod-uid-new", "sts-uid-new"),
+		})
+		if len(vs) != 0 {
+			t.Fatalf("expected no I6 violation for a pod recreated under the same name, got %+v", vs)
+		}
+	})
+
+	t.Run("restored pod under a different parent controller UID", func(t *testing.T) {
+		vs := EvaluateI6(&ReconcileSnapshot{
+			PrimaryPMJ: job("pod-uid-old"),
+			PrimaryPod: pod("pod-uid-old", "sts-uid-new"),
+		})
+		if len(vs) != 1 || vs[0].Reason != "ParentControllerUIDMismatch" {
+			t.Fatalf("expected one ParentControllerUIDMismatch for the job's restored pod, got %+v", vs)
+		}
+	})
+
+	t.Run("job without RestoredPodUID falls back to name matching", func(t *testing.T) {
+		vs := EvaluateI6(&ReconcileSnapshot{
+			PrimaryPMJ: job(""),
+			PrimaryPod: pod("pod-uid-new", "sts-uid-new"),
+		})
+		if len(vs) != 1 || vs[0].Reason != "ParentControllerUIDMismatch" {
+			t.Fatalf("expected one ParentControllerUIDMismatch from name matching, got %+v", vs)
+		}
+		vs = EvaluateI6(&ReconcileSnapshot{
+			PrimaryPMJ: job(""),
+			PrimaryPod: pod("pod-uid-new", "sts-uid-old"),
+		})
+		if len(vs) != 0 {
+			t.Fatalf("expected no I6 violation when the name-matched pod has the expected parent, got %+v", vs)
+		}
+	})
+}
+
 func TestInvariants_I7_DisruptionBoundingPDBCompliance(t *testing.T) {
 	// 1. Live detection: PMJ in Restoring while BlockedByPDB condition is still True
 	vsPDB := EvaluateI7(&ReconcileSnapshot{
