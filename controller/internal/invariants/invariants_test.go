@@ -679,6 +679,30 @@ func TestInvariants_I6_MatchesReplacementByUID(t *testing.T) {
 			t.Fatalf("expected no I6 violation when the name-matched pod has the expected parent, got %+v", vs)
 		}
 	})
+
+	// The UID guard must skip all four checks for the recreated pod, and must
+	// move on to later jobs rather than stop at the first skipped one (#394).
+	t.Run("recreated pod skips every check and later jobs are still checked", func(t *testing.T) {
+		old := job("pod-uid-old")
+		old.Labels[LabelPMJPodTemplateHash] = "hash-v1"
+		old.Labels[LabelControllerRevisionHash] = "rev-1"
+		old.Labels[LabelJobCompletionIndex] = "0"
+		recreated := pod("pod-uid-new", "sts-uid-new")
+		recreated.Labels = map[string]string{
+			LabelPodTemplateHash:        "hash-v2",
+			LabelControllerRevisionHash: "rev-2",
+			LabelJobCompletionIndex:     "1",
+		}
+		current := job("pod-uid-new")
+		current.Name = "pmj-web-0-current"
+		vs := EvaluateI6(&ReconcileSnapshot{
+			NamespacePMJs: []pmv1alpha1.PodMigrationJob{*old, *current},
+			NamespacePods: []corev1.Pod{*recreated},
+		})
+		if len(vs) != 1 || vs[0].Reason != "ParentControllerUIDMismatch" || vs[0].PMJName != "pmj-web-0-current" {
+			t.Fatalf("expected only the current job's ParentControllerUIDMismatch, got %+v", vs)
+		}
+	})
 }
 
 func TestInvariants_I7_DisruptionBoundingPDBCompliance(t *testing.T) {
