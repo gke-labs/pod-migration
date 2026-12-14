@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -222,14 +223,17 @@ type PodMigrationJobReconciler struct {
 	invariantReader     client.Reader
 	invariantCachedGVKs map[schema.GroupVersionKind]bool
 
-	// statsMu serializes statistics updates per namespace to prevent concurrent
-	// workers from colliding on the singleton PodMigration status.
-	statsMu sync.Map
+	// statsStripedMu serializes statistics updates across namespaces using a fixed-size
+	// striped mutex pool to prevent concurrent workers from colliding on singleton
+	// PodMigration status without leaking memory on ephemeral namespaces.
+	statsStripedMu [64]sync.Mutex
 }
 
 func (r *PodMigrationJobReconciler) getNamespaceStatsLock(ns string) *sync.Mutex {
-	val, _ := r.statsMu.LoadOrStore(ns, &sync.Mutex{})
-	return val.(*sync.Mutex)
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(ns))
+	idx := h.Sum32() % 64
+	return &r.statsStripedMu[idx]
 }
 
 func (r *PodMigrationJobReconciler) getMigrationTimeout(job *pmv1alpha1.PodMigrationJob) time.Duration {
@@ -2972,6 +2976,18 @@ func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1al
 	isEnteringTerminal := invariants.IsTerminalPhase(job.Status.Phase) && (orig == nil || !invariants.IsTerminalPhase(orig.Status.Phase))
 	var err error
 	if orig != nil {
+		if isEnteringTerminal {
+			hasOptLock := false
+			for _, opt := range opts {
+				if _, ok := opt.(client.MergeFromWithOptimisticLock); ok {
+					hasOptLock = true
+					break
+				}
+			}
+			if !hasOptLock {
+				opts = append(opts, client.MergeFromWithOptimisticLock{})
+			}
+		}
 		patch := client.MergeFromWithOptions(orig, opts...)
 		err = r.Status().Patch(ctx, job, patch)
 	} else {
@@ -2979,6 +2995,16 @@ func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1al
 	}
 	if err != nil {
 		return err
+	}
+	// In unit tests with fake client, Patch does not update the client-side
+	// object's ResourceVersion. Sync ResourceVersion from storage so subsequent
+	// patches in the same reconcile loop carry the current ResourceVersion.
+	refreshed := &pmv1alpha1.PodMigrationJob{}
+	if getErr := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Name}, refreshed); getErr == nil {
+		job.ResourceVersion = refreshed.ResourceVersion
+	}
+	if orig != nil {
+		*orig = *job.DeepCopy()
 	}
 	if isEnteringTerminal {
 		// Observability is best-effort (at-most-once) and must not block the job's terminal transition.
@@ -3112,6 +3138,18 @@ func (r *PodMigrationJobReconciler) determineWorkloadSource(
 	job *pmv1alpha1.PodMigrationJob,
 	pm *pmv1alpha1.PodMigration,
 ) string {
+	// 1. Explicit generic workload source label/annotation on job or PM
+	if job.Labels != nil && job.Labels[util.LabelWorkloadSource] != "" {
+		return job.Labels[util.LabelWorkloadSource]
+	}
+	if job.Annotations != nil && job.Annotations[util.AnnotationWorkloadSource] != "" {
+		return job.Annotations[util.AnnotationWorkloadSource]
+	}
+	if pm != nil && pm.Labels != nil && pm.Labels[util.LabelWorkloadSource] != "" {
+		return pm.Labels[util.LabelWorkloadSource]
+	}
+
+	// 2. Add-on managed-by or workspace-specific label compatibility
 	if pm != nil && pm.Labels != nil && pm.Labels[util.LabelAppManagedBy] == util.ValueGKEWorkspaceSnapshotAddon {
 		return util.WorkloadSourceKubeflowWorkspaces
 	}
@@ -3124,6 +3162,9 @@ func (r *PodMigrationJobReconciler) determineWorkloadSource(
 	if job.Spec.PodRef.Name != "" {
 		pod := &corev1.Pod{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Spec.PodRef.Name}, pod); err == nil {
+			if pod.Labels != nil && pod.Labels[util.LabelWorkloadSource] != "" {
+				return pod.Labels[util.LabelWorkloadSource]
+			}
 			if (pod.Labels != nil && pod.Labels[util.LabelKubeflowWorkspaceName] != "") ||
 				(pod.Annotations != nil && pod.Annotations[util.AnnotationKubeflowWorkspaceName] != "") {
 				return util.WorkloadSourceKubeflowWorkspaces
@@ -3133,6 +3174,9 @@ func (r *PodMigrationJobReconciler) determineWorkloadSource(
 	if job.Status.RestoredPodName != "" {
 		restoredPod := &corev1.Pod{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Status.RestoredPodName}, restoredPod); err == nil {
+			if restoredPod.Labels != nil && restoredPod.Labels[util.LabelWorkloadSource] != "" {
+				return restoredPod.Labels[util.LabelWorkloadSource]
+			}
 			if (restoredPod.Labels != nil && restoredPod.Labels[util.LabelKubeflowWorkspaceName] != "") ||
 				(restoredPod.Annotations != nil && restoredPod.Annotations[util.AnnotationKubeflowWorkspaceName] != "") {
 				return util.WorkloadSourceKubeflowWorkspaces

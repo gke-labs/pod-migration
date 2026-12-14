@@ -74,6 +74,9 @@ const (
 	LabelAppManagedBy               = "app.kubernetes.io/managed-by"
 	ValueGKEWorkspaceSnapshotAddon  = "gke-workspace-snapshot-addon"
 
+	LabelWorkloadSource      = "pod-migration.gke.io/workload-source"
+	AnnotationWorkloadSource = "pod-migration.gke.io/workload-source"
+
 	WorkloadSourceDirect             = "direct"
 	WorkloadSourceKubeflowWorkspaces = "kubeflow-workspaces"
 

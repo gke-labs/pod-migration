@@ -45,7 +45,7 @@ type PodMigrationSpec struct {
 
 // MigrationSourceStatistics records migration totals by workload source.
 type MigrationSourceStatistics struct {
-	// Source is the workload source (direct, kubeflow-workspaces).
+	// Source is the workload source (e.g. direct, or an arbitrary label-derived workload source).
 	Source string `json:"source"`
 	// Total is the total number of migrations for this source.
 	Total int64 `json:"total"`
@@ -89,7 +89,7 @@ type PodMigrationStatistics struct {
 	// +optional
 	LastMigrationTime *metav1.Time `json:"lastMigrationTime,omitempty"`
 
-	// BySource is a bounded low-cardinality breakdown by workload source (direct, kubeflow-workspaces).
+	// BySource is a bounded low-cardinality breakdown by workload source (e.g. direct, or an arbitrary label-derived workload source).
 	// +listType=map
 	// +listMapKey=source
 	// +optional

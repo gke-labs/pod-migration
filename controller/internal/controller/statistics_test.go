@@ -629,3 +629,92 @@ func TestStatistics_FailedJobWrite_NoDoubleCount(t *testing.T) {
 		t.Fatalf("expected MigrationsTotal=1 after successful write, got %+v", gotPM.Status.Statistics)
 	}
 }
+
+func TestStatistics_OptimisticLocking_PreventsDoubleCountingOnConcurrentReconcile(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = pmv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	ns := "test-ns-opt-lock"
+	pm := newTestPodMigration(ns, "test-pm")
+	job := newTestPMJ(ns, "job-concurrent", pmv1alpha1.PodMigrationJobPhaseSnapshotting)
+
+	r, c := setupStatisticsReconciler(scheme, pm, job)
+	ctx := context.Background()
+
+	// Both reconciles observe the same initial non-terminal state
+	orig1 := job.DeepCopy()
+	orig2 := job.DeepCopy()
+
+	// Reconcile 1 completes and patches to Succeeded
+	job1 := job.DeepCopy()
+	job1.Status.Phase = pmv1alpha1.PodMigrationJobPhaseSucceeded
+	if err := r.patchStatus(ctx, job1, orig1); err != nil {
+		t.Fatalf("patchStatus Reconcile 1 failed: %v", err)
+	}
+
+	// Reconcile 2 attempts to patch to Succeeded using stale orig2
+	job2 := job.DeepCopy()
+	job2.Status.Phase = pmv1alpha1.PodMigrationJobPhaseSucceeded
+	err := r.patchStatus(ctx, job2, orig2)
+	if err == nil || !apierrors.IsConflict(err) {
+		t.Fatalf("expected conflict on concurrent terminal patch with stale orig, got: %v", err)
+	}
+
+	// Verify stats count is exactly 1 (Reconcile 2 was blocked by optimistic lock)
+	gotPM := &pmv1alpha1.PodMigration{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
+		t.Fatalf("get PodMigration: %v", err)
+	}
+	if gotPM.Status.Statistics == nil || gotPM.Status.Statistics.MigrationsTotal != 1 {
+		t.Fatalf("expected MigrationsTotal=1, got %+v", gotPM.Status.Statistics)
+	}
+}
+
+func TestStatistics_StripedMutex_ConsistentAndBounded(t *testing.T) {
+	r := &PodMigrationJobReconciler{}
+
+	// Verify consistency for same namespace
+	mu1 := r.getNamespaceStatsLock("default")
+	mu2 := r.getNamespaceStatsLock("default")
+	if mu1 != mu2 {
+		t.Fatalf("expected same mutex pointer for same namespace, got %p vs %p", mu1, mu2)
+	}
+
+	// Verify striped bounds across 200 ephemeral namespaces
+	for i := 0; i < 200; i++ {
+		ns := fmt.Sprintf("ephemeral-ns-%d", i)
+		mu := r.getNamespaceStatsLock(ns)
+		if mu == nil {
+			t.Fatalf("nil mutex returned for namespace %s", ns)
+		}
+	}
+}
+
+func TestStatistics_GenericWorkloadSourceLabel(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = pmv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	ns := "test-ns-generic-source"
+	pm := newTestPodMigration(ns, "pm-generic")
+	job := newTestPMJ(ns, "job-generic", pmv1alpha1.PodMigrationJobPhasePending)
+	job.Labels = map[string]string{util.LabelWorkloadSource: "batch-inference-worker"}
+
+	r, c := setupStatisticsReconciler(scheme, pm, job)
+	ctx := context.Background()
+
+	orig := job.DeepCopy()
+	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseSucceeded
+	if err := r.patchStatus(ctx, job, orig); err != nil {
+		t.Fatalf("patchStatus job: %v", err)
+	}
+
+	gotPM := &pmv1alpha1.PodMigration{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, gotPM); err != nil {
+		t.Fatalf("get PodMigration: %v", err)
+	}
+	if len(gotPM.Status.Statistics.BySource) != 1 || gotPM.Status.Statistics.BySource[0].Source != "batch-inference-worker" {
+		t.Fatalf("expected source batch-inference-worker, got %+v", gotPM.Status.Statistics.BySource)
+	}
+}

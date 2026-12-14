@@ -148,13 +148,15 @@ spec:
                 properties:
                   bySource:
                     description: BySource is a bounded low-cardinality breakdown by
-                      workload source (direct, kubeflow-workspaces).
+                      workload source (e.g. direct, or an arbitrary label-derived
+                      workload source).
                     items:
                       description: MigrationSourceStatistics records migration totals
                         by workload source.
                       properties:
                         source:
-                          description: Source is the workload source (direct, kubeflow-workspaces).
+                          description: Source is the workload source (e.g. direct,
+                            or an arbitrary label-derived workload source).
                           type: string
                         succeeded:
                           description: Succeeded is the number of successful migrations
