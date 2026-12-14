@@ -22,7 +22,7 @@
 // Honesty rules: the headline "state verified" number comes from driver
 // checks (measured app-level truth), never from timeline reconstruction;
 // reconstruction-based restoration is labeled "restore-signaled" and only
-// counts explicit engine signals; a metric with no data renders "–", never
+// counts restore signals; a metric with no data renders "–", never
 // an invented zero.
 package report
 
@@ -81,13 +81,7 @@ type AppRow struct {
 }
 
 func (r AppRow) RestoredCell() string {
-	if r.Inferred > 0 {
-		if r.Inferred == r.Restored {
-			return fmt.Sprintf("%d (inferred)", r.Restored)
-		}
-		return fmt.Sprintf("%d (%d inferred)", r.Restored, r.Inferred)
-	}
-	return fmt.Sprintf("%d", r.Restored)
+	return formatRestoredCell(r.Restored, r.Inferred)
 }
 
 // RunView is everything the template needs for one scenario.
@@ -151,7 +145,7 @@ func Generate(outPath, title string, runs []*analyze.Run, findingsMD string) err
 				worstE2E = m.E2ES
 				worstNote = fmt.Sprintf("%s · %s", m.PMJ, r.Scenario)
 			}
-			if (m.Population == "" || m.Population == "measured") && m.Outcome == analyze.OutcomeRestored && m.RestoreEvidence == analyze.EvidenceInferred {
+			if m.Population == "" && m.Outcome == analyze.OutcomeRestored && m.RestoreEvidence == analyze.EvidenceInferred {
 				totInferred++
 			}
 		}
@@ -352,7 +346,7 @@ func buildRunView(r *analyze.Run) RunView {
 	restored := r.Outcomes[analyze.OutcomeRestored]
 	var inferred int
 	for _, m := range r.Migrations {
-		if (m.Population == "" || m.Population == "measured") && m.Outcome == analyze.OutcomeRestored && m.RestoreEvidence == analyze.EvidenceInferred {
+		if m.Population == "" && m.Outcome == analyze.OutcomeRestored && m.RestoreEvidence == analyze.EvidenceInferred {
 			inferred++
 		}
 	}

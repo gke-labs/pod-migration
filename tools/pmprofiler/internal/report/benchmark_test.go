@@ -301,6 +301,12 @@ func TestRestoredAndContinuityCells(t *testing.T) {
 			wantCont: "n/r",
 		},
 		{
+			name:     "mixed-engine run with MixedChecks",
+			row:      BenchRow{Scenario: "B2 redis", Restored: 10, InferredRestored: 0, MixedChecks: true},
+			wantRest: "10",
+			wantCont: "n/a (mixed-engine run)",
+		},
+		{
 			name:     "0 restored",
 			row:      BenchRow{Scenario: "B1 busybox counter", Restored: 0, InferredRestored: 0},
 			wantRest: "0",

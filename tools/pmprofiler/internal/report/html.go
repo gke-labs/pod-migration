@@ -223,7 +223,7 @@ details.explainer dd { margin: 2px 0 0 0; color: var(--ink-2); }
     <div class="body"><dl>
       <dt>State verified / token check</dt><dd>The scenario driver plants a state token (e.g. a redis nonce, a monotonic counter with an instance ID) in the pod before migration and checks it in the replacement. SURVIVED means the token crossed intact — the strongest evidence of a live migration. SERVED means the replacement answered requests; used for apps that hold no verifiable state by design (nginx, memcached).</dd>
       <dt>Restore-signaled</dt><dd>The replacement pod carried a restore signal: an explicit annotation by the migration engine (CRIU), or inferred by the controller after the replacement stayed Ready without a restart across the stabilization window (GKE Pod Snapshots). Counted from the cluster watch; weaker than a token check (it is the engine/controller grading its own work).</dd>
-      <dt>Replaced (no signal)</dt><dd>The migration finished and a replacement pod appeared, but no engine signal proves the state was restored. Not counted as a restore.</dd>
+      <dt>Replaced (no signal)</dt><dd>The migration finished and a replacement pod appeared, but no restore signal proves the state was restored. Not counted as a restore.</dd>
       <dt>Service gap</dt><dd>Seconds between the source pod being deleted and the replacement reporting Ready. If the replacement was Ready before the source disappeared, the gap is 0.</dd>
       <dt>Snapshot ready / checkpoint + upload</dt><dd>Time from migration start until the checkpoint was taken and durably uploaded — only then is the source allowed to be evicted ("evict-allowed").</dd>
       <dt>Evict window</dt><dd>Time from snapshot-ready until the source pod was actually deleted.</dd>

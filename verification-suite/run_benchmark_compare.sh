@@ -1124,8 +1124,6 @@ run_self_test() {
   st_expect_fail "--gvisor-token-source bad" parse_args --gvisor-token-source bad
 
   # 2. Validation helpers.
-  local d64
-  d64="$(printf 'a%.0s' {1..64})"
   is_digest_ref "redis:7-alpine@sha256:${d64}" || fail "self-test: digest ref rejected"
   ! is_digest_ref "redis:7-alpine" || fail "self-test: tag accepted as digest"
   ! is_digest_ref "redis@sha256:abc" || fail "self-test: short digest accepted"

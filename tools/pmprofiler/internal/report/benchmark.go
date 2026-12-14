@@ -229,14 +229,20 @@ func bytesCell(s analyze.Stats) string {
 	return fmtBytes(s.P50)
 }
 
-func restoredCell(r BenchRow) string {
-	if r.InferredRestored > 0 {
-		if r.InferredRestored == r.Restored {
-			return fmt.Sprintf("%d (inferred)", r.Restored)
+// formatRestoredCell renders the restore count, noting inferred restores
+// when present (e.g. "10 (inferred)" or "10 (4 inferred)").
+func formatRestoredCell(restored, inferred int) string {
+	if inferred > 0 {
+		if inferred == restored {
+			return fmt.Sprintf("%d (inferred)", restored)
 		}
-		return fmt.Sprintf("%d (%d inferred)", r.Restored, r.InferredRestored)
+		return fmt.Sprintf("%d (%d inferred)", restored, inferred)
 	}
-	return fmt.Sprintf("%d", r.Restored)
+	return fmt.Sprintf("%d", restored)
+}
+
+func restoredCell(r BenchRow) string {
+	return formatRestoredCell(r.Restored, r.InferredRestored)
 }
 
 func continuityCell(r BenchRow) string {
@@ -244,7 +250,7 @@ func continuityCell(r BenchRow) string {
 	case r.MixedChecks:
 		return "n/a (mixed-engine run)"
 	case r.ContN == 0:
-		if strings.HasPrefix(r.Scenario, "B1") {
+		if r.Scenario == "B1" || strings.HasPrefix(r.Scenario, "B1 ") {
 			return "n/a"
 		}
 		return NotRecorded
