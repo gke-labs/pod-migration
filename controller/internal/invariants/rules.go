@@ -97,36 +97,6 @@ var DefaultRules = []Rule{
 	RuleI12(),
 }
 
-func allPMJs(s *ReconcileSnapshot) []pmv1alpha1.PodMigrationJob {
-	if s == nil {
-		return nil
-	}
-	jobs := s.getIndex().jobs
-	if len(jobs) == 0 {
-		return nil
-	}
-	out := make([]pmv1alpha1.PodMigrationJob, len(jobs))
-	for i, j := range jobs {
-		out[i] = *j
-	}
-	return out
-}
-
-func allPods(s *ReconcileSnapshot) []corev1.Pod {
-	if s == nil {
-		return nil
-	}
-	pods := s.getIndex().pods
-	if len(pods) == 0 {
-		return nil
-	}
-	out := make([]corev1.Pod, len(pods))
-	for i, p := range pods {
-		out[i] = *p
-	}
-	return out
-}
-
 // IsTerminalPhase reports whether phase is a terminal PodMigrationJobPhase.
 func IsTerminalPhase(phase pmv1alpha1.PodMigrationJobPhase) bool {
 	return phase == pmv1alpha1.PodMigrationJobPhaseSucceeded ||
@@ -440,70 +410,76 @@ func EvaluateI1(s *ReconcileSnapshot) []Violation {
 		}
 	}
 
+	var unknownByEngine map[string]map[string][]int
+	unknownFor := func(engName, snap string) []int {
+		if len(unknownJobPods) == 0 {
+			return nil
+		}
+		bySnap, ok := unknownByEngine[engName]
+		if !ok {
+			bySnap = make(map[string][]int)
+			for _, i := range unknownJobPods {
+				if pods[i].UID == "" {
+					continue
+				}
+				if got, bypass, present := inspectPodRestoreOrder(s, engName, pods[i]); present && !bypass && got != "" {
+					bySnap[got] = append(bySnap[got], i)
+				}
+			}
+			if unknownByEngine == nil {
+				unknownByEngine = make(map[string]map[string][]int, 2)
+			}
+			unknownByEngine[engName] = bySnap
+		}
+		return bySnap[snap]
+	}
+	usesOrders := s != nil && s.RestoreOrders != nil
+
+	var candidates []int
 	for _, job := range jobs {
-		if job.Status.Consumed && job.Status.GateReleased && job.Status.SnapshotRef != "" && job.Status.RestoredPodUID != "" {
-			engName := effectiveJobEngineName(job)
-			snapConsumers := consumers[job.Status.SnapshotRef]
-			lastPodIdx := -1
-			var checkedUnknown map[int]struct{}
-			for _, c := range snapConsumers {
-				if c.podIdx == lastPodIdx {
-					continue
-				}
-				lastPodIdx = c.podIdx
-				if !jobKnown[c.podIdx] && len(unknownJobPods) > 0 {
-					if checkedUnknown == nil {
-						checkedUnknown = make(map[int]struct{}, len(unknownJobPods))
-					}
-					checkedUnknown[c.podIdx] = struct{}{}
-				}
-				pod := pods[c.podIdx]
-				if string(pod.UID) != "" &&
-					string(pod.UID) != job.Status.RestoredPodUID &&
-					restoresJobSnapshot(s, engName, job.Status.SnapshotRef, pod, jobKnown[c.podIdx], podOrders[c.podIdx]) {
-					// The rebound pod is the one about to restore the consumed
-					// snapshot, so report against the job it is attached to when
-					// it has one; strict mode fails only the job a violation names (#198).
-					owner := job.Name
-					if pod.Annotations != nil && pod.Annotations[AnnotationAssignedPMJ] != "" {
-						owner = pod.Annotations[AnnotationAssignedPMJ]
-					}
-					violations = append(violations, Violation{
-						InvariantID:   "I1",
-						InvariantName: "AtMostOnceRestore",
-						Reason:        "ConsumedSnapshotReboundAfterGateRelease",
-						Message: fmt.Sprintf("PMJ %s/%s already released gate for consumer UID %q on snapshot %q, but pod %s (UID %q) is bound to the same snapshot",
-							job.Namespace, job.Name, job.Status.RestoredPodUID, job.Status.SnapshotRef, pod.Name, pod.UID),
-						Namespace: job.Namespace,
-						PMJName:   owner,
-						PodName:   pod.Name,
-					})
-				}
+		if !job.Status.Consumed || !job.Status.GateReleased || job.Status.SnapshotRef == "" || job.Status.RestoredPodUID == "" {
+			continue
+		}
+		engName := effectiveJobEngineName(job)
+		candidates = candidates[:0]
+		last := -1
+		for _, c := range consumers[job.Status.SnapshotRef] {
+			if c.podIdx == last || (usesOrders && !jobKnown[c.podIdx]) {
+				continue
 			}
-			for _, podIdx := range unknownJobPods {
-				if _, already := checkedUnknown[podIdx]; already {
-					continue
-				}
-				pod := pods[podIdx]
-				if string(pod.UID) != "" &&
-					string(pod.UID) != job.Status.RestoredPodUID &&
-					restoresJobSnapshot(s, engName, job.Status.SnapshotRef, pod, false, nil) {
-					owner := job.Name
-					if pod.Annotations != nil && pod.Annotations[AnnotationAssignedPMJ] != "" {
-						owner = pod.Annotations[AnnotationAssignedPMJ]
-					}
-					violations = append(violations, Violation{
-						InvariantID:   "I1",
-						InvariantName: "AtMostOnceRestore",
-						Reason:        "ConsumedSnapshotReboundAfterGateRelease",
-						Message: fmt.Sprintf("PMJ %s/%s already released gate for consumer UID %q on snapshot %q, but pod %s (UID %q) is bound to the same snapshot",
-							job.Namespace, job.Name, job.Status.RestoredPodUID, job.Status.SnapshotRef, pod.Name, pod.UID),
-						Namespace: job.Namespace,
-						PMJName:   owner,
-						PodName:   pod.Name,
-					})
-				}
+			last = c.podIdx
+			candidates = append(candidates, c.podIdx)
+		}
+		if usesOrders && len(unknownJobPods) > 0 {
+			candidates = append(candidates, unknownFor(engName, job.Status.SnapshotRef)...)
+			if len(candidates) > 1 {
+				slices.Sort(candidates)
 			}
+		}
+		for _, i := range candidates {
+			pod := pods[i]
+			if string(pod.UID) == "" ||
+				string(pod.UID) == job.Status.RestoredPodUID ||
+				!restoresJobSnapshot(s, engName, job.Status.SnapshotRef, pod, jobKnown[i], podOrders[i]) {
+				continue
+			}
+			// The rebound pod is the one about to restore the consumed
+			// snapshot, so report against the job it is attached to when
+			// it has one; strict mode fails only the job a violation names (#198).
+			owner := job.Name
+			if pod.Annotations != nil && pod.Annotations[AnnotationAssignedPMJ] != "" {
+				owner = pod.Annotations[AnnotationAssignedPMJ]
+			}
+			violations = append(violations, Violation{
+				InvariantID:   "I1",
+				InvariantName: "AtMostOnceRestore",
+				Reason:        "ConsumedSnapshotReboundAfterGateRelease",
+				Message: fmt.Sprintf("PMJ %s/%s already released gate for consumer UID %q on snapshot %q, but pod %s (UID %q) is bound to the same snapshot",
+					job.Namespace, job.Name, job.Status.RestoredPodUID, job.Status.SnapshotRef, pod.Name, pod.UID),
+				Namespace: job.Namespace,
+				PMJName:   owner,
+				PodName:   pod.Name,
+			})
 		}
 	}
 	return violations

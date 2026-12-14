@@ -90,6 +90,11 @@ type ReconcileSnapshot struct {
 	index *snapshotIndex
 }
 
+// snapshotIndex holds a read-only pointer index over Primary/Namespace pods and
+// PMJs shared across rules in a single evaluation. It assumes namespaced
+// Kubernetes objects with unique UIDs: pods and jobs are deduplicated
+// first-seen by "<namespace>/<name>", and podByUID indexes non-empty UIDs
+// first-seen.
 type snapshotIndex struct {
 	pods     []*corev1.Pod
 	jobs     []*pmv1alpha1.PodMigrationJob

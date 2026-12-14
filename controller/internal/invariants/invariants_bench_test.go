@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package invariants
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,20 +28,18 @@ import (
 	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 )
 
-func BenchmarkEngineEvaluate_100Pods(b *testing.B) {
-	const count = 100
-	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+func buildBenchmarkSnapshot(now time.Time, migratedCount, unmigratedCount int, restoreOrders RestoreOrderFunc) *ReconcileSnapshot {
+	pods := make([]corev1.Pod, 0, migratedCount+unmigratedCount)
+	jobs := make([]pmv1alpha1.PodMigrationJob, migratedCount)
 
-	pods := make([]corev1.Pod, count)
-	jobs := make([]pmv1alpha1.PodMigrationJob, count)
-	for i := 0; i < count; i++ {
+	for i := 0; i < migratedCount; i++ {
 		srcUID := types.UID(fmt.Sprintf("src-uid-%03d", i))
 		dstUID := types.UID(fmt.Sprintf("dst-uid-%03d", i))
 		podName := fmt.Sprintf("workload-%03d", i)
 		pmjName := fmt.Sprintf("pmj-%03d", i)
 		snapRef := fmt.Sprintf("snap-%03d", i)
 
-		pods[i] = corev1.Pod{
+		pods = append(pods, corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:         "default",
 				Name:              podName,
@@ -44,7 +56,7 @@ func BenchmarkEngineEvaluate_100Pods(b *testing.B) {
 			Status: corev1.PodStatus{
 				Phase: corev1.PodRunning,
 			},
-		}
+		})
 
 		jobs[i] = pmv1alpha1.PodMigrationJob{
 			ObjectMeta: metav1.ObjectMeta{
@@ -77,27 +89,82 @@ func BenchmarkEngineEvaluate_100Pods(b *testing.B) {
 		}
 	}
 
-	snap := &ReconcileSnapshot{
+	for i := 0; i < unmigratedCount; i++ {
+		pods = append(pods, corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "default",
+				Name:              fmt.Sprintf("ordinary-%03d", i),
+				UID:               types.UID(fmt.Sprintf("ordinary-uid-%03d", i)),
+				CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+			},
+		})
+	}
+
+	return &ReconcileSnapshot{
 		Now:           now,
 		Reconciler:    "PodMigrationJobReconciler",
 		PrimaryPMJ:    &jobs[0],
 		NamespacePMJs: jobs,
 		NamespacePods: pods,
+		RestoreOrders: restoreOrders,
 	}
-	engine := NewEngine(ModeObserve, nil)
-	ctx := b.Context()
+}
 
-	// Warm up once to verify zero violations.
-	if vs, _ := engine.Evaluate(ctx, snap); len(vs) != 0 {
-		b.Fatalf("expected 0 violations in benchmark snapshot, got %d: %+v", len(vs), vs[0])
-	}
+func BenchmarkEngineEvaluate_100Pods(b *testing.B) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		vs, _ := engine.Evaluate(ctx, snap)
-		if len(vs) != 0 {
-			b.Fatalf("unexpected violations: %d", len(vs))
+	b.Run("AssignedOnly", func(b *testing.B) {
+		snap := buildBenchmarkSnapshot(now, 100, 0, nil)
+		engine := NewEngine(ModeObserve, nil)
+		ctx := b.Context()
+
+		if vs, _ := engine.Evaluate(ctx, snap); len(vs) != 0 {
+			b.Fatalf("expected 0 violations in benchmark snapshot, got %d: %+v", len(vs), vs[0])
 		}
-	}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			vs, _ := engine.Evaluate(ctx, snap)
+			if len(vs) != 0 {
+				b.Fatalf("unexpected violations: %d", len(vs))
+			}
+		}
+	})
+
+	b.Run("RestoreOrdersWithUnmigrated", func(b *testing.B) {
+		restoreOrders := func(_ string, pod *corev1.Pod) (string, bool, bool) {
+			if pod == nil || pod.Annotations == nil {
+				return "", false, false
+			}
+			val, ok := pod.Annotations[AnnotationPSName]
+			if !ok {
+				return "", false, false
+			}
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" {
+				return "", true, true
+			}
+			return trimmed, false, true
+		}
+		snap := buildBenchmarkSnapshot(now, 100, 400, restoreOrders)
+		engine := NewEngine(ModeObserve, nil)
+		ctx := b.Context()
+
+		if vs, _ := engine.Evaluate(ctx, snap); len(vs) != 0 {
+			b.Fatalf("expected 0 violations in benchmark snapshot, got %d: %+v", len(vs), vs[0])
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			vs, _ := engine.Evaluate(ctx, snap)
+			if len(vs) != 0 {
+				b.Fatalf("unexpected violations: %d", len(vs))
+			}
+		}
+	})
 }
