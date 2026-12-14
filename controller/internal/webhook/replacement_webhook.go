@@ -404,12 +404,20 @@ func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alph
 			return
 		}
 		mutated := false
-		if len(rec.Requests) > 0 && !resourceListsEqual(c.Resources.Requests, rec.Requests) {
-			c.Resources.Requests = rec.Requests.DeepCopy()
+		if !resourceListsEqual(c.Resources.Requests, rec.Requests) {
+			if len(rec.Requests) > 0 {
+				c.Resources.Requests = rec.Requests.DeepCopy()
+			} else {
+				c.Resources.Requests = nil
+			}
 			mutated = true
 		}
-		if len(rec.Limits) > 0 && !resourceListsEqual(c.Resources.Limits, rec.Limits) {
-			c.Resources.Limits = rec.Limits.DeepCopy()
+		if !resourceListsEqual(c.Resources.Limits, rec.Limits) {
+			if len(rec.Limits) > 0 {
+				c.Resources.Limits = rec.Limits.DeepCopy()
+			} else {
+				c.Resources.Limits = nil
+			}
 			mutated = true
 		}
 		if mutated {
@@ -426,12 +434,20 @@ func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alph
 
 	if podRec, ok := byName[""]; ok && pod.Spec.Resources != nil {
 		mutated := false
-		if len(podRec.Requests) > 0 && !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
-			pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
+		if !resourceListsEqual(pod.Spec.Resources.Requests, podRec.Requests) {
+			if len(podRec.Requests) > 0 {
+				pod.Spec.Resources.Requests = podRec.Requests.DeepCopy()
+			} else {
+				pod.Spec.Resources.Requests = nil
+			}
 			mutated = true
 		}
-		if len(podRec.Limits) > 0 && !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
-			pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
+		if !resourceListsEqual(pod.Spec.Resources.Limits, podRec.Limits) {
+			if len(podRec.Limits) > 0 {
+				pod.Spec.Resources.Limits = podRec.Limits.DeepCopy()
+			} else {
+				pod.Spec.Resources.Limits = nil
+			}
 			mutated = true
 		}
 		if mutated {

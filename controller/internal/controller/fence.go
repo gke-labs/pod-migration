@@ -913,17 +913,17 @@ func isPodResizePendingOrInProgress(pod *corev1.Pod) bool {
 				}
 			}
 		}
-		// If spec resources are ahead of container status resources (spec ahead of status).
+		// If spec resources differ from container status resources (spec ahead or behind status).
 		// For an Infeasible resize, status is the real running size and the requested upsize
 		// cannot fit on this node, so skip the spec/status comparison to avoid timing out at fence cap (#332).
 		if !hasInfeasibleResize {
 			for k, specReq := range c.Resources.Requests {
-				if statusReq, exists := cs.Resources.Requests[k]; exists && specReq.Cmp(statusReq) > 0 {
+				if statusReq, exists := cs.Resources.Requests[k]; exists && specReq.Cmp(statusReq) != 0 {
 					return true
 				}
 			}
 			for k, specLim := range c.Resources.Limits {
-				if statusLim, exists := cs.Resources.Limits[k]; exists && specLim.Cmp(statusLim) > 0 {
+				if statusLim, exists := cs.Resources.Limits[k]; exists && specLim.Cmp(statusLim) != 0 {
 					return true
 				}
 			}

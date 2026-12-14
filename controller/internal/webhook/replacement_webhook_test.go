@@ -1867,6 +1867,104 @@ func TestRestoreOriginContainerResources(t *testing.T) {
 	}
 }
 
+// TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNone tests that
+// when an origin pod had no limits (Burstable/BestEffort) or no pod-level limits, any
+// limits injected by downstream VPA mutating webhooks are cleared on the warm replacement pod (#332).
+func TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNone(t *testing.T) {
+	originRecs := []pmv1alpha1.ContainerResourceRecord{
+		{
+			Name: "burstable",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+			Limits: corev1.ResourceList{},
+		},
+		{
+			Name:     "besteffort",
+			Requests: corev1.ResourceList{},
+			Limits:   corev1.ResourceList{},
+		},
+		{
+			Name: "",
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("1000m"),
+			},
+			Limits: corev1.ResourceList{},
+		},
+	}
+
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "burstable",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("500m"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1000m"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+				{
+					Name: "besteffort",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("200m"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+			},
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("1000m"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("2000m"),
+				},
+			},
+		},
+	}
+
+	restored := restoreOriginContainerResources(pod, originRecs)
+	if restored != 3 {
+		t.Fatalf("restoreOriginContainerResources returned %d, want 3 (burstable + besteffort + pod-level mutated)", restored)
+	}
+
+	// Burstable container limits must be cleared
+	bContainer := pod.Spec.Containers[0]
+	if len(bContainer.Resources.Limits) != 0 {
+		t.Errorf("burstable limits = %v, want empty/nil", bContainer.Resources.Limits)
+	}
+	if bContainer.Resources.Requests[corev1.ResourceCPU] != resource.MustParse("500m") {
+		t.Errorf("burstable request CPU = %v, want 500m", bContainer.Resources.Requests[corev1.ResourceCPU])
+	}
+
+	// Besteffort container requests and limits must both be cleared
+	beContainer := pod.Spec.Containers[1]
+	if len(beContainer.Resources.Requests) != 0 {
+		t.Errorf("besteffort requests = %v, want empty/nil", beContainer.Resources.Requests)
+	}
+	if len(beContainer.Resources.Limits) != 0 {
+		t.Errorf("besteffort limits = %v, want empty/nil", beContainer.Resources.Limits)
+	}
+
+	// Pod-level limits must be cleared
+	if len(pod.Spec.Resources.Limits) != 0 {
+		t.Errorf("pod.Spec.Resources.Limits = %v, want empty/nil", pod.Spec.Resources.Limits)
+	}
+	if pod.Spec.Resources.Requests[corev1.ResourceCPU] != resource.MustParse("1000m") {
+		t.Errorf("pod.Spec.Resources.Requests[cpu] = %v, want 1000m", pod.Spec.Resources.Requests[corev1.ResourceCPU])
+	}
+}
+
 // TestPodGateInjector_Handle_RestoresOriginContainerResources tests the Handle wiring (#332 item 5):
 // when a replacement pod is admitted with an assigned PMJ in Restoring phase carrying OriginContainerResources,
 // Handle must generate patches restoring the origin resources. When the PMJ is Failed or lacks a snapshot ref,
