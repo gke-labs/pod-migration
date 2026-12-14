@@ -100,7 +100,7 @@ with `pmprofiler`:
 
 - **B1**: a `busybox` counter (in-memory id and count served over HTTP).
 - **B2**: `redis:7-alpine` with 50,000 keys and live writes (the `pmprofiler
-continuity` probe writes a sequence during the migration).
+  continuity` probe writes a sequence during the migration).
 
 Each engine x scenario runs 1 warmup trial (not measured) and then N measured
 trials (default 10), each on a fresh pod: the script drains the pod's node with
@@ -141,9 +141,9 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   `pod-migrate.io/criu-ready=true` from the node agent), with 2+ Ready nodes
   each.
 - Workload images pinned by digest (`--busybox-image`, `--redis-image`);
-  `--publish` also needs `--controller-image`, `--criu-engine-image`, and
-  `--criu-holder-image` (or `--holder-image` on the CRIU engine deployment),
-  which are verified against the running Deployments. The running CRIU node
+  `--publish` also needs `--controller-image` and `--criu-engine-image`
+  (and verifies `--holder-image` on the CRIU engine deployment is pinned by digest;
+  optional `--criu-holder-image` cross-checks that digest). The running CRIU node
   agent's image digest (it carries the CRIU binary) is recorded too.
 - `--gvisor-location` and `--criu-location` are `gs://<bucket>[/<prefix>]`
   with no empty, `.` or `..` path segment, so every namespace's location

@@ -25,7 +25,7 @@ enabled.
 - every resource in each snapshot engine group: `podsnapshot.gke.io` (GKE Pod
   Snapshots) and `criu.podmigration.gke.io` (CRIU) by default; a cluster that
   serves CRIU under another group passes `--snapshot-groups
-podsnapshot.gke.io,<CRIU_GROUP>`. A group the cluster doesn't serve is
+  podsnapshot.gke.io,<CRIU_GROUP>`. A group the cluster doesn't serve is
   skipped and logged.
 - workload pods (label selector, default `pod-migration.gke.io/enabled=true`)
 - controller pods, events, and nodes
@@ -52,7 +52,6 @@ if `sum(pod_migration_invariant_violations_total) > 0` or any
 `I9` fallback scenarios) to fail if any wedged, failed, no-replacement, or
 failed driver check is present. Pass `--enforce-slo` to enforce wall-clock
 latency SLO thresholds (`T`) across the measured migration population:
-
 - `--slo-gate-hold-p95` (default `60s`): `I3` scheduling-gate hold duration (`gateHoldS = tGateReleased - tDstCreated`)
 - `--slo-downtime-p95` (default `60s`): `I4` serving blackout window (`downtimeS = tDstReady - tSrcDeleted`)
 - `--slo-e2e-p95` (default `180s`): `I4` end-to-end migration duration (`e2eS = tDstReady - t0`)
@@ -146,13 +145,13 @@ pmprofiler report --out "" --markdown-out benchmark.md \
 
 ## Files in a run directory
 
-| File                   | Written by | Content                                                             |
-| ---------------------- | ---------- | ------------------------------------------------------------------- |
-| `records.ndjson`       | collect    | every watch event, metrics sample, prommetrics sample, GCS sample   |
-| `meta.json`            | collect    | server version, node inventory, scenario tag                        |
-| `controller-<pod>.log` | collect    | streamed controller logs                                            |
-| `checks.ndjson`        | check      | app-level verifications and ingested series                         |
-| `run.json`             | analyze    | reconstructed migrations, invariant counts, stats, failure taxonomy |
+| File | Written by | Content |
+|---|---|---|
+| `records.ndjson` | collect | every watch event, metrics sample, prommetrics sample, GCS sample |
+| `meta.json` | collect | server version, node inventory, scenario tag |
+| `controller-<pod>.log` | collect | streamed controller logs |
+| `checks.ndjson` | check | app-level verifications and ingested series |
+| `run.json` | analyze | reconstructed migrations, invariant counts, stats, failure taxonomy |
 
 ## Development
 
@@ -160,3 +159,4 @@ pmprofiler report --out "" --markdown-out benchmark.md \
 go build ./...
 go test -v -race ./...
 ```
+

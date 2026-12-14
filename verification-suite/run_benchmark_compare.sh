@@ -133,8 +133,9 @@ Cluster:
                             way; use a bucket only the CRIU engine uses
   --controller-image <ref>  expected controller image (digest); required by --publish
   --criu-engine-image <ref> expected CRIU engine image (digest); required by --publish
-  --criu-holder-image <ref> expected CRIU holder image (digest); required by --publish
-                            when CRIU is tested (or extracted from CRIU deployment)
+  --criu-holder-image <ref> optional cross-check for CRIU holder image (digest);
+                            when CRIU is tested, the Deployment must have --holder-image
+                            pinned by digest (and matches this flag if passed)
 
 Workloads:
   --busybox-image <ref>     B1 image, by digest (busybox:1.36@sha256:...)
@@ -162,8 +163,8 @@ Run:
   --pmprofiler-bin <path>   use this pmprofiler instead of building it
   --publish                 after the run, publish the markdown table if the
                             publish check passes (needs --controller-image,
-                            --criu-engine-image, and --criu-holder-image /
-                            running CRIU holder; --report-only uses the run's
+                            --criu-engine-image, and running CRIU holder pinned
+                            by digest; --report-only uses the run's
                             environment.json, with optional --criu-holder-image
                             backfill for legacy runs)
   --publish-path <path>     where --publish writes (default
@@ -1290,7 +1291,7 @@ run_self_test() {
 
   holder_images_match "ghcr.io/gke-labs/pod-migration-criu-holder@sha256:${d64}" "ghcr.io/gke-labs/pod-migration-criu-holder:v0.1.0-alpha@sha256:${d64}" ||
     fail "self-test: holder_images_match tag+digest vs bare digest"
-  ! holder_images_match "holder@sha256:${d64}" "holder@sha256:${d64%0*}1" ||
+  ! holder_images_match "holder@sha256:${d64}" "holder@sha256:${d64%?}b" ||
     fail "self-test: holder_images_match accepted mismatched digest"
 
   # Good Deployment matching bare digest CLI flag
@@ -1300,7 +1301,7 @@ run_self_test() {
   [[ "$(criu_holder_problems "holder@sha256:${d64}" "${criu_dep_none}" false)" == *"cannot verify --criu-holder-image"* ]] ||
     fail "self-test: empty deployment should reject --criu-holder-image"
   # Disagreeing CLI flag is rejected
-  [[ "$(criu_holder_problems "holder@sha256:${d64%0*}1" "${criu_dep_flag}" false)" == *"CRIU engine deployment has holder image"* ]] ||
+  [[ "$(criu_holder_problems "holder@sha256:${d64%?}b" "${criu_dep_flag}" false)" == *"CRIU engine deployment has holder image"* ]] ||
     fail "self-test: disagreeing --criu-holder-image not flagged"
   # Tagged deployment rejected for publish
   [[ "$(criu_holder_problems "" "${criu_dep_tag}" true)" == *"--publish needs the CRIU engine deployment to have --holder-image pinned by digest"* ]] ||
@@ -1451,7 +1452,12 @@ run_self_test() {
     fail "self-test: legacy environment without criuHolder should be exempt"
   fi
   rm -f "${target}"
-  # Supplying --criu-holder-image on legacy report-only backfills the key and succeeds
+  # Supplying --criu-holder-image on legacy report-only without --publish leaves environment.json unchanged
+  # shellcheck disable=SC2030,SC2031
+  (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64}") >/dev/null 2>&1
+  [[ "$(jq -r '.images | has("criuHolder")' "${OUT_DIR}/environment.json")" == "false" ]] ||
+    fail "self-test: report-only without --publish should not mutate environment.json"
+  # Supplying --criu-holder-image on legacy report-only with --publish backfills the key and succeeds
   # shellcheck disable=SC2030,SC2031
   (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64}" --publish) >/dev/null 2>&1
   [[ -s "${target}" ]] || fail "self-test: report-only publish did not write target"
@@ -1460,7 +1466,7 @@ run_self_test() {
   rm -f "${target}"
   # Disagreeing --criu-holder-image on report-only fails
   # shellcheck disable=SC2030,SC2031
-  if (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64%0*}1" --publish) >/dev/null 2>&1; then
+  if (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64%?}b" --publish) >/dev/null 2>&1; then
     fail "self-test: report-only with disagreeing --criu-holder-image should fail"
   fi
   # Non-legacy run with empty criuHolder cannot be backfilled
