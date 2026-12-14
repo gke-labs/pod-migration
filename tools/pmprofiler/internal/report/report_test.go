@@ -276,6 +276,11 @@ func TestInferredRestoresInHTMLReport(t *testing.T) {
 				PMJ: "pmj-2", Pod: "counter-1", Engine: "gke-pod-snapshots",
 				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
 			},
+			{
+				PMJ: "pmj-warmup", Pod: "counter-warmup", Engine: "gke-pod-snapshots",
+				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
+				Population: analyze.PopPreCollection,
+			},
 		},
 		Checks: []analyze.Check{
 			{Name: "state survived (counter)", Pass: true, Value: 1, Total: 1},
@@ -313,14 +318,50 @@ func TestInferredRestoresInHTMLReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(raw)
+	wantTD := "<td>" + rv.RestoredRate + "</td>"
 	for _, want := range []string{
 		"all inferred",
 		"2 (inferred)",
-		rv.RestoredRate,
+		wantTD,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("HTML missing %q", want)
 		}
+	}
+}
+
+func TestRestoredRate(t *testing.T) {
+	cases := []struct {
+		name     string
+		num, den int
+		inferred int
+		want     string
+	}{
+		{name: "zero attempts", num: 0, den: 0, inferred: 0, want: "–"},
+		{name: "zero attempts with inferred", num: 0, den: 0, inferred: 2, want: "–"},
+		{name: "all verified", num: 10, den: 10, inferred: 0, want: "100.0%"},
+		{name: "all inferred", num: 10, den: 10, inferred: 10, want: "100.0% (inferred)"},
+		{name: "partial inferred", num: 10, den: 10, inferred: 4, want: "100.0% (4 inferred)"},
+		{name: "partial rate with inferred", num: 8, den: 10, inferred: 3, want: "80.0% (3 inferred)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restoredRate(tc.num, tc.den, tc.inferred); got != tc.want {
+				t.Errorf("restoredRate(%d, %d, %d) = %q, want %q", tc.num, tc.den, tc.inferred, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRunViewZeroRestored(t *testing.T) {
+	r := &analyze.Run{
+		Scenario:    "B1 zero restore",
+		Populations: map[string]int{"measured": 2},
+		Outcomes:    map[string]int{analyze.OutcomeColdStart: 2},
+	}
+	rv := buildRunView(r)
+	if len(rv.Summary) < 2 || !strings.Contains(rv.Summary[1].Note, "0 of 2 attempts carried a restore signal") {
+		t.Errorf("buildRunView Summary[1].Note = %q, want '0 of 2 attempts carried a restore signal'", rv.Summary[1].Note)
 	}
 }
 

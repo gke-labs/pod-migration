@@ -301,6 +301,12 @@ func TestRestoredAndContinuityCells(t *testing.T) {
 			wantCont: "n/r",
 		},
 		{
+			name:     "B10 future scenario with missing continuity check",
+			row:      BenchRow{Scenario: "B10 future", Restored: 10, InferredRestored: 0, ContN: 0},
+			wantRest: "10",
+			wantCont: "n/r",
+		},
+		{
 			name:     "mixed-engine run with MixedChecks",
 			row:      BenchRow{Scenario: "B2 redis", Restored: 10, InferredRestored: 0, MixedChecks: true},
 			wantRest: "10",

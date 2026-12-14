@@ -25,7 +25,7 @@ enabled.
 - every resource in each snapshot engine group: `podsnapshot.gke.io` (GKE Pod
   Snapshots) and `criu.podmigration.gke.io` (CRIU) by default; a cluster that
   serves CRIU under another group passes `--snapshot-groups
-  podsnapshot.gke.io,<CRIU_GROUP>`. A group the cluster doesn't serve is
+podsnapshot.gke.io,<CRIU_GROUP>`. A group the cluster doesn't serve is
   skipped and logged.
 - workload pods (label selector, default `pod-migration.gke.io/enabled=true`)
 - controller pods, events, and nodes
@@ -52,6 +52,7 @@ if `sum(pod_migration_invariant_violations_total) > 0` or any
 `I9` fallback scenarios) to fail if any wedged, failed, no-replacement, or
 failed driver check is present. Pass `--enforce-slo` to enforce wall-clock
 latency SLO thresholds (`T`) across the measured migration population:
+
 - `--slo-gate-hold-p95` (default `60s`): `I3` scheduling-gate hold duration (`gateHoldS = tGateReleased - tDstCreated`)
 - `--slo-downtime-p95` (default `60s`): `I4` serving blackout window (`downtimeS = tDstReady - tSrcDeleted`)
 - `--slo-e2e-p95` (default `180s`): `I4` end-to-end migration duration (`e2eS = tDstReady - t0`)
@@ -84,12 +85,14 @@ table for `docs/benchmarks`: trials, restored, checkpoint + upload, archive
 size (from GCS sampling), application pause, end-to-end, state survival, write
 continuity, cold-fallback rate and invariant violations. Durations are p50 /
 p95 over completed trials in whole seconds (Kubernetes timestamps have 1 s
-resolution); `n/r` marks a cell the runs didn't record. `--environment
+resolution); `n/r` marks a cell the runs didn't record, and `n/a` marks a check
+not applicable to that scenario (such as write continuity on B1). `--environment
 <file.json>` lists a JSON object (for example the benchmark's image digests and
-controller flags) under Environment. The invariant column is the highest
-cumulative counter each controller pod reported (cluster-wide, since that pod
-started) or the InvariantViolation events seen, so it is only meaningful with
-`--invariant-mode=observe` or `strict`.
+controller flags) under Environment. The invariant column is the sum of
+`pod_migration_invariant_violations_total` across controller pods for each
+invariant (cumulative since each pod started, across the cluster, not only this
+row), or InvariantViolation events seen during the run, whichever is higher, so
+it is only meaningful with `--invariant-mode=observe` or `strict`.
 
 The publish gate, `--require-trials N` (with optional `--require-engines
 criu,gke-pod-snapshots` and `--require-continuity B2`), writes nothing unless:
@@ -143,13 +146,13 @@ pmprofiler report --out "" --markdown-out benchmark.md \
 
 ## Files in a run directory
 
-| File | Written by | Content |
-|---|---|---|
-| `records.ndjson` | collect | every watch event, metrics sample, prommetrics sample, GCS sample |
-| `meta.json` | collect | server version, node inventory, scenario tag |
-| `controller-<pod>.log` | collect | streamed controller logs |
-| `checks.ndjson` | check | app-level verifications and ingested series |
-| `run.json` | analyze | reconstructed migrations, invariant counts, stats, failure taxonomy |
+| File                   | Written by | Content                                                             |
+| ---------------------- | ---------- | ------------------------------------------------------------------- |
+| `records.ndjson`       | collect    | every watch event, metrics sample, prommetrics sample, GCS sample   |
+| `meta.json`            | collect    | server version, node inventory, scenario tag                        |
+| `controller-<pod>.log` | collect    | streamed controller logs                                            |
+| `checks.ndjson`        | check      | app-level verifications and ingested series                         |
+| `run.json`             | analyze    | reconstructed migrations, invariant counts, stats, failure taxonomy |
 
 ## Development
 
@@ -157,4 +160,3 @@ pmprofiler report --out "" --markdown-out benchmark.md \
 go build ./...
 go test -v -race ./...
 ```
-

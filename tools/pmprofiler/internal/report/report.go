@@ -321,7 +321,7 @@ func popNote(r *analyze.Run) string {
 
 func restoredRate(num, den, inferred int) string {
 	base := rate(num, den)
-	if base == "n/a" || inferred <= 0 {
+	if base == "–" || inferred <= 0 {
 		return base
 	}
 	if inferred == num {
@@ -363,6 +363,8 @@ func buildRunView(r *analyze.Run) RunView {
 
 	var restoreNote string
 	switch {
+	case restored == 0:
+		restoreNote = fmt.Sprintf("0 of %d attempts carried a restore signal", attempts)
 	case inferred == 0:
 		restoreNote = fmt.Sprintf("%d of %d attempts (explicit engine signal only)", restored, attempts)
 	case inferred == restored:
