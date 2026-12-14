@@ -225,8 +225,7 @@ func rate(num, den int) string {
 }
 
 // restoreSignalOverallTile suppresses the blended percentage when signal
-// availability is heterogeneous (one engine emits explicit restore signals,
-// another structurally cannot): averaging them invites misreading — the
+// availability is heterogeneous: averaging them invites misreading — the
 // per-scenario tiles carry the honest per-engine numbers.
 func restoreSignalOverallTile(runs []RunView, totRestored, totInferred, totAttempts int) Tile {
 	withSignal := 0
@@ -237,16 +236,18 @@ func restoreSignalOverallTile(runs []RunView, totRestored, totInferred, totAttem
 	}
 	if withSignal > 0 && withSignal < len(runs) {
 		return Tile{Label: "Restore-signaled", Value: "n/a",
-			Note: "engines differ in signal availability (one emits explicit restore signals, one exposes none) — see per-scenario tiles; state survival is proven by token checks"}
+			Note: "scenarios differ in restore signal availability — see per-scenario tiles; state survival is proven by token checks"}
 	}
 	var note string
 	switch {
+	case totRestored == 0:
+		note = fmt.Sprintf("0 of %d attempts carried a restore signal", totAttempts)
 	case totInferred == 0:
 		note = fmt.Sprintf("%d of %d attempts carried an explicit engine restore signal", totRestored, totAttempts)
 	case totInferred == totRestored:
 		note = fmt.Sprintf("%d of %d attempts restored (all inferred)", totRestored, totAttempts)
 	default:
-		note = fmt.Sprintf("%d of %d attempts restored (%d inferred)", totRestored, totAttempts, totInferred)
+		note = fmt.Sprintf("%d of %d attempts restored (%d explicit, %d inferred)", totRestored, totAttempts, totRestored-totInferred, totInferred)
 	}
 	return Tile{Label: "Restore-signaled", Value: rate(totRestored, totAttempts),
 		Note:   note,
@@ -324,6 +325,17 @@ func popNote(r *analyze.Run) string {
 	return strings.Join(parts, " + ")
 }
 
+func restoredRate(num, den, inferred int) string {
+	base := rate(num, den)
+	if base == "n/a" || inferred <= 0 {
+		return base
+	}
+	if inferred == num {
+		return base + " (inferred)"
+	}
+	return fmt.Sprintf("%s (%d inferred)", base, inferred)
+}
+
 func buildRunView(r *analyze.Run) RunView {
 	rv := RunView{
 		Scenario: r.Scenario,
@@ -350,7 +362,7 @@ func buildRunView(r *analyze.Run) RunView {
 	rv.Attempts = attempts
 	rv.PopNote = popNote(r)
 	rv.StateVerified = verified.Value
-	rv.RestoredRate = rate(restored, attempts)
+	rv.RestoredRate = restoredRate(restored, attempts, inferred)
 	rv.MedianGap = statVal(r.Stats["downtimeS"], r.Stats["downtimeS"].P50)
 	rv.P90E2E = statVal(r.Stats["e2eS"], r.Stats["e2eS"].P90)
 	rv.WedgedN = r.Outcomes[analyze.OutcomeWedged]

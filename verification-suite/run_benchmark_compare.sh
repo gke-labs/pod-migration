@@ -707,14 +707,15 @@ preflight() {
     fi
     agent_images="$(daemonset_image_ids "${pods}")"
     [[ -n "${agent_images}" ]] || problems+=("no running CRIU node agent image digest in ${CRIU_NS}")
+    local criu_deploys holder_flag
+    criu_deploys="$(k -n "${CRIU_NS}" get deploy -o json 2>/dev/null || echo '{"items":[]}')"
+    holder_flag="$(controller_flag holder-image "${criu_deploys}")"
     if [[ -z "${CRIU_HOLDER_IMAGE}" ]]; then
-      local criu_deploys
-      criu_deploys="$(k -n "${CRIU_NS}" get deploy -o json 2>/dev/null || echo '{"items":[]}')"
-      local holder_flag
-      holder_flag="$(controller_flag holder-image "${criu_deploys}")"
       if [[ -n "${holder_flag}" ]]; then
         CRIU_HOLDER_IMAGE="${holder_flag}"
       fi
+    elif [[ -n "${holder_flag}" && "${CRIU_HOLDER_IMAGE}" != "${holder_flag}" ]]; then
+      problems+=("CRIU engine deployment has --holder-image=${holder_flag}, but --criu-holder-image was passed as ${CRIU_HOLDER_IMAGE}")
     fi
     if [[ "${PUBLISH}" == true ]]; then
       is_digest_ref "${CRIU_HOLDER_IMAGE}" || problems+=("--publish needs --criu-holder-image pinned by digest (or --holder-image on the CRIU engine deployment)")
@@ -976,7 +977,17 @@ environment_problems() {
   if has_item "$(list_items "${ENGINES}" | paste -sd, -)" criu; then
     is_digest_ref "${criu}" || echo "$1 has no CRIU engine image digest (run with --criu-engine-image)"
     [[ "${agent}" == *@sha256:* ]] || echo "$1 has no CRIU node agent image digest"
-    is_digest_ref "${holder}" || echo "$1 has no CRIU holder image digest"
+    if [[ -z "${holder}" ]]; then
+      if [[ -n "${CRIU_HOLDER_IMAGE}" ]]; then
+        holder="${CRIU_HOLDER_IMAGE}"
+      elif ! jq -e '.images | has("criuHolder")' "$1" >/dev/null 2>&1; then
+        # Legacy runs recorded before criuHolder gate existed are exempt when no flag was passed.
+        holder="exempt"
+      fi
+    fi
+    if [[ "${holder}" != "exempt" ]]; then
+      is_digest_ref "${holder}" || echo "$1 has no CRIU holder image digest"
+    fi
   fi
   [[ "${mode}" == observe || "${mode}" == strict ]] || echo "$1 records invariant mode '${mode:-disabled}', want observe or strict"
 }
@@ -1296,6 +1307,7 @@ run_self_test() {
   # 5. Report generation against fixture runs, then the publish checks.
   OUT_DIR="${st_root}/run"
   mkdir -p "${OUT_DIR}"
+  chmod 0700 "${OUT_DIR}"
   ensure_pmprofiler
   local n=2
   st_cell "${OUT_DIR}/runs/criu-b1" criu "B1 busybox counter" criu.podmigration.gke.io "${n}" 0
@@ -1359,6 +1371,19 @@ run_self_test() {
   if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
     fail "self-test: published without a CRIU holder image digest"
   fi
+  # Legacy environment without criuHolder key is exempt when no holder image is passed
+  jq 'del(.images.criuHolder)' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  rm -f "${target}"
+  # shellcheck disable=SC2030,SC2031
+  if ! (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish); then
+    fail "self-test: legacy environment without criuHolder should be exempt"
+  fi
+  rm -f "${target}"
+  # Supplying --criu-holder-image on legacy report-only backfills the key
+  # shellcheck disable=SC2030,SC2031
+  (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64}" --publish) >/dev/null 2>&1 || true
+  [[ "$(jq -r '.images.criuHolder // ""' "${OUT_DIR}/environment.json")" == "holder@sha256:${d64}" ]] || fail "self-test: report-only did not backfill CRIU_HOLDER_IMAGE"
+  rm -f "${target}"
   cp "${OUT_DIR}/environment.good" "${OUT_DIR}/environment.json"
   st_ok "publish: refused without invariant evaluation or release image digests (controller, CRIU engine, CRIU holder, CRIU node agent)"
 
@@ -1405,6 +1430,14 @@ main() {
   if [[ "${MODE}" == report ]]; then use_existing_run_dir; else resolve_out_dir; fi
   LEDGER="${OUT_DIR}/ledger.tsv"
   if [[ "${MODE}" == report ]]; then
+    if [[ -n "${CRIU_HOLDER_IMAGE}" && -s "${OUT_DIR}/environment.json" ]]; then
+      is_digest_ref "${CRIU_HOLDER_IMAGE}" || fail "--criu-holder-image must be a digest reference"
+      if [[ "$(jq -r '.images.criuHolder // ""' "${OUT_DIR}/environment.json")" == "" ]]; then
+        local updated_env
+        updated_env="$(jq --arg h "${CRIU_HOLDER_IMAGE}" '.images.criuHolder = $h' "${OUT_DIR}/environment.json")"
+        echo "${updated_env}" >"${OUT_DIR}/environment.json"
+      fi
+    fi
     ensure_pmprofiler
     generate_report
     [[ "${PUBLISH}" != true ]] || publish

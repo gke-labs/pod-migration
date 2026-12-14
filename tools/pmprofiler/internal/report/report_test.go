@@ -262,6 +262,68 @@ func TestMigrationsTableShowsRestoreEvidence(t *testing.T) {
 	}
 }
 
+func TestInferredRestoresInHTMLReport(t *testing.T) {
+	r := &analyze.Run{
+		Scenario:    "B1 gVisor counter",
+		Populations: map[string]int{"measured": 2},
+		Outcomes:    map[string]int{analyze.OutcomeRestored: 2},
+		Migrations: []analyze.Migration{
+			{
+				PMJ: "pmj-1", Pod: "counter-0", Engine: "gke-pod-snapshots",
+				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
+			},
+			{
+				PMJ: "pmj-2", Pod: "counter-1", Engine: "gke-pod-snapshots",
+				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
+			},
+		},
+		Checks: []analyze.Check{
+			{Name: "state survived (counter)", Pass: true, Value: 1, Total: 1},
+		},
+	}
+
+	// 1. Verify appMatrix captures Inferred and formats RestoredCell
+	matrix := appMatrix(r.Migrations, r.Checks)
+	if len(matrix) != 1 {
+		t.Fatalf("appMatrix returned %d rows, want 1", len(matrix))
+	}
+	if matrix[0].Inferred != 2 || matrix[0].Restored != 2 {
+		t.Errorf("appMatrix row = %+v, want Restored=2, Inferred=2", matrix[0])
+	}
+	if cell := matrix[0].RestoredCell(); cell != "2 (inferred)" {
+		t.Errorf("appMatrix RestoredCell = %q, want '2 (inferred)'", cell)
+	}
+
+	// 2. Verify buildRunView reflects inferred restore rate and summary note
+	rv := buildRunView(r)
+	if !strings.Contains(rv.RestoredRate, "inferred") {
+		t.Errorf("buildRunView RestoredRate = %q, want inferred marker", rv.RestoredRate)
+	}
+	if len(rv.Summary) < 2 || !strings.Contains(rv.Summary[1].Note, "inferred restore") {
+		t.Errorf("buildRunView Summary[1].Note = %q, want 'inferred restore'", rv.Summary[1].Note)
+	}
+
+	// 3. Verify Generate emits inferred counts into the HTML report
+	out := filepath.Join(t.TempDir(), "report.html")
+	if err := Generate(out, "Inferred test", []*analyze.Run{r}, ""); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	for _, want := range []string{
+		"all inferred",
+		"2 (inferred)",
+		rv.RestoredRate,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("HTML missing %q", want)
+		}
+	}
+}
+
 func TestAppRowRestoredCell(t *testing.T) {
 	cases := []struct {
 		name string
