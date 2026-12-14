@@ -57,6 +57,9 @@ var (
 	labelMatcherRegex = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|=|!=|!~)\s*"([^"]+)"`)
 	// labelFilterRegex matches expressions like metric_name{...}
 	labelFilterRegex = regexp.MustCompile(`([a-zA-Z_:][a-zA-Z0-9_:]*)\s*\{([^}]+)\}`)
+	// invalidAnnotationTemplateRegex matches bare .field references in alert annotation templates.
+	// Prometheus alert annotations populate .Labels (or $labels) and .Value (or $value).
+	invalidAnnotationTemplateRegex = regexp.MustCompile(`\{\{\s*\.([a-zA-Z_][a-zA-Z0-9_]*)`)
 )
 
 // initSampleMetrics touches all registered vectors with dummy label values so that
@@ -148,6 +151,11 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 			"namespace": true,
 			"pod":       true,
 		},
+	}
+
+	knownTargetLabels := map[string]bool{
+		"job":      true,
+		"instance": true,
 	}
 
 	knownLabelValues := map[string]map[string]bool{
@@ -312,7 +320,7 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 						// Check label name validity against the live registry
 						if strings.HasPrefix(baseMetric, "pod_migration_") {
 							if validLabels, ok := registryMetrics[baseMetric]; ok {
-								if !validLabels[lbl] {
+								if !validLabels[lbl] && !knownTargetLabels[lbl] {
 									t.Errorf("alert %q: metric %q has unknown label name %q (valid labels from registry: %v)", rule.Alert, rawMetric, lbl, validLabels)
 								}
 							}
@@ -331,6 +339,18 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 									t.Errorf("alert %q: metric %q has unknown label value %q for label %q", rule.Alert, baseMetric, subVal, lbl)
 								}
 							}
+						}
+					}
+				}
+
+				// Validate alert annotation templates: assert that bare .field references
+				// (such as {{ .instance }}) are not used; Prometheus alert templates only expose
+				// .Labels (or $labels) and .Value (or $value).
+				for annoKey, annoVal := range rule.Annotations {
+					for _, match := range invalidAnnotationTemplateRegex.FindAllStringSubmatch(annoVal, -1) {
+						field := match[1]
+						if field != "Labels" && field != "ExternalLabels" && field != "ExternalURL" && field != "Value" {
+							t.Errorf("alert %q: annotation %q contains invalid template reference %q; Prometheus alert annotations must use {{$labels.%s}} or {{.Labels.%s}}", rule.Alert, annoKey, match[0], field, field)
 						}
 					}
 				}
