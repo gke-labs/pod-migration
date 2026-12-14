@@ -894,6 +894,9 @@ func EvaluateI5(s *ReconcileSnapshot) []Violation {
 // (`pod-migration.gke.io/pod-template-hash`, `controller-revision-hash`),
 // Indexed Job completion indices (`batch.kubernetes.io/job-completion-index`),
 // and parent workload UID labels (`pod-migration.gke.io/parent-uid`) must match.
+// The replacement is matched by Status.RestoredPodUID when the job records one, so a pod
+// recreated under the same name (such as a deleted and re-applied workload) is not compared
+// against the old job (#394). Jobs that record no UID fall back to matching by name.
 func EvaluateI6(s *ReconcileSnapshot) []Violation {
 	var violations []Violation
 	jobs := allPMJs(s)
@@ -911,6 +914,12 @@ func EvaluateI6(s *ReconcileSnapshot) []Violation {
 		}
 		pod, ok := podByKey[job.Namespace+"/"+targetPodName]
 		if !ok {
+			continue
+		}
+		// If the replacement was replaced under the same name (such as a
+		// recreated workload), it has a different UID from the one this job
+		// restored and belongs to a later lifecycle, as in I2 (#394).
+		if job.Status.RestoredPodUID != "" && pod.UID != "" && string(pod.UID) != job.Status.RestoredPodUID {
 			continue
 		}
 		// 1. Check Deployment pod-template-hash (util.LabelPodTemplateHash on PMJ vs pod-template-hash on Pod)

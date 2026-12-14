@@ -190,6 +190,14 @@ has_two_workers() {
 }
 
 main() {
+  local arch
+  arch="$(docker info --format '{{.Architecture}}')"
+  if [[ "${arch}" != x86_64 ]]; then
+    echo "up.sh needs an x86_64 Docker host (found ${arch}): the CRIU kind E2E doesn't run on arm64 yet." >&2
+    echo "For controller changes, run the envtest suite instead: cd controller && make test" >&2
+    exit 1
+  fi
+
   mkdir -p "${LOG_DIR}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "${WORK_DIR}"' EXIT

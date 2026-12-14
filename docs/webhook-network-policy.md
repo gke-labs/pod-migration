@@ -50,7 +50,7 @@ gcloud container clusters describe <CLUSTER> --location <LOCATION> \
 
 ## 3. Apply
 
-Pick a quiet time: not during a node drain or a cluster upgrade, and when `kubectl get podmigrationjobs -A` shows no job in progress (`Pending`, `Snapshotting`, `Evicting` or `Restoring`). The check in section 4 restarts the controller, and if the policy blocks the API server, the webhooks fail from then until you roll back.
+Pick a quiet time: not during a node drain or a cluster upgrade, and when `kubectl get podmigrationjobs -A` shows no job in progress (`Pending`, `Snapshotting`, `Evicting` or `Restoring`). The check in section 4 restarts the controller, and if the policy blocks the API server, the webhooks fail from the moment you apply it (on some dataplanes, from that restart) until you roll back.
 
 First run the probe of [section 4](#4-check-right-away), step 2, once. Without the policy, it prints `404`, which shows that the probe itself works.
 
@@ -62,20 +62,20 @@ kubectl apply -f patches/webhook-network-policy.yaml
 
 ## 4. Check Right Away
 
-1. The API server still reaches the webhooks. Connections that were open before the policy can keep working even when it blocks new ones, so first restart the controller and wait until its old Pods are gone, which closes those connections:
+1. The API server still reaches the webhooks. On some dataplanes, such as Calico, connections that were open before the policy keep working even when it blocks new ones, so first restart the controller and wait until its old Pods are gone, which closes those connections:
    ```bash
    OLD="$(kubectl -n pod-migration-system get pods -l app=pod-migration-controller -o name)"
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
    kubectl -n pod-migration-system rollout status deployment/pod-migration-controller
    kubectl -n pod-migration-system wait --for=delete ${OLD} --timeout=90s
    ```
-   If the policy blocks the API server, the webhooks start failing now, while you watch, rather than later, for example at the next controller restart. Have the rollback command of [section 5](#5-if-webhook-calls-are-blocked) ready. Then make a server-side dry run of an opted-in Pod in a managed namespace. It comes back with the cold-start bypass annotation, which only the webhook adds; nothing is created:
+   If the policy blocks the API server, the webhooks fail by now, while you watch, rather than later, for example at the next controller restart. Have the rollback command of [section 5](#5-if-webhook-calls-are-blocked) ready. Then make a server-side dry run of an opted-in Pod in a managed namespace. It comes back with the cold-start bypass annotation, which only the webhook adds; nothing is created:
    ```bash
    kubectl -n <MANAGED_NAMESPACE> run np-check --image=busybox:1.36 --restart=Never \
      --labels=pod-migration.gke.io/enabled=true --dry-run=server -o yaml | grep -F 'podsnapshot.gke.io/ps-name'
    ```
-   It prints `podsnapshot.gke.io/ps-name: ""`. If kubectl prints an error instead, read it. One that names `webhook-service.pod-migration-system.svc` means the policy blocks the API server: roll back. Any other, for example from Pod Security or a quota, is about the test Pod: fix it or use another managed namespace, and run the dry run again. If nothing is printed at all, the policy blocks the API server: roll back.
-2. Other Pods can't reach the port. From a namespace that isn't managed, this request times out: curl prints `000` and `curl: (28)`, and kubectl reports that the Pod ended with an error, as expected. Without the policy, it prints `404`. Any other curl error, such as `(6)` for a name that doesn't resolve, means the probe didn't get as far as the policy. If kubectl can't create the Pod because the new namespace has no `default` ServiceAccount yet, run the whole block again:
+   It prints `podsnapshot.gke.io/ps-name: ""`. If, after 5 seconds or more, it prints nothing (or only `Warning:` lines), the policy blocks the API server: roll back. Of the controller's webhooks, the test Pod only matches `mpodgate-runc`, whose `failurePolicy: Ignore` lets it through without the annotation once its 5-second timeout runs out. An error that names `webhook-service.pod-migration-system.svc` means the same: roll back. It only shows up where a webhook or admission policy that runs earlier gives the Pod `runtimeClassName: gvisor`. Any other error is about the test Pod, for example from Pod Security or a quota: fix it or use another managed namespace, and run the dry run again.
+2. Other Pods can't reach the port. From a namespace that isn't managed, this request times out: curl prints `000` and `curl: (28)`, and kubectl reports that the Pod ended with an error, as expected. Without the policy, it prints `404`. The Pod can finish before kubectl attaches to it, so kubectl may also warn that it couldn't attach and print `404` twice; that's harmless. Any other curl error, such as `(6)` for a name that doesn't resolve, means the probe didn't get as far as the policy. If kubectl can't create the Pod because the new namespace has no `default` ServiceAccount yet, run the whole block again:
    ```bash
    NS="np-probe-$(date +%s)"
    kubectl create namespace "${NS}" &&
@@ -104,6 +104,8 @@ Roll back, then check where the calls come from ([section 2](#2-where-the-api-se
 ```bash
 kubectl -n pod-migration-system delete networkpolicy pod-migration-controller-ingress
 ```
+
+While calls were blocked, any request that went through `mpodgate` or `mpodfence` failed with an error that shows the mutating webhooks' URL, path secret included. If that happened, rotate that secret ([Rotating the webhook path secrets](runbooks/webhook-path-secret-rotation.md)).
 
 A NetworkPolicy in `kube-system` that limits the Konnectivity agents' egress blocks webhook calls too; the kubectl troubleshooting guide above covers it.
 
