@@ -69,6 +69,7 @@ type AppRow struct {
 	App      string
 	Total    int
 	Restored int
+	Inferred int
 	Replaced int
 	Cold     int
 	Failed   int
@@ -77,6 +78,16 @@ type AppRow struct {
 	Rate     string // restore-signaled / Total
 	Status   string
 	Verified string // driver-check verification for the matching group
+}
+
+func (r AppRow) RestoredCell() string {
+	if r.Inferred > 0 {
+		if r.Inferred == r.Restored {
+			return fmt.Sprintf("%d (inferred)", r.Restored)
+		}
+		return fmt.Sprintf("%d (%d inferred)", r.Restored, r.Inferred)
+	}
+	return fmt.Sprintf("%d", r.Restored)
 }
 
 // RunView is everything the template needs for one scenario.
@@ -122,7 +133,7 @@ func Generate(outPath, title string, runs []*analyze.Run, findingsMD string) err
 		Generated: time.Now().UTC().Format("2006-01-02 15:04 UTC"),
 		Findings:  mdToHTML(findingsMD),
 	}
-	var totMeasured, totExcluded, totRestored, totAttempts, totChecks, totChecksPass int
+	var totMeasured, totExcluded, totRestored, totInferred, totAttempts, totChecks, totChecksPass int
 	var totBytes int64
 	var tokVal, tokTot float64
 	worstE2E := -1.0
@@ -140,6 +151,9 @@ func Generate(outPath, title string, runs []*analyze.Run, findingsMD string) err
 				worstE2E = m.E2ES
 				worstNote = fmt.Sprintf("%s · %s", m.PMJ, r.Scenario)
 			}
+			if (m.Population == "" || m.Population == "measured") && m.Outcome == analyze.OutcomeRestored && m.RestoreEvidence == analyze.EvidenceInferred {
+				totInferred++
+			}
 		}
 		v, t, _ := tokenCheckSums(r.Checks)
 		tokVal += v
@@ -151,7 +165,7 @@ func Generate(outPath, title string, runs []*analyze.Run, findingsMD string) err
 		verifiedTileFrom(tokVal, tokTot),
 		{Label: "Migrations executed", Value: fmt.Sprint(totMeasured),
 			Note: excludedNote(totExcluded)},
-		restoreSignalOverallTile(page.Runs, totRestored, totAttempts),
+		restoreSignalOverallTile(page.Runs, totRestored, totInferred, totAttempts),
 		{Label: "App-level checks passed", Value: rate(totChecksPass, totChecks),
 			Note:   fmt.Sprintf("%d of %d check rows", totChecksPass, totChecks),
 			Status: rateStatus(totChecksPass, totChecks)},
@@ -214,7 +228,7 @@ func rate(num, den int) string {
 // availability is heterogeneous (one engine emits explicit restore signals,
 // another structurally cannot): averaging them invites misreading — the
 // per-scenario tiles carry the honest per-engine numbers.
-func restoreSignalOverallTile(runs []RunView, totRestored, totAttempts int) Tile {
+func restoreSignalOverallTile(runs []RunView, totRestored, totInferred, totAttempts int) Tile {
 	withSignal := 0
 	for _, sv := range runs {
 		if sv.Outcomes["restored"] > 0 {
@@ -225,8 +239,17 @@ func restoreSignalOverallTile(runs []RunView, totRestored, totAttempts int) Tile
 		return Tile{Label: "Restore-signaled", Value: "n/a",
 			Note: "engines differ in signal availability (one emits explicit restore signals, one exposes none) — see per-scenario tiles; state survival is proven by token checks"}
 	}
+	var note string
+	switch {
+	case totInferred == 0:
+		note = fmt.Sprintf("%d of %d attempts carried an explicit engine restore signal", totRestored, totAttempts)
+	case totInferred == totRestored:
+		note = fmt.Sprintf("%d of %d attempts restored (all inferred)", totRestored, totAttempts)
+	default:
+		note = fmt.Sprintf("%d of %d attempts restored (%d inferred)", totRestored, totAttempts, totInferred)
+	}
 	return Tile{Label: "Restore-signaled", Value: rate(totRestored, totAttempts),
-		Note:   fmt.Sprintf("%d of %d attempts carried an explicit engine restore signal", totRestored, totAttempts),
+		Note:   note,
 		Status: rateStatus(totRestored, totAttempts)}
 }
 
@@ -315,6 +338,12 @@ func buildRunView(r *analyze.Run) RunView {
 	}
 	attempts := attemptCount(r)
 	restored := r.Outcomes[analyze.OutcomeRestored]
+	var inferred int
+	for _, m := range r.Migrations {
+		if (m.Population == "" || m.Population == "measured") && m.Outcome == analyze.OutcomeRestored && m.RestoreEvidence == analyze.EvidenceInferred {
+			inferred++
+		}
+	}
 	tokVal, tokTot, _ := tokenCheckSums(r.Checks)
 	verified := verifiedTileFrom(tokVal, tokTot)
 
@@ -326,10 +355,20 @@ func buildRunView(r *analyze.Run) RunView {
 	rv.P90E2E = statVal(r.Stats["e2eS"], r.Stats["e2eS"].P90)
 	rv.WedgedN = r.Outcomes[analyze.OutcomeWedged]
 
+	var restoreNote string
+	switch {
+	case inferred == 0:
+		restoreNote = fmt.Sprintf("%d of %d attempts (explicit engine signal only)", restored, attempts)
+	case inferred == restored:
+		restoreNote = fmt.Sprintf("%d of %d attempts (inferred restore)", restored, attempts)
+	default:
+		restoreNote = fmt.Sprintf("%d of %d attempts (%d explicit, %d inferred)", restored, attempts, restored-inferred, inferred)
+	}
+
 	rv.Summary = []Tile{
 		verified,
 		{Label: "Restore-signaled", Value: rv.RestoredRate,
-			Note:   fmt.Sprintf("%d of %d attempts (explicit engine signal only)", restored, attempts),
+			Note:   restoreNote,
 			Status: rateStatus(restored, attempts)},
 		{Label: "Migrations observed", Value: fmt.Sprint(measuredCount(r)), Note: rv.PopNote},
 		{Label: "Median service gap", Value: rv.MedianGap,
@@ -427,6 +466,9 @@ func appMatrix(ms []analyze.Migration, checks []analyze.Check) []AppRow {
 		switch m.Outcome {
 		case analyze.OutcomeRestored:
 			row.Restored++
+			if m.RestoreEvidence == analyze.EvidenceInferred {
+				row.Inferred++
+			}
 		case analyze.OutcomeReplaced:
 			row.Replaced++
 		case analyze.OutcomeColdStart:

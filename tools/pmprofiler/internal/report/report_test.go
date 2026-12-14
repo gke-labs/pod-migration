@@ -261,3 +261,43 @@ func TestMigrationsTableShowsRestoreEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestAppRowRestoredCell(t *testing.T) {
+	cases := []struct {
+		name string
+		row  AppRow
+		want string
+	}{
+		{name: "all verified", row: AppRow{Restored: 5, Inferred: 0}, want: "5"},
+		{name: "all inferred", row: AppRow{Restored: 5, Inferred: 5}, want: "5 (inferred)"},
+		{name: "partially inferred", row: AppRow{Restored: 5, Inferred: 2}, want: "5 (2 inferred)"},
+		{name: "zero restored", row: AppRow{Restored: 0, Inferred: 0}, want: "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.row.RestoredCell(); got != tc.want {
+				t.Errorf("RestoredCell() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoreSignalOverallTileInferred(t *testing.T) {
+	runs := []RunView{
+		{Outcomes: map[string]int{"restored": 10}},
+	}
+	tile := restoreSignalOverallTile(runs, 10, 10, 10)
+	if !strings.Contains(tile.Note, "all inferred") {
+		t.Errorf("expected tile note to mention 'all inferred', got: %q", tile.Note)
+	}
+
+	tileMixed := restoreSignalOverallTile(runs, 10, 4, 10)
+	if !strings.Contains(tileMixed.Note, "4 inferred") {
+		t.Errorf("expected tile note to mention '4 inferred', got: %q", tileMixed.Note)
+	}
+
+	tileExplicit := restoreSignalOverallTile(runs, 10, 0, 10)
+	if !strings.Contains(tileExplicit.Note, "explicit engine restore signal") {
+		t.Errorf("expected tile note to mention 'explicit engine restore signal', got: %q", tileExplicit.Note)
+	}
+}
