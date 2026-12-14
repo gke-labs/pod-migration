@@ -191,8 +191,10 @@ const (
 	// AnnotationSnapshot records the snapshot name restored into the pod, stamped
 	// by the node agent upon successful restore. Unlike */ps-name, which CompleteRestore
 	// clears to "" upon job success, this durable annotation survives for the lifetime
-	// of the pod so the orphan sweep and deletion reconciler know which snapshot artifacts
-	// belong to this pod.
+	// of the pod, so the engine controller, the orchestrator's snapshot sweep and the
+	// agent's orphan sweep (for a restore without a labelled lease) can tell which
+	// snapshot the pod was restored from. The teardown of a deleted pod doesn't read
+	// it: the node's own record of the restore says what was restored into the pod.
 	AnnotationSnapshot = "pod-migrate.io/psengine-snapshot"
 )
 

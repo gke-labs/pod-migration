@@ -1624,8 +1624,14 @@ The node agent is the only component that cleans up after a pod that CRIU
 restored on its node. When such a pod is deleted, the agent stops the
 restored container, within the pod's grace period, and removes it with its
 mounts and snapshot; a sweep every 5 minutes removes whatever a deletion
-missed. Removing the opt-in label deletes the agent on that node right away,
-so remove it last:
+missed. The agent finds that container through its own record of the
+restore: the restore's containerd lease, which it labels with the pod's
+namespace and UID. It doesn't go by the pod's annotations, so deleting a pod
+tears down only what the agent restored into that pod. While containerd
+doesn't answer, the agent can't read that record: it tears nothing down and
+tries again every second, so the restored container gets its stop signal
+only once containerd answers. Removing the opt-in label deletes the agent on
+that node right away, so remove it last:
 
 1. Drain the node while the agent still runs:
 

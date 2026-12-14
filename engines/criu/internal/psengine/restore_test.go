@@ -244,6 +244,13 @@ type fakeRestoreOps struct {
 	restoreErr     error
 	extracted      []string
 	holderSignals  []int
+	// restoredInto is the node's record of its restores: the snapshot it
+	// restored into each pod, by "<namespace>/<UID>". Cleanup removes the
+	// pod's entry, lookupErr fails reading the record, and lookups counts
+	// the reads.
+	restoredInto map[string]string
+	lookupErr    error
+	lookups      int
 }
 
 func (f *fakeRestoreOps) Extract(tarPath, dstDir string) error {
@@ -270,6 +277,7 @@ func (f *fakeRestoreOps) Cleanup(_ context.Context, in RestoreInputs) error {
 		return errors.New("injected cleanup failure")
 	}
 	f.cleaned = append(f.cleaned, in)
+	delete(f.restoredInto, in.PodNamespace+"/"+in.TargetPodUID)
 	return nil
 }
 
@@ -290,6 +298,14 @@ func (f *fakeRestoreOps) IsSiblingRunning(_ context.Context, in RestoreInputs) (
 func (f *fakeRestoreOps) SignalHolder(_ context.Context, in RestoreInputs, sig int) error {
 	f.holderSignals = append(f.holderSignals, sig)
 	return nil
+}
+
+func (f *fakeRestoreOps) RestoredSnapshot(_ context.Context, in RestoreInputs) (string, error) {
+	f.lookups++
+	if f.lookupErr != nil {
+		return "", f.lookupErr
+	}
+	return f.restoredInto[in.PodNamespace+"/"+in.TargetPodUID], nil
 }
 
 // boundManifest is the manifest of a genuine archive of
@@ -352,6 +368,12 @@ func replacementPodOnNode(psName string) *corev1.Pod {
 	return p
 }
 
+// restoredIntoWeb1 is a node's record that it restored ps-web-0-deadbeef into
+// replacementPodOnNode's pod, default/web-1.
+func restoredIntoWeb1() map[string]string {
+	return map[string]string{"default/tgt-uid": "ps-web-0-deadbeef"}
+}
+
 func TestNodeRestoreHappyPath(t *testing.T) {
 	ps := workOrderSnapshot("ps-web-0-deadbeef")
 	if err := contract.SetCondition(ps, metav1.Condition{Type: contract.CondReady, Status: metav1.ConditionTrue, Reason: contract.ReasonSucceeded}); err != nil {
@@ -396,7 +418,7 @@ func TestNodeRestore_TearsDownOnPodDeletion(t *testing.T) {
 	pod.DeletionGracePeriodSeconds = &gracePeriod
 
 	c := newClient(t, pod)
-	ops := &fakeRestoreOps{siblingRunning: true}
+	ops := &fakeRestoreOps{siblingRunning: true, restoredInto: restoredIntoWeb1()}
 	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}})
@@ -443,6 +465,15 @@ func TestNodeRestore_TearsDownOnPodDeletion(t *testing.T) {
 	if len(ops.holderSignals) != 1 || ops.holderSignals[0] != 2 {
 		t.Errorf("expected holder to be signaled with SIGINT (2), got %v", ops.holderSignals)
 	}
+
+	// 3. The restore's record is gone with it, so another reconcile of the
+	// still terminating pod does nothing more.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if ops.signalCount != 1 || len(ops.cleaned) != 1 || len(ops.holderSignals) != 1 {
+		t.Errorf("after the teardown: %d signals, %d cleanups, holder signals %v; want nothing more", ops.signalCount, len(ops.cleaned), ops.holderSignals)
+	}
 }
 
 func TestNodeRestore_TearsDownOnPodDeletion_AfterCompleteRestore(t *testing.T) {
@@ -457,7 +488,7 @@ func TestNodeRestore_TearsDownOnPodDeletion_AfterCompleteRestore(t *testing.T) {
 	pod.DeletionTimestamp = &now
 	pod.Finalizers = []string{"test.io/keep"}
 
-	ops := &fakeRestoreOps{siblingRunning: false}
+	ops := &fakeRestoreOps{siblingRunning: false, restoredInto: restoredIntoWeb1()}
 	c := newClient(t, pod)
 	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
 
@@ -485,7 +516,7 @@ func TestNodeRestore_SignalTransientFailureRetries(t *testing.T) {
 	pod.DeletionGracePeriodSeconds = &gracePeriod
 
 	c := newClient(t, pod)
-	ops := &fakeRestoreOps{siblingRunning: true, signalErr: errors.New("transient signal error")}
+	ops := &fakeRestoreOps{siblingRunning: true, signalErr: errors.New("transient signal error"), restoredInto: restoredIntoWeb1()}
 	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
 
 	// 1st reconcile: Signal fails
@@ -536,7 +567,7 @@ func TestNodeRestore_DeadlinePassedTearsDownEvenIfSiblingRunning(t *testing.T) {
 	pod.DeletionGracePeriodSeconds = &gracePeriod
 
 	c := newClient(t, pod)
-	ops := &fakeRestoreOps{siblingRunning: true}
+	ops := &fakeRestoreOps{siblingRunning: true, restoredInto: restoredIntoWeb1()}
 	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}})
@@ -560,7 +591,7 @@ func TestNodeRestore_NilOrZeroGracePeriodTearsDownImmediately(t *testing.T) {
 	pod.DeletionGracePeriodSeconds = nil // force delete
 
 	c := newClient(t, pod)
-	ops := &fakeRestoreOps{siblingRunning: true}
+	ops := &fakeRestoreOps{siblingRunning: true, restoredInto: restoredIntoWeb1()}
 	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
 
 	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}})
@@ -583,7 +614,7 @@ func TestNodeRestore_CleanupFailureRetries(t *testing.T) {
 	pod.Finalizers = []string{"test.io/keep"}
 
 	c := newClient(t, pod)
-	ops := &fakeRestoreOps{failCleanup: true, siblingRunning: false}
+	ops := &fakeRestoreOps{failCleanup: true, siblingRunning: false, restoredInto: restoredIntoWeb1()}
 	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
 
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}})
@@ -592,6 +623,22 @@ func TestNodeRestore_CleanupFailureRetries(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "injected cleanup failure") {
 		t.Errorf("expected injected cleanup failure error, got: %v", err)
+	}
+	if len(ops.holderSignals) != 0 {
+		t.Errorf("holder signaled before the cleanup succeeded: %v", ops.holderSignals)
+	}
+
+	// The failed cleanup left the restore's record, so the retry finds the
+	// same container and finishes the teardown.
+	ops.failCleanup = false
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}}); err != nil {
+		t.Fatalf("retry after the cleanup failure: %v", err)
+	}
+	if len(ops.cleaned) != 1 || ops.cleaned[0].SnapshotName != "ps-web-0-deadbeef" {
+		t.Fatalf("cleanups on the retry: %+v, want one of ps-web-0-deadbeef", ops.cleaned)
+	}
+	if len(ops.holderSignals) != 1 || ops.holderSignals[0] != 2 {
+		t.Errorf("holder signals on the retry: %v, want one SIGINT (2)", ops.holderSignals)
 	}
 }
 
@@ -609,6 +656,123 @@ func TestNodeRestore_LivePodDoesNotTriggerCleanup(t *testing.T) {
 	}
 	if len(ops.cleaned) != 0 {
 		t.Fatalf("cleanup was called on a live running pod! cleaned = %+v", ops.cleaned)
+	}
+}
+
+// A deleted pod has only what the node restored into it torn down. The node's
+// record of its restores decides that, by the pod's namespace and UID; the
+// pod's annotations don't.
+func TestNodeRestore_TearsDownOnlyWhatTheNodeRestoredIntoThePod(t *testing.T) {
+	// The node restored ps-web-0-deadbeef into default/web-1, and nothing else.
+	reconcileDeleted := func(t *testing.T, pod *corev1.Pod) *fakeRestoreOps {
+		t.Helper()
+		pod.Annotations[AnnotationInjected] = "true"
+		pod.Annotations[contract.AnnotationRestoreStatus] = contract.RestoreStatusRestored
+		now := metav1.Now()
+		pod.DeletionTimestamp = &now
+		pod.Finalizers = []string{"test.io/keep"}
+		ops := &fakeRestoreOps{siblingRunning: true, restoredInto: restoredIntoWeb1()}
+		r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: newClient(t, pod), NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
+		res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}})
+		if err != nil || !res.IsZero() {
+			t.Fatalf("reconcile: result %+v, err %v", res, err)
+		}
+		return ops
+	}
+
+	// A pod that the node restored nothing into has nothing torn down,
+	// whichever annotation names a snapshot, here the one restored into web-1.
+	for _, key := range []string{
+		contract.AnnotationSnapshot,
+		"pod-migration.gke.io/restore-completed",
+		contract.AnnotationPSName,
+		"podsnapshot.gke.io/ps-name",
+	} {
+		t.Run("a pod the node restored nothing into, "+key, func(t *testing.T) {
+			pod := replacementPodOnNode("")
+			pod.Name, pod.Namespace, pod.UID = "worker-0", "batch", "worker-0-uid"
+			pod.Annotations = map[string]string{key: "ps-web-0-deadbeef"}
+			ops := reconcileDeleted(t, pod)
+			if len(ops.signaled) != 0 || len(ops.cleaned) != 0 || len(ops.holderSignals) != 0 {
+				t.Fatalf("signaled %+v, cleaned %+v, holder signals %v: want nothing torn down", ops.signaled, ops.cleaned, ops.holderSignals)
+			}
+		})
+	}
+
+	t.Run("a pod in another namespace, even with the UID of the pod it restored into", func(t *testing.T) {
+		pod := replacementPodOnNode("ps-web-0-deadbeef")
+		pod.Namespace = "batch"
+		ops := reconcileDeleted(t, pod)
+		if len(ops.signaled) != 0 || len(ops.cleaned) != 0 || len(ops.holderSignals) != 0 {
+			t.Fatalf("signaled %+v, cleaned %+v, holder signals %v: want nothing torn down", ops.signaled, ops.cleaned, ops.holderSignals)
+		}
+	})
+
+	t.Run("the pod it restored into, whatever snapshot its annotations name", func(t *testing.T) {
+		pod := replacementPodOnNode("ps-db-0-0badcafe")
+		pod.Annotations[contract.AnnotationSnapshot] = "ps-db-0-0badcafe"
+		ops := reconcileDeleted(t, pod)
+		if len(ops.signaled) != 1 || ops.signaled[0].SnapshotName != "ps-web-0-deadbeef" ||
+			len(ops.cleaned) != 1 || ops.cleaned[0].SnapshotName != "ps-web-0-deadbeef" {
+			t.Fatalf("signaled %+v, cleaned %+v: want the restore of ps-web-0-deadbeef torn down", ops.signaled, ops.cleaned)
+		}
+	})
+}
+
+// A node that can't read its record of restores tears nothing down, and looks
+// again every second: the pod's grace period doesn't wait for a growing backoff.
+func TestNodeRestore_RestoreLookupFailureRetries(t *testing.T) {
+	pod := replacementPodOnNode("ps-web-0-deadbeef")
+	pod.Annotations[contract.AnnotationRestoreStatus] = contract.RestoreStatusRestored
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	pod.Finalizers = []string{"test.io/keep"}
+
+	c := newClient(t, pod)
+	ops := &fakeRestoreOps{siblingRunning: true, restoredInto: restoredIntoWeb1(), lookupErr: errors.New("containerd unavailable")}
+	r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: c, NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}}
+
+	if res, err := r.Reconcile(context.Background(), req); err != nil || res.RequeueAfter != time.Second {
+		t.Fatalf("result %+v, err %v: want another look in 1s while the lookup fails", res, err)
+	}
+	if len(ops.signaled) != 0 || len(ops.cleaned) != 0 {
+		t.Fatalf("signaled %+v, cleaned %+v: want nothing torn down while the lookup fails", ops.signaled, ops.cleaned)
+	}
+
+	ops.lookupErr = nil
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if len(ops.cleaned) != 1 || ops.cleaned[0].SnapshotName != "ps-web-0-deadbeef" {
+		t.Fatalf("cleaned %+v: want the restore torn down once the lookup works", ops.cleaned)
+	}
+}
+
+// Deleting a pod that doesn't carry both of the engine's restore markers
+// costs the node no lookup.
+func TestNodeRestore_DeletedPodWithoutRestoreMarkersIsNotLookedUp(t *testing.T) {
+	for name, annotations := range map[string]map[string]string{
+		"no markers":         {},
+		"holder only":        {AnnotationInjected: "true"},
+		"restored only":      {contract.AnnotationRestoreStatus: contract.RestoreStatusRestored},
+		"holder, cold start": {AnnotationInjected: "true", contract.AnnotationRestoreStatus: contract.RestoreStatusFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := replacementPodOnNode("")
+			pod.Annotations = annotations
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+			pod.Finalizers = []string{"test.io/keep"}
+			ops := &fakeRestoreOps{}
+			r := &NodeRestoreReconciler{Keyring: testArchiveKeyring, ClusterUID: testClusterUID, Client: newClient(t, pod), NodeName: "node-a", Ops: ops, WorkDir: t.TempDir()}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "web-1"}}); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+			if ops.lookups != 0 {
+				t.Fatalf("%d lookups, want none", ops.lookups)
+			}
+		})
 	}
 }
 

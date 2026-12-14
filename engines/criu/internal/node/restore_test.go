@@ -1311,6 +1311,10 @@ func TestCleanup_OrderAndTeardown(t *testing.T) {
 		},
 		deleteLeaseFn: func(ctx context.Context, lid string) error {
 			calls = append(calls, "lease-delete:"+lid)
+			// The lease is the record of the restore: it outlives the rest.
+			if _, err := os.Stat(bundleDir); !os.IsNotExist(err) {
+				t.Errorf("lease deleted before the bundle directory was removed (stat err: %v)", err)
+			}
 			return nil
 		},
 	}
