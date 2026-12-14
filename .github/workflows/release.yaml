@@ -1,0 +1,669 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag for dry-run rehearsal (SemVer, e.g. v0.1.0-alpha)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build & Verify (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: pod-migration-controller
+            context: controller
+            dockerfile: controller/Dockerfile
+            needs_ldflags: 'true'
+          - name: pod-migration-criu-engine
+            context: engines/criu
+            dockerfile: engines/criu/build/engine/Dockerfile
+            needs_ldflags: 'false'
+          - name: pod-migration-criu-agent
+            context: engines/criu
+            dockerfile: engines/criu/build/agent/Dockerfile
+            needs_ldflags: 'false'
+          - name: pod-migration-criu-holder
+            context: engines/criu
+            dockerfile: engines/criu/build/holder/Dockerfile
+            needs_ldflags: 'false'
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          IMAGE_NAME: ${{ matrix.name }}
+          BUILD_CONTEXT: ${{ matrix.context }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            # Manual dispatch is strictly dry-run only; official releases require a protected v* tag push.
+            VERSION="${INPUT_VERSION}"
+            DRY_RUN="true"
+          else
+            VERSION="${REF_NAME}"
+            DRY_RUN="false"
+          fi
+
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          if [[ ! "${VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
+            echo "ERROR: version '${VERSION}' does not match required SemVer format (${IMAGE_TAG_REGEX})" >&2
+            exit 1
+          fi
+
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            if ! git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1; then
+              git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            fi
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "ERROR: tagged commit $(git rev-parse HEAD) is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+          fi
+
+          expected_entry="${IMAGE_NAME}:${BUILD_CONTEXT}:${DOCKERFILE}"
+          matched=0
+          for entry in "${RELEASE_IMAGES[@]}"; do
+            if [[ "${entry}" == "${expected_entry}" ]]; then
+              matched=1
+              break
+            fi
+          done
+          if [[ "${matched}" -ne 1 ]]; then
+            echo "ERROR: matrix entry '${expected_entry}' is not declared in tools/release/images.env" >&2
+            exit 1
+          fi
+
+          GIT_COMMIT="$(git rev-parse HEAD)"
+          BUILD_DATE="$(git log -1 --format=%cI)"
+          IMAGE_REF="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
+
+          {
+            echo "version=${VERSION}"
+            echo "dry_run=${DRY_RUN}"
+            echo "registry=${REGISTRY}"
+            echo "image_ref=${IMAGE_REF}"
+            echo "oci_source=${OCI_IMAGE_SOURCE}"
+            echo "git_commit=${GIT_COMMIT}"
+            echo "build_date=${BUILD_DATE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build container image
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          BUILD_CONTEXT: ${{ matrix.context }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          NEEDS_LDFLAGS: ${{ matrix.needs_ldflags }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          OCI_IMAGE_SOURCE: ${{ steps.meta.outputs.oci_source }}
+          GIT_COMMIT: ${{ steps.meta.outputs.git_commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+
+          build_args=()
+          if [[ "${NEEDS_LDFLAGS}" == "true" ]]; then
+            version_pkg="github.com/gke-labs/pod-migration/controller/internal/version"
+            ldflags="-w -X '${version_pkg}.Version=${VERSION}' -X '${version_pkg}.GitCommit=${GIT_COMMIT}' -X '${version_pkg}.BuildDate=${BUILD_DATE}'"
+            build_args+=(--build-arg "LDFLAGS=${ldflags}")
+          fi
+
+          DOCKER_BUILDKIT=1 docker build \
+            --platform linux/amd64 \
+            --file "${DOCKERFILE}" \
+            --tag "${IMAGE_REF}" \
+            --label "org.opencontainers.image.title=${IMAGE_NAME}" \
+            --label "org.opencontainers.image.source=${OCI_IMAGE_SOURCE}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
+            --label "org.opencontainers.image.created=${BUILD_DATE}" \
+            ${build_args[@]+"${build_args[@]}"} \
+            "${BUILD_CONTEXT}"
+
+      - name: Verify /THIRD_PARTY_NOTICES/ compliance
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          ./tools/release/verify_notices.sh --runtime docker "${IMAGE_REF}"
+
+      - name: Extract agent package manifests for GPL source packaging
+        if: matrix.name == 'pod-migration-criu-agent'
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p agent-manifests
+          cid="$(docker create "${IMAGE_REF}")"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/opt/criu-bundle/licenses/package-versions.txt" agent-manifests/package-versions.txt
+          docker cp "${cid}:/licenses/runtime-package-versions.txt" agent-manifests/runtime-package-versions.txt
+
+      - name: Upload agent package manifests
+        if: matrix.name == 'pod-migration-criu-agent'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-package-manifests
+          path: agent-manifests/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Export verified image archive for publishing
+        if: steps.meta.outputs.dry_run != 'true'
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p image-archives
+          docker save "${IMAGE_REF}" | gzip -1 > "image-archives/${IMAGE_NAME}.tar.gz"
+
+      - name: Upload verified image archive
+        if: steps.meta.outputs.dry_run != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-${{ matrix.name }}
+          path: image-archives/${{ matrix.name }}.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-and-sign:
+    name: Publish & Sign Images
+    needs: [build-and-verify]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve release metadata and enforce release guards
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${REF_NAME}"
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          if [[ ! "${VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
+            echo "ERROR: version '${VERSION}' does not match required SemVer format (${IMAGE_TAG_REGEX})" >&2
+            exit 1
+          fi
+
+          if ! git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1; then
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "ERROR: tagged commit $(git rev-parse HEAD) is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+
+          if gh release view "${VERSION}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release '${VERSION}' already exists; refusing to overwrite a published release" >&2
+            exit 1
+          fi
+
+          REGISTRY_HOST="${REGISTRY%%/*}"
+          {
+            echo "version=${VERSION}"
+            echo "registry=${REGISTRY}"
+            echo "registry_host=${REGISTRY_HOST}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download verified image archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-*
+          path: image-archives
+          merge-multiple: true
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.6'
+
+      - name: Log in to container registry
+        env:
+          REGISTRY_HOST: ${{ steps.meta.outputs.registry_host }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${GITHUB_TOKEN}" | docker login "${REGISTRY_HOST}" -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Push verified images and record immutable digests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          mkdir -p dist
+          : > dist/digests.txt
+
+          canonical_images=(
+            "${CONTROLLER_IMAGE_NAME}"
+            "${CRIU_ENGINE_IMAGE_NAME}"
+            "${CRIU_AGENT_IMAGE_NAME}"
+            "${CRIU_HOLDER_IMAGE_NAME}"
+          )
+
+          # Refuse to overwrite any existing release tag in the container registry.
+          for name in "${canonical_images[@]}"; do
+            image_ref="${REGISTRY}/${name}:${VERSION}"
+            if docker manifest inspect "${image_ref}" >/dev/null 2>&1; then
+              echo "ERROR: image tag '${image_ref}' already exists in registry; refusing to overwrite an existing release" >&2
+              exit 1
+            fi
+          done
+
+          for name in "${canonical_images[@]}"; do
+            archive="image-archives/${name}.tar.gz"
+            if [[ ! -s "${archive}" ]]; then
+              echo "ERROR: missing verified image archive: ${archive}" >&2
+              exit 1
+            fi
+
+            image_ref="${REGISTRY}/${name}:${VERSION}"
+            gzip -dc "${archive}" | docker load
+            docker push "${image_ref}"
+
+            repo_prefix="${REGISTRY}/${name}@sha256:"
+            digest_ref=""
+            while IFS= read -r candidate; do
+              if [[ "${candidate}" == "${repo_prefix}"* ]]; then
+                digest_ref="${candidate}"
+                break
+              fi
+            done < <(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${image_ref}")
+
+            if [[ -z "${digest_ref}" ]]; then
+              echo "ERROR: failed to resolve immutable @sha256: digest for ${image_ref}" >&2
+              exit 1
+            fi
+            if [[ ! "${digest_ref}" =~ ^[^[:space:]/:@]+(:[0-9]+)?(/[^[:space:]:@]+)+@sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: invalid digest reference '${digest_ref}'" >&2
+              exit 1
+            fi
+
+            echo "Published ${digest_ref}"
+            printf '%s\n' "${digest_ref}" >> dist/digests.txt
+          done
+
+          (cd dist && sha256sum digests.txt > digests.txt.sha256)
+
+      - name: Sign published images with keyless Cosign
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          ./tools/release/sign_images.sh \
+            --mode sign \
+            --digests-file dist/digests.txt \
+            --bundle-dir dist/cosign-bundles
+
+          bundles=(
+            "${CONTROLLER_IMAGE_NAME}.sigstore.json"
+            "${CRIU_ENGINE_IMAGE_NAME}.sigstore.json"
+            "${CRIU_AGENT_IMAGE_NAME}.sigstore.json"
+            "${CRIU_HOLDER_IMAGE_NAME}.sigstore.json"
+          )
+          for b in "${bundles[@]}"; do
+            if [[ ! -s "dist/cosign-bundles/${b}" ]]; then
+              echo "ERROR: missing or empty Cosign bundle: dist/cosign-bundles/${b}" >&2
+              exit 1
+            fi
+          done
+          (cd dist/cosign-bundles && sha256sum "${bundles[@]}" > ../cosign-bundles.sha256)
+
+      - name: Verify Cosign signatures
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016 # $ is a literal regex character inside single quotes
+          escaped_repo="$(printf '%s' "${REPO}" | sed -e 's/[.[\*^$()+?{|}\\]/\\&/g')"
+          # shellcheck disable=SC2016 # $ is a literal regex character inside single quotes
+          escaped_ref="$(printf '%s' "${REF}" | sed -e 's/[.[\*^$()+?{|}\\]/\\&/g')"
+          cert_identity_regexp="^https://github\\.com/${escaped_repo}/\\.github/workflows/release\\.yaml@${escaped_ref}$"
+
+          ./tools/release/sign_images.sh \
+            --mode verify \
+            --digests-file dist/digests.txt \
+            --cert-identity-regexp "${cert_identity_regexp}" \
+            --cert-oidc-issuer "https://token.actions.githubusercontent.com"
+
+      - name: Log out of container registry
+        if: always()
+        env:
+          REGISTRY_HOST: ${{ steps.meta.outputs.registry_host }}
+        run: |
+          docker logout "${REGISTRY_HOST}" || true
+
+      - name: Upload digests and Cosign bundles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-digests
+          path: |
+            dist/digests.txt
+            dist/digests.txt.sha256
+            dist/cosign-bundles.sha256
+            dist/cosign-bundles/
+          if-no-files-found: error
+
+  artifacts:
+    name: Render Manifests & Package GPL Sources
+    needs: [build-and-verify, publish-and-sign]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.build-and-verify.result == 'success' &&
+      (needs.publish-and-sign.result == 'success' || needs.publish-and-sign.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_RESULT: ${{ needs.publish-and-sign.result }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="${REF_NAME}"
+          fi
+
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          if [[ ! "${VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
+            echo "ERROR: version '${VERSION}' does not match required SemVer format (${IMAGE_TAG_REGEX})" >&2
+            exit 1
+          fi
+
+          HAS_DIGESTS="false"
+          if [[ "${PUBLISH_RESULT}" == "success" ]]; then
+            HAS_DIGESTS="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "registry=${REGISTRY}"
+            echo "has_digests=${HAS_DIGESTS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download agent package manifests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agent-package-manifests
+          path: agent-manifests
+
+      - name: Download published image digests
+        if: steps.meta.outputs.has_digests == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-digests
+          path: dist
+
+      - name: Render version and digest-pinned install manifests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REGISTRY: ${{ steps.meta.outputs.registry }}
+          HAS_DIGESTS: ${{ steps.meta.outputs.has_digests }}
+        run: |
+          set -euo pipefail
+          render_args=(
+            --version "${VERSION}"
+            --registry "${REGISTRY}"
+            --output-dir dist
+          )
+          if [[ "${HAS_DIGESTS}" == "true" ]]; then
+            render_args+=(--digests-file dist/digests.txt)
+          fi
+          ./tools/release/render_manifests.sh "${render_args[@]}"
+
+      - name: Package GPL/LGPL corresponding sources
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./tools/release/package_gpl_sources.sh \
+            --version "${VERSION}" \
+            --output-dir dist \
+            --package-versions agent-manifests/package-versions.txt \
+            --runtime-package-versions agent-manifests/runtime-package-versions.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-artifacts-${{ steps.meta.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  github-release:
+    name: Create GitHub Release
+    needs: [publish-and-sign, artifacts]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME}"
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          if [[ ! "${VERSION}" =~ ${IMAGE_TAG_REGEX} ]]; then
+            echo "ERROR: version '${VERSION}' does not match required SemVer format (${IMAGE_TAG_REGEX})" >&2
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-artifacts-${{ steps.meta.outputs.version }}
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          export VERSION
+          export IMAGE_TAG="${VERSION}"
+          # shellcheck source=tools/release/images.env
+          source tools/release/images.env
+
+          if gh release view "${VERSION}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release '${VERSION}' already exists; refusing to overwrite a published release" >&2
+            exit 1
+          fi
+
+          assets=(
+            "dist/controller-install.yaml"
+            "dist/controller-install.yaml.sha256"
+            "dist/criu-engine-install.yaml"
+            "dist/criu-engine-install.yaml.sha256"
+            "dist/install.yaml"
+            "dist/install.yaml.sha256"
+            "dist/digests.txt"
+            "dist/digests.txt.sha256"
+            "dist/cosign-bundles.sha256"
+            "dist/cosign-bundles/${CONTROLLER_IMAGE_NAME}.sigstore.json"
+            "dist/cosign-bundles/${CRIU_ENGINE_IMAGE_NAME}.sigstore.json"
+            "dist/cosign-bundles/${CRIU_AGENT_IMAGE_NAME}.sigstore.json"
+            "dist/cosign-bundles/${CRIU_HOLDER_IMAGE_NAME}.sigstore.json"
+            "dist/pod-migration-gpl-sources-${VERSION}.tar.gz"
+            "dist/pod-migration-gpl-sources-${VERSION}.manifest.txt"
+            "dist/pod-migration-gpl-sources-${VERSION}.sha256"
+          )
+
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "ERROR: missing or empty release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          is_prerelease="false"
+          if [[ "${VERSION}" =~ -(alpha|beta|rc)([.0-9-]|$) ]]; then
+            is_prerelease="true"
+          fi
+
+          # shellcheck disable=SC2016 # $ is a literal regex character inside single quotes
+          escaped_repo="$(printf '%s' "${REPO}" | sed -e 's/[.[\*^$()+?{|}\\]/\\&/g')"
+          # shellcheck disable=SC2016 # $ is a literal regex character inside single quotes
+          escaped_version="$(printf '%s' "${VERSION}" | sed -e 's/[.[\*^$()+?{|}\\]/\\&/g')"
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "${notes_file}"' EXIT
+          {
+            echo "## pod-migration ${VERSION}"
+            echo ""
+            echo "### Published Container Images (Digest-Pinned)"
+            echo ""
+            echo '```text'
+            cat dist/digests.txt
+            echo '```'
+            echo ""
+            echo "All release container images are signed with keyless Cosign (GitHub Actions OIDC). Verify any image digest with:"
+            echo ""
+            echo '```bash'
+            echo "cosign verify \\"
+            echo "  --certificate-identity-regexp \"^https://github\\.com/${escaped_repo}/\\.github/workflows/release\\.yaml@refs/tags/${escaped_version}$\" \\"
+            echo "  --certificate-oidc-issuer \"https://token.actions.githubusercontent.com\" \\"
+            echo "  <image@sha256:...>"
+            echo '```'
+            echo ""
+            echo "Sigstore signature bundles (\`*.sigstore.json\`) and their \`cosign-bundles.sha256\` checksums are also attached to this release."
+            echo ""
+            echo "### Install Manifests"
+            echo ""
+            echo "- \`install.yaml\` — Combined controller + CRIU snapshot engine install manifest"
+            echo "- \`controller-install.yaml\` — Controller CRDs and deployment manifest"
+            echo "- \`criu-engine-install.yaml\` — CRIU snapshot engine CRDs and deployment manifest"
+            echo "- Corresponding \`.sha256\` checksum files and \`digests.txt\` are attached to this release."
+            echo ""
+            echo "### Third-Party Software & Source Code Availability"
+            echo ""
+            echo "The CRIU node agent image (\`pod-migration-criu-agent\`) redistributes pre-compiled binaries of CRIU and shared libraries licensed under GPL-2.0 and LGPL-2.1."
+            echo ""
+            echo "- Complete third-party license notices: [docs/third-party-licenses.md](https://github.com/${REPO}/blob/${VERSION}/docs/third-party-licenses.md)"
+            echo "- Matching source code archive: Attached to this release as \`pod-migration-gpl-sources-${VERSION}.tar.gz\` (with \`pod-migration-gpl-sources-${VERSION}.manifest.txt\` and \`pod-migration-gpl-sources-${VERSION}.sha256\`)"
+          } > "${notes_file}"
+
+          create_flags=()
+          if [[ "${is_prerelease}" == "true" ]]; then
+            create_flags+=(--prerelease)
+          fi
+          gh release create "${VERSION}" \
+            --repo "${REPO}" \
+            --title "Release ${VERSION}" \
+            --notes-file "${notes_file}" \
+            ${create_flags[@]+"${create_flags[@]}"} \
+            "${assets[@]}"

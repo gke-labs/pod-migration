@@ -159,13 +159,33 @@ var (
 	// live migration by canonical reason and engine (by decision).
 	// Reasons: not_opted_in | unsupported_runtime | multi_container | host_network |
 	// node_not_ready | no_ready_policy | unfenced_engine | readiness_gates_unsatisfied |
-	// pdb_timed_out | no_replica_key | ambiguous_replica_key | already_restored |
-	// missing_command | unknown_memory | budget_exceeded | ineligible
+	// pdb_timed_out | owner_unreadable | no_replica_key | ambiguous_replica_key |
+	// already_restored | missing_command | unknown_memory | budget_exceeded |
+	// ineligible | bare_pod_not_draining
 	// Engines: gke-pod-snapshots | criu | none
 	SkippedMigrationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "pod_migration_skipped_total",
 		Help: "Total number of migration trigger evaluations that skipped live migration (by decision), labeled by canonical reason and engine.",
 	}, []string{"reason", "engine"})
+
+	// WebhookRejectedRequestsTotal counts requests to the webhook server that
+	// were answered 404. A request whose path is a webhook's path followed by
+	// another secret, as a stale webhook configuration sends, counts under
+	// that webhook's path; any other path, a webhook's bare path included,
+	// counts as "unknown". So the label never records what the caller sent.
+	WebhookRejectedRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pod_migration_webhook_rejected_requests_total",
+		Help: "Requests to the webhook server answered 404, by the webhook path they name when another secret follows it (unknown for any other path).",
+	}, []string{"webhook"})
+
+	// WebhookPreviousSecretRequestsTotal counts requests to the webhook server
+	// that were served using the previous secret during its grace period, by
+	// webhook path. Operators can watch this to confirm when callers have moved
+	// to the new secret path.
+	WebhookPreviousSecretRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pod_migration_webhook_previous_secret_requests_total",
+		Help: "Requests to the webhook server served using the previous secret during its grace period, by webhook path.",
+	}, []string{"webhook"})
 
 	// MigratableCoveredRunningPods tracks the number of running pods in a migratable
 	// namespace covered by a Ready migration policy and eligible runtime.
@@ -219,6 +239,8 @@ func init() {
 		SourceFencedSeconds,
 		RestoreVerdictsTotal,
 		SkippedMigrationsTotal,
+		WebhookRejectedRequestsTotal,
+		WebhookPreviousSecretRequestsTotal,
 		MigratableCoveredRunningPods,
 		MigratableTotalRunningPods,
 		MigratableCoverageRatio,
@@ -397,7 +419,9 @@ func OutcomeFor(phase pmv1alpha1.PodMigrationJobPhase, reason string) string {
 		if strings.Contains(strings.ToLower(reason), "timeout") {
 			return "timeout"
 		}
-		if reason == "FallbackToColdStart" || strings.Contains(strings.ToLower(reason), "fallback") {
+		// RestoreIncompatibleNode is a cold start too (#294): the engine
+		// refused the restore on an incompatible node.
+		if reason == "FallbackToColdStart" || reason == "RestoreIncompatibleNode" || strings.Contains(strings.ToLower(reason), "fallback") {
 			return "fallback"
 		}
 		return "succeeded_without_restore"

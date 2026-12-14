@@ -122,12 +122,12 @@ kubectl create serviceaccount pm-test-ksa --namespace default --dry-run=client -
 echo "Storage setup complete (${MODE} mode, tokenSource: ${TOKEN_SOURCE})!"
 if [ "$MODE" = "multi-tenant" ]; then
   echo "Next steps for multi-tenancy:"
-  echo "1. Apply controller/deploy.yaml to deploy the controller."
+  echo "1. Deploy the controller as in README.md, Step 3."
   echo "2. Configure PodMigration in each tenant namespace with:"
   echo "     spec.storage.tokenSource: 'federatedP4SA'"
   echo "     spec.storage.location: 'gs://${BUCKET_NAME}/<namespace>/snapshots'"
 else
   echo "Next steps for single-tenant mode:"
-  echo "1. Apply controller/deploy.yaml to deploy the controller."
+  echo "1. Deploy the controller as in README.md, Step 3."
   echo "2. Apply controller/podmigration-config.yaml configured with gs://${BUCKET_NAME}/default/snapshots."
 fi

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	evanjsonpatch "github.com/evanphx/json-patch/v5"
@@ -98,23 +99,32 @@ func TestEvictionGate_SideBySideGVisorAndCRIUAPIGroups(t *testing.T) {
 	const ns = "default"
 	gvisorClass := "gvisor"
 
+	// The CRIU pods have no controller, so they're migrated only off a cordoned
+	// or draining node: the CRIU-ready node is cordoned, as in a drain.
 	readyNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "node-criu-ready",
 			Labels:      map[string]string{engine.CRIUNodeLabel: "true"},
 			Annotations: map[string]string{engine.CRIUNodeReadyAnnotation: "true"},
 		},
+		Spec: corev1.NodeSpec{Unschedulable: true},
 	}
 	unreadyNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "node-criu-unready"},
 	}
 
+	// The gVisor pod belongs to a ReplicaSet, so the eviction doesn't read its
+	// node to check for a drain either.
+	gvisorRS := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "gvisor-app-rs", UID: "uid-gvisor-rs"}}
 	gvisorPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: ns,
 			Name:      "gvisor-app",
 			UID:       "uid-gvisor-1",
 			Labels:    map[string]string{"pod-migration.gke.io/enabled": "true"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: gvisorRS.Name, UID: gvisorRS.UID, Controller: ptr(true),
+			}},
 		},
 		Spec: corev1.PodSpec{
 			RuntimeClassName: &gvisorClass,
@@ -175,7 +185,7 @@ func TestEvictionGate_SideBySideGVisorAndCRIUAPIGroups(t *testing.T) {
 	var nodeGetCount int
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(readyNode, unreadyNode, gvisorPod, criuReadyPod, criuUnreadyPod, gkePSP, criuPSP).
+		WithObjects(readyNode, unreadyNode, gvisorRS, gvisorPod, criuReadyPod, criuUnreadyPod, gkePSP, criuPSP).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, isNode := obj.(*corev1.Node); isNode {
@@ -235,8 +245,9 @@ func TestEvictionGate_SideBySideGVisorAndCRIUAPIGroups(t *testing.T) {
 	}
 
 	// 3. @default pod on non-criu-ready node is refused by Eligible(pod, sourceNode) and cold-evicted immediately.
-	if resp := evict(criuUnreadyPod.Name); !resp.Allowed {
-		t.Fatalf("CRIU unready-node eviction should be allowed immediately, got: %+v", resp.Result)
+	// The message shows Eligible refused it, not the later check for a pod without a controller.
+	if resp := evict(criuUnreadyPod.Name); !resp.Allowed || !strings.Contains(resp.Result.Message, "is not opted into CRIU") {
+		t.Fatalf("CRIU unready-node eviction should be allowed immediately by Eligible, got: %+v", resp.Result)
 	}
 
 	// 4. @default pod referencing a missing node (NotFound) fails closed in CRIU.Eligible without spawning a PMJ.
@@ -255,8 +266,8 @@ func TestEvictionGate_SideBySideGVisorAndCRIUAPIGroups(t *testing.T) {
 	if err := cl.Create(context.Background(), missingNodePod); err != nil {
 		t.Fatalf("Create missingNodePod: %v", err)
 	}
-	if resp := evict(missingNodePod.Name); !resp.Allowed {
-		t.Fatalf("CRIU missing-node eviction should fail closed (allow cold eviction), got: %+v", resp.Result)
+	if resp := evict(missingNodePod.Name); !resp.Allowed || !strings.Contains(resp.Result.Message, "source node vanished-node not found") {
+		t.Fatalf("CRIU missing-node eviction should fail closed in Eligible (allow cold eviction), got: %+v", resp.Result)
 	}
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: util.FormatPMJName(missingNodePod.Name, string(missingNodePod.UID))}, &pmv1alpha1.PodMigrationJob{}); err == nil {
 		t.Fatal("expected no PMJ to be created when CRIU source node is missing")

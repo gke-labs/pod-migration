@@ -166,11 +166,14 @@ func (a *PodStatusMutator) InjectDecoder(d admission.Decoder) error {
 	return nil
 }
 
+// StatusPath is the path of the pod status webhook on the webhook server.
+const StatusPath = "/mutate-v1-pod-status"
+
 // SetupStatusWebhookWithManager registers the mutating status webhook on the manager.
 func SetupStatusWebhookWithManager(mgr ctrl.Manager, apiReader client.Reader) error {
 	dec := admission.NewDecoder(mgr.GetScheme())
 	mgr.GetWebhookServer().Register(
-		"/mutate-v1-pod-status",
+		StatusPath,
 		&admission.Webhook{
 			Handler: &PodStatusMutator{
 				Client:    mgr.GetClient(),

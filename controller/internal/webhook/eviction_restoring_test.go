@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,6 +73,7 @@ func handleRestoringEviction(t *testing.T, objs []client.Object, dryRun bool, fu
 	t.Helper()
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
 	_ = pmv1alpha1.AddToScheme(scheme)
 	b := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&pmv1alpha1.PodMigrationJob{})
 	if funcs != nil {
@@ -265,7 +267,11 @@ func TestEvictionGate_StaleOriginDrainOnSameNameReplacementAnswers404(t *testing
 			objs := restoringTestObjects(job1)
 			pod := objs[0].(*corev1.Pod)
 			pod.Spec.NodeName = tc.replacementNode
+			pod.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: "budget", UID: "budget-sts-uid", Controller: ptr(true),
+			}}
 			objs = append(objs,
+				&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "budget", UID: "budget-sts-uid"}},
 				&corev1.Node{
 					ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
 					Spec:       corev1.NodeSpec{Unschedulable: tc.originCordoned},

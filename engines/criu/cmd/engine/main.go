@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
@@ -45,11 +46,33 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 }
 
+// webhookServerOptions returns the webhook server's options: port 9443, the
+// serving certificate in certDir, and HTTP/1.1 only, as in the kubebuilder
+// scaffold. The API server already calls webhooks over HTTP/1.1, so the
+// server doesn't need to offer HTTP/2.
+func webhookServerOptions(certDir string) webhook.Options {
+	return webhook.Options{
+		Port:    9443,
+		CertDir: certDir,
+		TLSOpts: []func(*tls.Config){func(c *tls.Config) {
+			c.NextProtos = []string{"http/1.1"}
+		}},
+	}
+}
+
+// newWebhookServer constructs the manager's webhook server: a SecretPathServer
+// that serves only at paths ending with /<secret>, with HTTP/1.1 on port 9443
+// and certificates from certDir.
+func newWebhookServer(certDir string, secret string) webhook.Server {
+	return psengine.NewSecretPathServer(webhookServerOptions(certDir), secret)
+}
+
 func main() {
 	var metricsAddr, probeAddr string
 	var leaderElect bool
 	var enableWebhooks bool
 	var webhookCertDir string
+	var webhookPathSecretFile string
 	var holderImage string
 	var apiGroup string
 	var kubeAPIQPS float64
@@ -61,6 +84,7 @@ func main() {
 	flag.BoolVar(&leaderElect, "leader-elect", true, "enable leader election for the engine controller manager")
 	flag.BoolVar(&enableWebhooks, "enable-webhooks", true, "serve the /psengine-restore-inject admission webhook on :9443")
 	flag.StringVar(&webhookCertDir, "webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs", "TLS cert directory for the webhook server")
+	flag.StringVar(&webhookPathSecretFile, "webhook-path-secret-file", "", "file that holds the webhook path secret. /psengine-restore-inject is served only at its path followed by /<secret>, and any other path answers 404. Required when --enable-webhooks is true")
 	flag.StringVar(&holderImage, "holder-image", os.Getenv("HOLDER_IMAGE"), "placeholder container image injected into gated replacement pods")
 	flag.StringVar(&apiGroup, "api-group", contract.DefaultGroup, "API group of the snapshot engine CRDs this engine serves; the restore-order annotation is <group>/ps-name. The node agent's --api-group and the installed CRDs must use the same group")
 	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50, "Kubernetes API client QPS limit")
@@ -84,6 +108,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	var webhookPathSecret string
+	if enableWebhooks {
+		var err error
+		webhookPathSecret, err = psengine.LoadWebhookPathSecret(webhookPathSecretFile)
+		if err != nil {
+			log.Error(err, "unable to load the webhook path secret")
+			os.Exit(1)
+		}
+	}
+
 	mgrOpts := ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
@@ -92,10 +126,7 @@ func main() {
 		LeaderElectionID:       "psengine.pod-migrate.io",
 	}
 	if enableWebhooks {
-		mgrOpts.WebhookServer = webhook.NewServer(webhook.Options{
-			Port:    9443,
-			CertDir: webhookCertDir,
-		})
+		mgrOpts.WebhookServer = newWebhookServer(webhookCertDir, webhookPathSecret)
 	}
 
 	cfg := ctrl.GetConfigOrDie()

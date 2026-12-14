@@ -21,7 +21,7 @@ Snapshot storage is the critical state persistence medium connecting the source 
 
 Storage failures typically fall into four buckets:
 
-1. **IAM & Workload Identity Misconfigurations:** The service account bound to the source pod or CRIU node agent lacks `roles/storage.objectUser` or `roles/storage.bucketViewer` on the target bucket (`gs://<bucket>/path`).
+1. **IAM & Workload Identity Misconfigurations:** The service account bound to the source pod, or the CRIU node agent's or engine controller's service account, lacks `roles/storage.objectUser` or `roles/storage.bucketViewer` on the target bucket (`gs://<bucket>/path`). For the CRIU engine, that includes a bucket that grants an earlier UID of one of them, after it was deleted and created again.
 2. **Premature Bucket Lifecycle Garbage Collection:** An aggressive GCS Object Lifecycle Rule (e.g. `Delete after 1 day` or `Age > 0 days`) purged the snapshot file while a pod was queued for restore.
 3. **Storage Quota & Rate Limiting:** High-frequency migration drains generated hundreds of concurrent multipart uploads, exceeding GCS bucket QPS or regional API quotas.
 4. **Egress NetworkPolicy / Firewall Blocks:** Egress to Google APIs (`storage.googleapis.com:443`) or the cluster's internal storage endpoint was restricted by network policies applied to the namespace.
@@ -98,6 +98,11 @@ For GKE Workload Identity environments:
    ```bash
    ./patches/setup-storage.sh <PROJECT_ID> [bucket-name]
    ```
+3. For the CRIU engine's bucket, don't grant by namespace and name as in step 1, which same-named service accounts in the project's other clusters match too. Rerun its setup script instead, which grants the engine's two service accounts by UID (see "Storage credentials" in `engines/criu/README.md`):
+   ```bash
+   CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh <PROJECT_ID> <bucket-name>
+   ```
+   On a bucket that grants them by name, as earlier versions did, another cluster that used it through those grants loses access (see "Upgrading from grants by name" there). If either service account was deleted and created again (a reinstall, or its namespace recreated), the script lists the grants to the old UID, with the commands that remove them, and exits without changing anything: remove them and run it again. Then check that the CRIU policies are Ready again (`kubectl --context=<CONTEXT> get podsnapshotpolicies.criu.podmigration.gke.io -A`). IAM can take a few minutes to apply the grants; if a policy still shows `StorageUnwritable` after that, restart the engine controller once no CRIU migration is in flight: `kubectl --context=<CONTEXT> -n pod-migration-criu-system rollout restart deploy/pod-migrate-psengine`.
 
 ### Remediation B: Address NetworkPolicy Egress Blocks
 

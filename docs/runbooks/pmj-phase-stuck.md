@@ -83,6 +83,7 @@ If `pod_migration_budget_checks_total{result="budget_exhausted"}` is rising, the
    ```bash
    kubectl describe pod <source-pod> -n <namespace>
    ```
+3. A source labeled `pod-migration.gke.io/fenced=true` can't finish deleting while the API server can't reach the fence webhook: check that the controller is up and, if you applied the webhook NetworkPolicy, see [If Webhook Calls Are Blocked](../webhook-network-policy.md#5-if-webhook-calls-are-blocked).
 
 #### D. If Phase == `Restoring` (Replacement Not Ready)
 
@@ -151,6 +152,7 @@ If `PodMigrationControllerDown` is firing:
    ```bash
    kubectl rollout restart deployment pod-migration-controller -n pod-migration-system
    ```
+4. Once the controller is back, if webhook calls failed while it was down, rotate the mutating webhooks' path secret: the API server's errors for the `failurePolicy: Fail` webhooks include their full URL (see [Rotating the Webhook Path Secrets](webhook-path-secret-rotation.md)).
 
 ---
 

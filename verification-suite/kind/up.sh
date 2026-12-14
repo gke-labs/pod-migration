@@ -116,12 +116,14 @@ apply_with_retry() {
 # runtimeClassName (runc) with CRIU, and no other class, so the controller
 # doesn't manage GKE Pod Snapshots objects that kind has no CRDs for; strict
 # invariants; and keep each PodSnapshot 10m after its job, for the test to
-# read. The image is loaded into kind, so it must not be pulled.
+# read. The image is loaded into kind, so it must not be pulled. The webhook
+# path secrets are filled in as the install guide does: new ones on a new
+# cluster.
 deploy_controller() {
   local dir=$1/controller
   mkdir -p "${dir}"
-  sed "s|<YOUR_CONTROLLER_IMAGE>|pm-e2e/controller:e2e|g" \
-    "${REPO_ROOT}/controller/deploy.yaml" >"${dir}/deploy.yaml"
+  sed "s|<YOUR_CONTROLLER_IMAGE>|pm-e2e/controller:e2e|g" "${REPO_ROOT}/controller/deploy.yaml" |
+    "${REPO_ROOT}/patches/fill-webhook-path-secrets.sh" >"${dir}/deploy.yaml"
   cat >"${dir}/kustomization.yaml" <<'EOF'
 resources: [deploy.yaml]
 patches:
@@ -140,11 +142,13 @@ EOF
 # The shipped CRIU engine, with the engine and the agent pointed at the GCS
 # emulator, and a random archive signing key.
 deploy_criu_engine() {
-  local dir=$1/criu gcs_host=$2 key
+  local dir=$1/criu gcs_host=$2 key secret
   mkdir -p "${dir}"
+  secret="$(openssl rand -hex 32)"
   sed -e "s|<YOUR_CRIU_ENGINE_IMAGE>|pm-e2e/criu-engine:e2e|g" \
     -e "s|<YOUR_CRIU_AGENT_IMAGE>|pm-e2e/criu-agent:e2e|g" \
     -e "s|<YOUR_CRIU_HOLDER_IMAGE>|pm-e2e/criu-holder:e2e|g" \
+    -e "s|<YOUR_WEBHOOK_PATH_SECRET>|${secret}|g" \
     "${REPO_ROOT}/engines/criu/deploy/deploy.yaml" >"${dir}/deploy.yaml"
   # Strategic merge patches: they add the variable to each container's env and
   # keep whatever env the shipped manifest has.
@@ -186,6 +190,14 @@ has_two_workers() {
 }
 
 main() {
+  local arch
+  arch="$(docker info --format '{{.Architecture}}')"
+  if [[ "${arch}" != x86_64 ]]; then
+    echo "up.sh needs an x86_64 Docker host (found ${arch}): the CRIU kind E2E doesn't run on arm64 yet." >&2
+    echo "For controller changes, run the envtest suite instead: cd controller && make test" >&2
+    exit 1
+  fi
+
   mkdir -p "${LOG_DIR}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "${WORK_DIR}"' EXIT

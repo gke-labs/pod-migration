@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,6 +78,12 @@ type pmjState struct {
 	restoredPodUID     string
 	restoredCondStatus string
 	restoredCondReason string
+	// Engine comparison (#354): the job's engine annotation and the
+	// controller-recorded snapshotting start and application pause.
+	engine            string
+	snapshottingStart time.Time
+	appPause          time.Duration
+	hasAppPause       bool
 }
 
 type podInc struct {
@@ -106,6 +113,7 @@ type snapState struct {
 	podName   string
 	lastPhase string
 	engine    string // pod-migrate.io/engine label (criu-snapshot-engine)
+	group     string // API group the PodSnapshot was served from
 }
 
 type eventRec struct {
@@ -133,13 +141,15 @@ func Analyze(o Options) (*Run, error) {
 	snaps := map[string]*snapState{}
 	var events []eventRec
 	var lastTS time.Time
-	gcsObjects := map[string]int64{}
+	gcsSamples := []map[string]int64{}
 	var gcsTotal, ctrlCPU, ctrlMem []timePoint
 	var maxCPU, maxMem int64
 	// perPodInvariants tracks the highest observed counter value per
 	// (controllerPod, invariantID) from scraped /metrics payloads.
 	perPodInvariants := map[string]map[string]float64{}
+	metricsSamples := 0
 	recordPromMetrics := func(source, body string) {
+		metricsSamples++
 		parsed := ParseInvariantViolationsFromPrometheus(body)
 		if len(parsed) == 0 {
 			return
@@ -180,10 +190,8 @@ func Analyze(o Options) (*Run, error) {
 			}
 			if json.Unmarshal(rec.Obj, &g) == nil {
 				gcsTotal = append(gcsTotal, timePoint{ts, float64(g.TotalBytes)})
-				for k, v := range g.Objects {
-					if v > gcsObjects[k] {
-						gcsObjects[k] = v
-					}
+				if len(g.Objects) > 0 {
+					gcsSamples = append(gcsSamples, g.Objects)
 				}
 			}
 		case rec.Type == "prommetrics":
@@ -226,7 +234,7 @@ func Analyze(o Options) (*Run, error) {
 				// podmigration.gke.io's PodMigration is a parent policy CR.
 				ingestPM(pms, u, ts)
 			case strings.HasPrefix(rec.GVR, "podsnapshots."):
-				ingestSnap(snaps, u, ts)
+				ingestSnap(snaps, u, ts, snapshotGroup(rec.GVR))
 			case strings.HasPrefix(rec.GVR, "pods.v1"):
 				ingestPod(pods, u, ts, rec.Type)
 			case strings.HasPrefix(rec.GVR, "events."):
@@ -297,6 +305,7 @@ func Analyze(o Options) (*Run, error) {
 		},
 		InvariantViolations:      invTotals,
 		TotalInvariantViolations: totalInv,
+		InvariantMetricsSamples:  metricsSamples,
 	}
 	if raw, err := os.ReadFile(filepath.Join(o.RunDir, "meta.json")); err == nil {
 		_ = json.Unmarshal(raw, &run.Meta)
@@ -379,7 +388,7 @@ func Analyze(o Options) (*Run, error) {
 		if o.PodPrefix != "" && !strings.HasPrefix(j.pod, o.PodPrefix) {
 			continue
 		}
-		add(reconstruct(j.name, j, pods, snaps, gcsObjects, events, lastTS, o.WedgeThreshold), false)
+		add(reconstruct(j.name, j, pods, snaps, gcsSamples, events, lastTS, o.WedgeThreshold), false)
 	}
 	run.Stats["snapReadyS"] = distribution(run.Migrations, func(m Migration) float64 { return m.SnapReadyS })
 	run.Stats["evictedS"] = distribution(run.Migrations, func(m Migration) float64 { return m.EvictedS })
@@ -392,11 +401,13 @@ func Analyze(o Options) (*Run, error) {
 		}
 		return m.CheckpointUploadS
 	})
+	run.Stats["checkpointS"] = Distribution(run.Migrations, func(m Migration) float64 { return orUnknown(m.CheckpointS) })
+	run.Stats["appPauseS"] = Distribution(run.Migrations, func(m Migration) float64 { return orUnknown(m.AppPauseS) })
 	return run, nil
 }
 
 func reconstruct(name string, j *pmjState, pods map[string]map[string]*podInc,
-	snaps map[string]*snapState, gcsObjects map[string]int64,
+	snaps map[string]*snapState, gcsSamples []map[string]int64,
 	events []eventRec, lastTS time.Time, wedge time.Duration) Migration {
 
 	m := Migration{
@@ -608,9 +619,31 @@ func reconstruct(name string, j *pmjState, pods map[string]map[string]*podInc,
 	// after the verified GCS upload), and the explicit restore outcome.
 	if snap != nil && snap.engine != "" {
 		m.Engine = snap.engine
+		m.EngineSource = EngineFromSnapshot
 		if !snap.readyAt.IsZero() && !snap.created.IsZero() {
 			m.CheckpointUploadS = snap.readyAt.Sub(snap.created).Seconds()
 		}
+	}
+	// Engine comparison (#354). The job's engine annotation is the
+	// controller's own record of which engine served the job, so it wins
+	// over the snapshot label. A job without it keeps the label's engine,
+	// or none: the controller's default engine is configurable, so it is
+	// never assumed here.
+	if j.engine != "" {
+		m.Engine = j.engine
+		m.EngineSource = EngineFromJob
+	}
+	if snap != nil {
+		m.SnapshotGroup = snap.group
+		if !snap.readyAt.IsZero() && !j.snapshottingStart.IsZero() {
+			if d := snap.readyAt.Sub(j.snapshottingStart).Seconds(); d >= 0 {
+				m.CheckpointS = &d
+			}
+		}
+	}
+	if j.hasAppPause {
+		p := j.appPause.Seconds()
+		m.AppPauseS = &p
 	}
 	// Restore signal: explicit psengine-restore annotation or PodMigrationJob's
 	// Restored status condition (gke-labs/pod-migration). A replacement without
@@ -647,11 +680,7 @@ func reconstruct(name string, j *pmjState, pods map[string]map[string]*podInc,
 		}
 	}
 	if m.SnapshotName != "" {
-		for path, size := range gcsObjects {
-			if strings.Contains(path, m.SnapshotName) && size > m.SnapshotBytes {
-				m.SnapshotBytes = size
-			}
-		}
+		m.SnapshotBytes = snapshotBytes(gcsSamples, m.SnapshotName)
 	}
 
 	if !j.completion.IsZero() {
@@ -740,6 +769,20 @@ func ingestPMJ(pmjs map[string]*pmjState, u *unstructured.Unstructured, ts time.
 	if pod, ok, _ := unstructured.NestedString(u.Object, "spec", "podRef", "name"); ok {
 		j.pod = pod
 	}
+	if eng := strings.TrimSpace(u.GetAnnotations()[AnnotationJobEngine]); eng != "" {
+		j.engine = eng
+	}
+	if sst, ok, _ := unstructured.NestedString(u.Object, "status", "snapshottingStartTime"); ok && sst != "" {
+		if t := parseTime(sst); !t.IsZero() {
+			j.snapshottingStart = t
+		}
+	}
+	// metav1.Duration serializes as time.Duration.String() ("4.2s", "1m3s").
+	if apd, ok, _ := unstructured.NestedString(u.Object, "status", "applicationPauseDuration"); ok && apd != "" {
+		if d, err := time.ParseDuration(apd); err == nil && d >= 0 {
+			j.appPause, j.hasAppPause = d, true
+		}
+	}
 	if uid, ok, _ := unstructured.NestedString(u.Object, "spec", "targetPodUID"); ok {
 		j.targetUID = uid
 	}
@@ -792,12 +835,15 @@ func ingestPMJ(pmjs map[string]*pmjState, u *unstructured.Unstructured, ts time.
 	}
 }
 
-func ingestSnap(snaps map[string]*snapState, u *unstructured.Unstructured, ts time.Time) {
+func ingestSnap(snaps map[string]*snapState, u *unstructured.Unstructured, ts time.Time, group string) {
 	name := u.GetName()
 	s, ok := snaps[name]
 	if !ok {
 		s = &snapState{created: u.GetCreationTimestamp().Time}
 		snaps[name] = s
+	}
+	if group != "" {
+		s.group = group
 	}
 	if eng := u.GetLabels()["pod-migrate.io/engine"]; eng != "" {
 		s.engine = eng
@@ -1011,6 +1057,34 @@ func scanControllerLogs(runDir string) (errors, retries int) {
 	return errors, retries
 }
 
+// AnnotationJobEngine is the PodMigrationJob annotation naming the snapshot
+// engine that serves the job (controller/internal/engine.AnnotationEngine).
+const AnnotationJobEngine = "pod-migration.gke.io/engine"
+
+// snapshotGroup returns the API group of a "podsnapshots.<version>.<group>"
+// record key, or "" for any other key.
+func snapshotGroup(gvr string) string {
+	parts := strings.SplitN(gvr, ".", 3)
+	if len(parts) != 3 || parts[0] != "podsnapshots" {
+		return ""
+	}
+	return parts[2]
+}
+
+func orUnknown(v *float64) float64 {
+	if v == nil {
+		return -1
+	}
+	return *v
+}
+
+// Distribution summarizes one metric over the measured, completed migrations
+// in ms, with the same population and outcome rules as run.Stats: negative
+// values from get are "unknown" and skipped.
+func Distribution(ms []Migration, get func(Migration) float64) Stats {
+	return distribution(ms, get)
+}
+
 // distribution summarizes one duration metric across migrations that
 // COMPLETED WITH A REPLACEMENT in the measured population (restored,
 // replaced, cold-start). Wedged/failed/in-flight rows and excluded
@@ -1072,6 +1146,36 @@ func fmtTime(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// uploadPart matches the temporary objects of an upload in parts, which sit
+// next to the object they build until the upload completes: a parallel
+// composite upload's <object>_<hash>_part_<n>_<seq> (GKE Pod Snapshots), and
+// the CRIU engine's <object>.part-<nnn>.
+var uploadPart = regexp.MustCompile(`(_part_\d+_\d+|\.part-\d+)$`)
+
+// snapshotBytes returns a snapshot's archive size: the largest total, within
+// one GCS sample, of the objects in a folder named after the snapshot. Folder
+// entries are left out (a hierarchical-namespace bucket lists each folder
+// with its own total, and keeps a folder after its objects are deleted), and
+// so are upload parts, so a sample taken mid-upload doesn't count the data
+// twice and a snapshot deleted later still has its size.
+func snapshotBytes(samples []map[string]int64, name string) int64 {
+	folder := "/" + name + "/"
+	var largest int64
+	for _, objects := range samples {
+		var sum int64
+		for path, size := range objects {
+			if strings.HasSuffix(path, "/") || uploadPart.MatchString(path) || !strings.Contains(path, folder) {
+				continue
+			}
+			sum += size
+		}
+		if sum > largest {
+			largest = sum
+		}
+	}
+	return largest
 }
 
 // ParseInvariantViolationsFromPrometheus extracts per-invariant counter values

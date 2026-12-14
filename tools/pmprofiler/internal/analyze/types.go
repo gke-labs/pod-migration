@@ -33,6 +33,12 @@ type Run struct {
 	Failures                 []Failure          `json:"failures,omitempty"`
 	InvariantViolations      map[string]float64 `json:"invariantViolations,omitempty"`
 	TotalInvariantViolations float64            `json:"totalInvariantViolations"`
+	// InvariantMetricsSamples counts the controller /metrics payloads the
+	// analysis read (collector scrapes, metrics.prom, --metrics-file,
+	// --metrics-url). Zero means TotalInvariantViolations only reflects
+	// InvariantViolation events, so a zero total is not evidence of a clean
+	// run.
+	InvariantMetricsSamples int `json:"invariantMetricsSamples,omitempty"`
 }
 
 // Population labels for migrations excluded from headline stats.
@@ -105,7 +111,33 @@ type Migration struct {
 	Engine            string  `json:"engine,omitempty"`
 	CheckpointUploadS float64 `json:"checkpointUploadS,omitempty"`
 	RestoreOutcome    string  `json:"restoreOutcome,omitempty"`
+
+	// Engine-comparison fields (#354).
+	//
+	// EngineSource says where Engine came from: EngineFromJob (the job's
+	// pod-migration.gke.io/engine annotation, which the controller stamps
+	// on every job it creates) or EngineFromSnapshot (the PodSnapshot's
+	// pod-migrate.io/engine label). SnapshotGroup is the API group of the
+	// PodSnapshot that served the migration, e.g. podsnapshot.gke.io (GKE
+	// Pod Snapshots) or criu.podmigration.gke.io (CRIU).
+	EngineSource  string `json:"engineSource,omitempty"`
+	SnapshotGroup string `json:"snapshotGroup,omitempty"`
+	// CheckpointS is the job's status.snapshottingStartTime to the
+	// PodSnapshot's Ready condition lastTransitionTime: trigger, checkpoint
+	// and upload, measured the same way for both engines. Nil when either
+	// timestamp is missing.
+	CheckpointS *float64 `json:"checkpointS,omitempty"`
+	// AppPauseS is the job's status.applicationPauseDuration as the
+	// controller recorded it: traffic stopped on the source until the
+	// replacement was first Ready. Nil when the controller didn't record it.
+	AppPauseS *float64 `json:"appPauseS,omitempty"`
 }
+
+// EngineSource values.
+const (
+	EngineFromJob      = "job-annotation"
+	EngineFromSnapshot = "snapshot-label"
+)
 
 // Outcome values.
 const (

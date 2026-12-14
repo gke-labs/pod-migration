@@ -28,6 +28,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"maps"
@@ -36,6 +37,8 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/go-logr/logr"
 
 	// Import every API group whose types we need to read/write/serialize.
 	appsv1 "k8s.io/api/apps/v1"
@@ -96,34 +99,50 @@ func newPodGateReconciler(mgr ctrl.Manager, recorder record.EventRecorder, invar
 	}
 }
 
+// webhookServerOptions returns the webhook server's options: port 9443, and
+// HTTP/1.1 only, as in the kubebuilder scaffold. The API server already calls
+// webhooks over HTTP/1.1, so the server doesn't need to offer HTTP/2.
+func webhookServerOptions() webhook.Options {
+	return webhook.Options{
+		Port: 9443,
+		TLSOpts: []func(*tls.Config){func(c *tls.Config) {
+			c.NextProtos = []string{"http/1.1"}
+		}},
+	}
+}
+
 func main() {
 	var (
-		metricsAddr             string
-		probeAddr               string
-		enableLeaderElection    bool
-		clientGoQPS             float64
-		clientGoBurst           int
-		maxConcurrent           int
-		migrationTimeout        time.Duration
-		invariantModeRaw        string
-		spotPreemptionBudget    int64
-		runtimeClassesRaw       string
-		fenceCap                time.Duration
-		fenceLateStopWatch      time.Duration
-		runtimeClassEngines     string
-		criuAPIGroup            string
-		restoreStabilization    time.Duration
-		restorePlacement        bool
-		placementDeadline       time.Duration
-		shortenReadinessDelay   bool
-		snapshotRetention       time.Duration
-		orphanSweepInterval     time.Duration
-		orphanMinAge            time.Duration
-		coverageRefreshInterval time.Duration
-		storageIsolationMode    string
-		allowBucketRootStorage  bool
-		bucketRootBindingsRaw   string
-		showVersion             bool
+		metricsAddr                     string
+		probeAddr                       string
+		enableLeaderElection            bool
+		clientGoQPS                     float64
+		clientGoBurst                   int
+		maxConcurrent                   int
+		migrationTimeout                time.Duration
+		invariantModeRaw                string
+		spotPreemptionBudget            int64
+		runtimeClassesRaw               string
+		fenceCap                        time.Duration
+		fenceLateStopWatch              time.Duration
+		runtimeClassEngines             string
+		criuAPIGroup                    string
+		restoreStabilization            time.Duration
+		restorePlacement                bool
+		placementDeadline               time.Duration
+		shortenReadinessDelay           bool
+		snapshotRetention               time.Duration
+		orphanSweepInterval             time.Duration
+		orphanMinAge                    time.Duration
+		coverageRefreshInterval         time.Duration
+		storageIsolationMode            string
+		allowBucketRootStorage          bool
+		bucketRootBindingsRaw           string
+		showVersion                     bool
+		evictionSecretFile              string
+		mutatingSecretFile              string
+		webhookPathSecretReloadInterval time.Duration
+		webhookPathSecretGracePeriod    time.Duration
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "")
@@ -151,6 +170,10 @@ func main() {
 	flag.StringVar(&bucketRootBindingsRaw, "allow-bucket-root-storage-namespaces", "", "Comma-separated <namespace>=<bucket> entries, e.g. team-a=team-a-snapshots. Each entry lets that namespace's PodMigrations use the root of that bucket (gs://bucket or gs://bucket/) as their storage location, without namespace path scoping, and reserves the bucket for the namespace: PodMigrations in every other namespace are refused any location on it (BucketReservedForRootStorage). Only appropriate when exactly one namespace can create PodMigrations on that bucket; a bucket bound to two namespaces is refused at startup. Every other bucket keeps the gs://<bucket>/<namespace>/... requirement. The pod-migration-storage-location admission policy rejects the bucket root regardless. Empty (the default) binds nothing.")
 	flag.BoolVar(&allowBucketRootStorage, "allow-bucket-root-storage", false, "Deprecated: use --allow-bucket-root-storage-namespaces. No longer allows any namespace by itself; when true, --allow-bucket-root-storage-namespaces must bind at least one namespace to its bucket or the controller refuses to start. Only appropriate when exactly one namespace can create PodMigrations on that bucket.")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit.")
+	flag.StringVar(&evictionSecretFile, "eviction-webhook-path-secret-file", "", "File that holds the eviction webhook's path secret. The eviction webhook is served only at its path followed by /<secret>, and any other path answers 404, so a caller needs the webhook configuration, which holds the same secret, to call it. Required, and must differ from the mutating webhooks' secret: the controller refuses to start if the file is missing, empty, or isn't 32 to 128 lowercase letters, digits and '-', starting and ending with a letter or digit (the API server only accepts such webhook paths). Fill it in with patches/fill-webhook-path-secrets.sh (see the install guide).")
+	flag.StringVar(&mutatingSecretFile, "mutating-webhook-path-secret-file", "", "File that holds the path secret shared by the mutating webhooks (scheduling gate, pod status and fence), each served only at its path followed by /<secret>. Required, with the same rules as --eviction-webhook-path-secret-file.")
+	flag.DurationVar(&webhookPathSecretReloadInterval, "webhook-path-secret-reload-interval", pmwebhook.DefaultWebhookPathSecretReloadInterval, "How often the controller checks the webhook path secret files for updates. When changed, the new secrets are loaded dynamically without restarting the controller. 0 turns periodic reload off; otherwise at least 1s.")
+	flag.DurationVar(&webhookPathSecretGracePeriod, "webhook-path-secret-grace-period", pmwebhook.DefaultWebhookPathSecretGracePeriod, fmt.Sprintf("How long after reloading a new secret from the webhook path secret files the controller continues accepting the previous secret (at most %s). Allows secret rotation without dropped webhook calls.", pmwebhook.MaxWebhookPathSecretGracePeriod))
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -226,7 +249,9 @@ func main() {
 		"snapshotRetention", snapshotRetention,
 		"orphanSnapshotSweepInterval", orphanSweepInterval,
 		"orphanSnapshotMinAge", orphanMinAge,
-		"bucketRootStorage", bucketRootBindings.List())
+		"bucketRootStorage", bucketRootBindings.List(),
+		"webhookPathSecretReloadInterval", webhookPathSecretReloadInterval,
+		"webhookPathSecretGracePeriod", webhookPathSecretGracePeriod)
 
 	// Reject values client-go would silently reinterpret (QPS==0 falls back to
 	// the 5-QPS default; negative disables rate limiting).
@@ -264,6 +289,19 @@ func main() {
 		setupLog.Error(err, "invalid coverage refresh interval flag")
 		os.Exit(1)
 	}
+
+	if err := pmwebhook.ValidateWebhookPathSecretReload(webhookPathSecretReloadInterval, webhookPathSecretGracePeriod); err != nil {
+		setupLog.Error(err, "invalid webhook path secret reload flags")
+		os.Exit(1)
+	}
+
+	webhookPathSecrets, err := pmwebhook.LoadWebhookPathSecrets(evictionSecretFile, mutatingSecretFile)
+	if err != nil {
+		setupLog.Error(err, "unable to load the webhook path secrets")
+		os.Exit(1)
+	}
+
+	webhookServer := newWebhookServer(webhookServerOptions(), webhookPathSecrets, evictionSecretFile, mutatingSecretFile, webhookPathSecretReloadInterval, webhookPathSecretGracePeriod, setupLog)
 
 	restConfig := ctrl.GetConfigOrDie()
 	restConfig.QPS = float32(clientGoQPS)
@@ -315,8 +353,9 @@ func main() {
 				},
 			},
 		},
-		// Webhook server is on :9443 by default.
-		WebhookServer: webhook.NewServer(webhook.Options{Port: 9443}),
+		// Webhook server is on :9443, HTTP/1.1 only, and serves each webhook
+		// only at its path followed by /<its webhook path secret>.
+		WebhookServer: webhookServer,
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
@@ -505,6 +544,15 @@ func main() {
 		setupLog.Error(err, "manager exited")
 		os.Exit(1)
 	}
+}
+
+func newWebhookServer(opts webhook.Options, secrets map[string]string, evictionFile, mutatingFile string, reloadInterval, gracePeriod time.Duration, log logr.Logger) *pmwebhook.SecretPathServer {
+	s := pmwebhook.NewSecretPathServer(opts, secrets)
+	if (evictionFile != "" || mutatingFile != "") && reloadInterval > 0 {
+		s.EnableReload(evictionFile, mutatingFile, reloadInterval, gracePeriod)
+		s.SetLogger(log.WithName("webhook-secret"))
+	}
+	return s
 }
 
 func validateCRIUAPIGroup(group string) error {
