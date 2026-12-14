@@ -86,7 +86,7 @@ type RestoreOps interface {
 	// Restore performs the sandbox-sibling runc restore into the target
 	// pod's namespaces (the holder keeps the sandbox alive).
 	Restore(ctx context.Context, in RestoreInputs) (pid int, durMs int64, err error)
-	// Cleanup tears down all restore artifacts (container, mounts, snapshot, lease, bundle)
+	// Cleanup tears down all restore artifacts (container, mounts, snapshot, bundle, lease)
 	// when the restored pod is deleted.
 	Cleanup(ctx context.Context, in RestoreInputs) error
 	// Signal sends a signal (e.g. 15 / SIGTERM) to the restored runc container.
@@ -95,6 +95,10 @@ type RestoreOps interface {
 	IsSiblingRunning(ctx context.Context, in RestoreInputs) (bool, error)
 	// SignalHolder sends a signal (e.g. 2 / SIGINT) to the holder container process to wake it early upon cleanup.
 	SignalHolder(ctx context.Context, in RestoreInputs, sig int) error
+	// RestoredSnapshot returns the snapshot that this node restored into the
+	// pod with UID in.TargetPodUID in namespace in.PodNamespace, or "" if it
+	// restored none. The answer is the node's own record of the restore.
+	RestoredSnapshot(ctx context.Context, in RestoreInputs) (string, error)
 }
 
 // NodeRestoreReconciler watches pods on its node and executes restores.
@@ -146,30 +150,6 @@ func (r *NodeRestoreReconciler) parallelConfig() ParallelUploadConfig {
 // The cluster UID that archive manifests bind (ReadClusterUID, #244):
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get,resourceNames=kube-system
 
-// resolveSnapshot extracts the snapshot name for a pod, checking the durable
-// engine-owned AnnotationSnapshot, the controller's restore-completed annotation,
-// the configured AnnotationPSName, and any suffix "/ps-name" annotation.
-func resolveSnapshot(pod *corev1.Pod) string {
-	if pod == nil || pod.Annotations == nil {
-		return ""
-	}
-	if snap := pod.Annotations[contract.AnnotationSnapshot]; snap != "" {
-		return snap
-	}
-	if snap := pod.Annotations["pod-migration.gke.io/restore-completed"]; snap != "" {
-		return snap
-	}
-	if snap := pod.Annotations[contract.AnnotationPSName]; snap != "" {
-		return snap
-	}
-	for k, v := range pod.Annotations {
-		if strings.HasSuffix(k, "/ps-name") && v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 func (r *NodeRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("pod", req.NamespacedName, "node", r.NodeName)
 
@@ -184,12 +164,15 @@ func (r *NodeRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// 1. Pod deletion teardown: when a restored pod is deleted, send SIGTERM to the
 	// sibling container, wait out the grace period (or until the sibling container exits),
 	// and then tear down the sibling container, mounts, snapshot, and lease.
+	// Which sibling that is comes from the node's record of the restore, by
+	// the pod's namespace and UID (RestoredSnapshot), not from the pod's
+	// annotations: a pod that this node restored nothing into has nothing
+	// torn down.
 	// NOTE: We deliberately do NOT use a finalizer here. A node crash, agent failure,
 	// or undeployment with a finalizer would wedge StatefulSets in Terminating forever (issue #128, #35).
 	// Any missed deletion event is safely cleaned up by the periodic orphan sweep.
 	if pod.DeletionTimestamp != nil {
-		psName := resolveSnapshot(pod)
-		if psName == "" || pod.Annotations[AnnotationInjected] != "true" || pod.Annotations[contract.AnnotationRestoreStatus] != contract.RestoreStatusRestored {
+		if pod.Annotations[AnnotationInjected] != "true" || pod.Annotations[contract.AnnotationRestoreStatus] != contract.RestoreStatusRestored {
 			return ctrl.Result{}, nil
 		}
 
@@ -198,12 +181,24 @@ func (r *NodeRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			container = pod.Spec.Containers[0].Name
 		}
 		in := RestoreInputs{
-			SnapshotName:  psName,
 			PodNamespace:  pod.Namespace,
 			TargetPod:     pod.Name,
 			ContainerName: container,
 			TargetPodUID:  string(pod.UID),
 		}
+		snapshot, err := r.Ops.RestoredSnapshot(ctx, in)
+		if err != nil {
+			// Tried again every second rather than returned as an error: an
+			// error's backoff grows while the pod's grace period runs out.
+			logger.Info("can't read what this node restored into the deleted pod; tearing nothing down until it can", "err", err)
+			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		}
+		if snapshot == "" {
+			logger.V(1).Info("this node has no restore for the deleted pod; nothing to tear down")
+			r.signaled.Delete(string(pod.UID))
+			return ctrl.Result{}, nil
+		}
+		in.SnapshotName = snapshot
 
 		// Send SIGTERM once to the sibling container so it gets graceful termination.
 		if _, alreadySignaled := r.signaled.Load(string(pod.UID)); !alreadySignaled {
@@ -242,7 +237,10 @@ func (r *NodeRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		r.signaled.Delete(string(pod.UID))
 		logger.Info("cleaned up restore artifacts on pod deletion", "pod", pod.Name)
-		// Wake the holder container if it is waiting out the grace period:
+		// Wake the holder container if it is waiting out the grace period.
+		// This is the one attempt: the restore's record is gone now, so a later
+		// reconcile of the pod finds nothing to do. A holder that isn't woken
+		// exits when its grace period ends.
 		if err := r.Ops.SignalHolder(ctx, in, 2); err != nil {
 			logger.V(1).Info("signaling holder container failed", "pod", pod.Name, "err", err)
 		}

@@ -30,9 +30,11 @@ import (
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/errdefs"
 	"github.com/gke-labs/pod-migration/engines/criu/internal/psengine/contract"
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -358,6 +360,136 @@ func TestPSEngineRestore_PreservesArchiveRejectedError(t *testing.T) {
 				t.Fatalf("expected notes separator in error when notes present, got: %v", err)
 			}
 		})
+	}
+}
+
+// PSEngineRestore records the pod it restores into on the restore's containerd
+// lease. PSEngineRestoredSnapshot reads that record back: it names the restore
+// for that pod, by namespace and UID, and for no other, until PSEngineCleanup
+// has removed the restore.
+func TestPSEngineRestoredSnapshot_ReadsWhatRestoreRecords(t *testing.T) {
+	ctx := context.Background()
+	srcSpecBytes, err := json.Marshal(sampleSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "runc.conf"), []byte("file-validation buildid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	holderSpec := sampleTargetSpec()
+	r := newPrepareRootfsRestorer(tmpDir, nil, nil)
+	r.criuConfDirPath = tmpDir
+	r.findContainerFn = func(context.Context, string, string, string, string) (*containerRef, error) {
+		return &containerRef{ID: "holder-1", SandboxID: "tgtsandbox222", Pid: 2222, Spec: holderSpec, ImageName: "app:v1"}, nil
+	}
+	r.readProcCgroupFn = func(int) ([]byte, error) {
+		return []byte("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-holder.scope\n"), nil
+	}
+	r.openPodNetnsFn = func(int) (*os.File, error) { return os.CreateTemp(t.TempDir(), "netns") }
+	r.execNetnsFn = func(context.Context, *os.File, string, ...string) (string, error) {
+		return "not found", errors.New("not found")
+	}
+	// runc on the host: every call succeeds, and the restore writes its pid file.
+	r.execHost = func(context.Context, []string, string, ...string) (string, error) { return "", nil }
+	r.execRestoreFn = func(_ context.Context, _ []string, _ string, _ string, args ...string) (string, error) {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--pid-file" {
+				return "", os.WriteFile(args[i+1], []byte("5678\n"), 0o644)
+			}
+		}
+		return "", errors.New("runc restore without --pid-file")
+	}
+	// The node's leases, as containerd keeps them.
+	nodeLeases := map[string]leases.Lease{}
+	var listErr error
+	r.createLeaseFn = func(_ context.Context, id string, labels map[string]string) error {
+		nodeLeases[id] = leases.Lease{ID: id, Labels: labels}
+		return nil
+	}
+	r.deleteLeaseFn = func(_ context.Context, id string) error {
+		delete(nodeLeases, id)
+		return nil
+	}
+	r.listLeasesFn = func(ctx context.Context) ([]leases.Lease, error) {
+		if _, bounded := ctx.Deadline(); !bounded {
+			t.Error("the lease listing has no deadline")
+		}
+		var all []leases.Lease
+		for _, l := range nodeLeases {
+			all = append(all, l)
+		}
+		return all, listErr
+	}
+	n := &Node{Restorer: r}
+
+	if _, _, err := n.PSEngineRestore(ctx, PSEngineRestoreInputs{
+		SnapshotName:  "ps-web-0-deadbeef",
+		PodNamespace:  "default",
+		TargetPod:     "web-1",
+		ContainerName: "app",
+		SourcePodUID:  "src-uid",
+		TargetPodUID:  "tgt-uid",
+		CheckpointDir: filepath.Join(tmpDir, "chk"),
+		SpecJSON:      srcSpecBytes,
+		ImageName:     "app:v1",
+	}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	// Leases that are no restore's record of a pod: another owner's, and a
+	// restore's without labels.
+	nodeLeases["lease-other"] = leases.Lease{ID: "lease-other", Labels: map[string]string{
+		"pod-migrate.io/pod-uid":       "other-uid",
+		"pod-migrate.io/pod-namespace": "default",
+	}}
+	nodeLeases["lease-pm-psengine-ps-old-0-0badcafe"] = leases.Lease{ID: "lease-pm-psengine-ps-old-0-0badcafe"}
+
+	for _, tc := range []struct {
+		name, namespace string
+		uid             types.UID
+		want            string
+	}{
+		{"the pod it restored into", "default", "tgt-uid", "ps-web-0-deadbeef"},
+		{"another pod", "default", "web-2-uid", ""},
+		{"the same UID in another namespace", "batch", "tgt-uid", ""},
+		{"a lease that isn't a restore's", "default", "other-uid", ""},
+		{"no pod UID", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := n.PSEngineRestoredSnapshot(ctx, tc.namespace, tc.uid)
+			if err != nil || got != tc.want {
+				t.Fatalf("PSEngineRestoredSnapshot(%q, %q) = %q, %v; want %q", tc.namespace, tc.uid, got, err, tc.want)
+			}
+		})
+	}
+
+	// Leases that can't be listed are an error, not "restored nothing".
+	listErr = errors.New("containerd unavailable")
+	if got, err := n.PSEngineRestoredSnapshot(ctx, "default", "tgt-uid"); err == nil || got != "" {
+		t.Fatalf("PSEngineRestoredSnapshot = %q, %v; want an error", got, err)
+	}
+	listErr = nil
+	if got, err := (&Node{Restorer: &restorer{}}).PSEngineRestoredSnapshot(ctx, "default", "tgt-uid"); err == nil || got != "" {
+		t.Fatalf("without a containerd client, PSEngineRestoredSnapshot = %q, %v; want an error", got, err)
+	}
+
+	// A cleanup that fails partway keeps the record, so its retry still finds
+	// the restore.
+	r.removeSnapshotFn = func(context.Context, string) error { return errors.New("snapshot busy") }
+	if err := n.PSEngineCleanup(ctx, "ps-web-0-deadbeef"); err == nil {
+		t.Fatal("cleanup: want the snapshot removal's error")
+	}
+	if got, err := n.PSEngineRestoredSnapshot(ctx, "default", "tgt-uid"); err != nil || got != "ps-web-0-deadbeef" {
+		t.Fatalf("after a failed cleanup, PSEngineRestoredSnapshot = %q, %v; want the restore still recorded", got, err)
+	}
+	r.removeSnapshotFn = func(context.Context, string) error { return nil }
+
+	// Once the restore is cleaned up, its record is gone with it.
+	if err := n.PSEngineCleanup(ctx, "ps-web-0-deadbeef"); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if got, err := n.PSEngineRestoredSnapshot(ctx, "default", "tgt-uid"); err != nil || got != "" {
+		t.Fatalf("after cleanup, PSEngineRestoredSnapshot = %q, %v; want none", got, err)
 	}
 }
 
