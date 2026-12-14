@@ -38,6 +38,7 @@ import (
 	"github.com/gke-labs/pod-migration/controller/internal/eligibility"
 	"github.com/gke-labs/pod-migration/controller/internal/engine"
 	"github.com/gke-labs/pod-migration/controller/internal/util"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // TestStatistics_Envtest verifies that PodMigration.status.statistics updates
@@ -273,5 +274,124 @@ func TestStatistics_Envtest(t *testing.T) {
 	}
 	if fetchedPM.Status.Statistics.MigrationsTotal != 1+numConcurrent {
 		t.Fatalf("idempotency violated: expected MigrationsTotal=%d, got %d", 1+numConcurrent, fetchedPM.Status.Statistics.MigrationsTotal)
+	}
+}
+
+// TestPMJReconcile_StatusPatchFollowedByResourceVersionCheckedWrite_Envtest verifies
+// that calling patchStatus on a PMJ does not overwrite the object's ResourceVersion
+// with a stale informer cache version, allowing subsequent resourceVersion-checked
+// writes (optimistic-lock terminal status patches and finalizer removal)
+// to succeed cleanly without 409 Conflict.
+func TestPMJReconcile_StatusPatchFollowedByResourceVersionCheckedWrite_Envtest(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS not set; skipping envtest")
+	}
+
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+
+	cfg, err := testEnv.Start()
+	if err != nil {
+		t.Fatalf("starting envtest: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := testEnv.Stop(); err != nil {
+			t.Errorf("stopping envtest: %v", err)
+		}
+	})
+
+	scheme := k8sruntime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = pmv1alpha1.AddToScheme(scheme)
+
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme: scheme,
+	})
+	if err != nil {
+		t.Fatalf("creating manager: %v", err)
+	}
+
+	pmjRec := &PodMigrationJobReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Recorder:                record.NewFakeRecorder(100),
+		DefaultMigrationTimeout: 2 * time.Minute,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mgrDone := make(chan error, 1)
+	go func() { mgrDone <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = <-mgrDone
+	})
+
+	directClient, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("creating direct client: %v", err)
+	}
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test-stats-rv-envtest"}}
+	if err := directClient.Create(ctx, ns); err != nil {
+		t.Fatalf("creating namespace: %v", err)
+	}
+
+	// Run across 20 jobs to match the exact failure scenario reported in review
+	const numJobs = 20
+	for i := 0; i < numJobs; i++ {
+		jobName := fmt.Sprintf("pmj-rv-check-%d", i)
+		job := &pmv1alpha1.PodMigrationJob{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  ns.Name,
+				Name:       jobName,
+				Finalizers: []string{SourceFenceFinalizer},
+			},
+			Spec: pmv1alpha1.PodMigrationJobSpec{
+				PodRef:       corev1.LocalObjectReference{Name: fmt.Sprintf("pod-%d", i)},
+				TargetPodUID: fmt.Sprintf("uid-%d", i),
+			},
+		}
+		if err := directClient.Create(ctx, job); err != nil {
+			t.Fatalf("job %d: creating PMJ: %v", i, err)
+		}
+
+		// Wait for job to appear in cached client
+		cachedJob := &pmv1alpha1.PodMigrationJob{}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if err := mgr.GetClient().Get(ctx, client.ObjectKeyFromObject(job), cachedJob); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("job %d: timed out waiting for cached read", i)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// 1. Initial status patch (non-terminal transition: Pending -> Evicting)
+		orig := cachedJob.DeepCopy()
+		cachedJob.Status.Phase = pmv1alpha1.PodMigrationJobPhaseEvicting
+		if err := pmjRec.patchStatus(ctx, cachedJob, orig); err != nil {
+			t.Fatalf("job %d: initial patchStatus: %v", i, err)
+		}
+
+		// 2. Immediately follow with a resourceVersion-checked write:
+		// Terminal status patch (forcing MergeFromWithOptimisticLock)
+		terminalOrig := cachedJob.DeepCopy()
+		cachedJob.Status.Phase = pmv1alpha1.PodMigrationJobPhaseSucceeded
+		if err := pmjRec.patchStatus(ctx, cachedJob, terminalOrig); err != nil {
+			t.Fatalf("job %d: status patch followed by terminal patch failed: %v", i, err)
+		}
+
+		// 3. Follow with finalizer removal (resourceVersion-checked via MergeFromWithOptimisticLock)
+		finOrig := cachedJob.DeepCopy()
+		controllerutil.RemoveFinalizer(cachedJob, SourceFenceFinalizer)
+		patch := client.MergeFromWithOptions(finOrig, client.MergeFromWithOptimisticLock{})
+		if err := mgr.GetClient().Patch(ctx, cachedJob, patch); err != nil {
+			t.Fatalf("job %d: finalizer removal failed: %v", i, err)
+		}
 	}
 }

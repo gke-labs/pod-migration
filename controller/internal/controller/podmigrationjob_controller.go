@@ -2318,6 +2318,8 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				logger.Error(err, "Failed to clear mismatch-since annotation on PMJ")
 				return ctrl.Result{}, err
 			}
+			// Refresh origJob so subsequent status patches in this reconcile loop (e.g. terminal transitions forcing optimistic locking) carry the fresh resourceVersion.
+			origJob = job.DeepCopy()
 		}
 
 		// 4b. Self-healing GateReleased: if the consumer pod has been un-gated
@@ -2330,6 +2332,7 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			if err := r.patchStatus(ctx, job, origJob); err != nil {
 				return r.handleStatusError(ctx, err, "Failed to self-heal GateReleased on PMJ status")
 			}
+			origJob = job.DeepCopy()
 		}
 
 		// 5. Restore-crash detection, for a pod that is NOT yet Ready.
@@ -2996,16 +2999,6 @@ func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1al
 	if err != nil {
 		return err
 	}
-	// In unit tests with fake client, Patch does not update the client-side
-	// object's ResourceVersion. Sync ResourceVersion from storage so subsequent
-	// patches in the same reconcile loop carry the current ResourceVersion.
-	refreshed := &pmv1alpha1.PodMigrationJob{}
-	if getErr := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Name}, refreshed); getErr == nil {
-		job.ResourceVersion = refreshed.ResourceVersion
-	}
-	if orig != nil {
-		*orig = *job.DeepCopy()
-	}
 	if isEnteringTerminal {
 		// Observability is best-effort (at-most-once) and must not block the job's terminal transition.
 		if statsErr := r.recordTerminalStatistics(ctx, job); statsErr != nil {
@@ -3205,7 +3198,29 @@ func determineTrigger(job *pmv1alpha1.PodMigrationJob) string {
 	}
 }
 
-func updateSourceStatistics(stats *pmv1alpha1.PodMigrationStatistics, source string, phase pmv1alpha1.PodMigrationJobPhase) {
+const (
+	maxSourceEntries = 16
+	maxSourceLength  = 63
+)
+
+func sanitizeWorkloadSource(source string) string {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return util.WorkloadSourceDirect
+	}
+	if len(source) > maxSourceLength {
+		return util.WorkloadSourceOther
+	}
+	for _, ch := range source {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') {
+			return util.WorkloadSourceOther
+		}
+	}
+	return source
+}
+
+func updateSourceStatistics(stats *pmv1alpha1.PodMigrationStatistics, rawSource string, phase pmv1alpha1.PodMigrationJobPhase) {
+	source := sanitizeWorkloadSource(rawSource)
 	for i := range stats.BySource {
 		if stats.BySource[i].Source == source {
 			stats.BySource[i].Total++
@@ -3213,6 +3228,20 @@ func updateSourceStatistics(stats *pmv1alpha1.PodMigrationStatistics, source str
 				stats.BySource[i].Succeeded++
 			}
 			return
+		}
+	}
+	// If distinct sources reach or exceed the cap and this source is not already present,
+	// fold it into util.WorkloadSourceOther to keep BySource strictly bounded.
+	if len(stats.BySource) >= maxSourceEntries {
+		source = util.WorkloadSourceOther
+		for i := range stats.BySource {
+			if stats.BySource[i].Source == source {
+				stats.BySource[i].Total++
+				if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+					stats.BySource[i].Succeeded++
+				}
+				return
+			}
 		}
 	}
 	succeeded := int64(0)

@@ -79,6 +79,7 @@ const (
 
 	WorkloadSourceDirect             = "direct"
 	WorkloadSourceKubeflowWorkspaces = "kubeflow-workspaces"
+	WorkloadSourceOther              = "other"
 
 	MigrationTriggerSpotPreemption = "spotPreemption"
 	MigrationTriggerEviction       = "eviction"

@@ -89,7 +89,7 @@ type PodMigrationStatistics struct {
 	// +optional
 	LastMigrationTime *metav1.Time `json:"lastMigrationTime,omitempty"`
 
-	// BySource is a bounded low-cardinality breakdown by workload source (e.g. direct, or an arbitrary label-derived workload source).
+	// BySource is a bounded low-cardinality breakdown by workload source (direct, kubeflow-workspaces, or a label-derived source capped at 16 entries).
 	// +listType=map
 	// +listMapKey=source
 	// +optional

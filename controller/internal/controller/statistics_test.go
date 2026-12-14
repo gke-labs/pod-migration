@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -681,13 +682,77 @@ func TestStatistics_StripedMutex_ConsistentAndBounded(t *testing.T) {
 		t.Fatalf("expected same mutex pointer for same namespace, got %p vs %p", mu1, mu2)
 	}
 
-	// Verify striped bounds across 200 ephemeral namespaces
+	// Verify striped bounds across 200 ephemeral namespaces:
+	// Every returned pointer must point directly into r.statsStripedMu,
+	// and the total number of distinct pointers must never exceed 64.
+	seen := make(map[*sync.Mutex]bool)
 	for i := 0; i < 200; i++ {
 		ns := fmt.Sprintf("ephemeral-ns-%d", i)
 		mu := r.getNamespaceStatsLock(ns)
 		if mu == nil {
 			t.Fatalf("nil mutex returned for namespace %s", ns)
 		}
+		found := false
+		for j := range r.statsStripedMu {
+			if mu == &r.statsStripedMu[j] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("returned mutex %p is not an element of r.statsStripedMu", mu)
+		}
+		seen[mu] = true
+	}
+	if len(seen) > 64 {
+		t.Fatalf("expected at most 64 distinct mutexes across 200 namespaces, got %d", len(seen))
+	}
+	if len(seen) == 0 {
+		t.Fatal("expected non-empty mutex set")
+	}
+}
+
+func TestStatistics_WorkloadSource_SanitizationAndBounding(t *testing.T) {
+	stats := &pmv1alpha1.PodMigrationStatistics{}
+
+	// 1. Valid sources
+	updateSourceStatistics(stats, "batch-job", pmv1alpha1.PodMigrationJobPhaseSucceeded)
+	updateSourceStatistics(stats, "kubeflow-workspaces", pmv1alpha1.PodMigrationJobPhaseSucceeded)
+
+	// 2. Empty source defaults to "direct"
+	updateSourceStatistics(stats, "", pmv1alpha1.PodMigrationJobPhaseSucceeded)
+
+	// 3. Invalid characters or length > 63 routes to "other"
+	updateSourceStatistics(stats, "invalid source with spaces", pmv1alpha1.PodMigrationJobPhaseFailed)
+	updateSourceStatistics(stats, strings.Repeat("toolong-source-", 6), pmv1alpha1.PodMigrationJobPhaseFailed)
+
+	hasSource := func(name string) bool {
+		for _, s := range stats.BySource {
+			if s.Source == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasSource("direct") {
+		t.Errorf("expected BySource to contain 'direct'")
+	}
+	if !hasSource("other") {
+		t.Errorf("expected BySource to contain 'other'")
+	}
+
+	// 4. Exceeding 16 distinct sources folds overflow into "other"
+	for i := 0; i < 25; i++ {
+		src := fmt.Sprintf("custom-source-%02d", i)
+		updateSourceStatistics(stats, src, pmv1alpha1.PodMigrationJobPhaseSucceeded)
+	}
+
+	if len(stats.BySource) > maxSourceEntries {
+		t.Fatalf("expected len(stats.BySource) <= %d, got %d", maxSourceEntries, len(stats.BySource))
+	}
+	if !hasSource("other") {
+		t.Errorf("expected overflow to route to 'other'")
 	}
 }
 

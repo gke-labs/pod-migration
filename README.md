@@ -53,7 +53,7 @@ The controller serves each webhook below only at its path followed by `/<secret>
     - `migrationsFailed`: Jobs completing in phase `Failed`.
     - `migrationsFallback`: Jobs classified as cold-start fallbacks (matching Prometheus outcome `fallback`, including `FallbackToColdStart` and `RestoreCrashFallback`).
     - `lastMigrationTime`: Timestamp of the most recent terminal job completion.
-    - `bySource`: Low-cardinality breakdown by workload source (`direct` vs `kubeflow-workspaces`), each with `total` and `succeeded`.
+    - `bySource`: Low-cardinality breakdown by workload source (`direct`, `kubeflow-workspaces`, or explicit `pod-migration.gke.io/workload-source` label/annotation capped at 16 entries with overflow to `other`), each with `total` and `succeeded`.
     - `byTrigger`: Low-cardinality breakdown by trigger (`spotPreemption`, `eviction`, `manual`), each with `total` and `succeeded`.
       These statistics are also surfaced in `kubectl get podmigration` under the `MIGRATIONS`, `SUCCEEDED`, `FAILED`, and `LAST MIGRATION` columns.
 - **`PodMigrationJob` (Execution) Reconciler**: Coordinates the active migration loop:
