@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Verify & Test
@@ -29,6 +33,14 @@ jobs:
             controller/go.sum
             tools/pmprofiler/go.sum
 
+      - name: Cache controller tools and envtest assets
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.local/share/kubebuilder-envtest
+            controller/bin
+          key: ${{ runner.os }}-controller-tools-${{ hashFiles('controller/Makefile') }}
+
       - name: Verify Invariant Governance (T0)
         env:
           ALLOW_INVARIANT_COCHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'allow-invariant-cochange') }}
@@ -41,18 +53,27 @@ jobs:
         run: make -C controller verify-generate
 
       - name: Run Unit Tests
-        run: make -C controller test
+        run: make -C controller test-only
 
-      - name: Run pmprofiler & T2 Guardrail Self-Test
-        run: make -C controller test-t2-guardrail
+      - name: Run pmprofiler Unit Tests
+        run: make -C controller test-pmprofiler
 
-      - name: Run T3 SLO Guardrail & scalesim Capacity Model Self-Test
-        run: make -C controller test-t3-guardrail
+      - name: Run scalesim Unit Tests
+        run: make -C controller test-scalesim
+
+      - name: Run invariant-gen Unit Tests
+        run: make -C controller test-invariant-gen
+
+      - name: Run T2 Guardrail Self-Test
+        run: make -C controller test-t2-guardrail-only
+
+      - name: Run T3 SLO Guardrail Self-Test
+        run: make -C controller test-t3-guardrail-only
 
       - name: Run T5 Invariant Evolution Pipeline Self-Test
         env:
           ALLOW_INVARIANT_COCHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'allow-invariant-cochange') }}
-        run: make -C controller test-t5-guardrail
+        run: make -C controller test-t5-guardrail-only
 
       - name: Run GPL Source Packager Test
         run: make -C controller test-gpl-source-packager

@@ -23,7 +23,7 @@ CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen-$(CONTROLLER_GEN_VERSION)
 ENVTEST_K8S_VERSION ?= 1.36.2
 SETUP_ENVTEST_VERSION ?= v0.25.0
 SETUP_ENVTEST ?= $(LOCALBIN)/setup-envtest-$(SETUP_ENVTEST_VERSION)
-.PHONY: help generate verify-generate verify-invariant-governance verify-license-headers manifests fmt vet build run envtest test test-t1-invariants test-scale-drain test-workload-class-e2e test-benchmark-compare test-pmprofiler test-t2-guardrail test-scalesim test-t3-guardrail test-invariant-gen test-t5-guardrail test-gpl-source-packager install uninstall deploy undeploy docker-build docker-push controller-gen
+.PHONY: help generate verify-generate verify-invariant-governance verify-license-headers manifests fmt vet build run envtest test test-only test-t1-invariants test-scale-drain test-workload-class-e2e test-benchmark-compare test-pmprofiler test-t2-guardrail test-t2-guardrail-only test-scalesim test-t3-guardrail test-t3-guardrail-only test-invariant-gen test-t5-guardrail test-t5-guardrail-only test-gpl-source-packager install uninstall deploy undeploy docker-build docker-push controller-gen
 
 VERIFY_ARTIFACTS := api/v1alpha1/zz_generated.deepcopy.go config/crd/bases config/rbac/role.yaml deploy.yaml
 
@@ -120,6 +120,14 @@ test: generate fmt vet manifests envtest ## Run unit + envtest suite.
 	fi; \
 	KUBEBUILDER_ASSETS="$$KUBEBUILDER_ASSETS" go test ./... -coverprofile cover.out
 
+test-only: fmt vet envtest ## Run unit + envtest suite without regenerating code/manifests.
+	@KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path || $(SETUP_ENVTEST) use -p path)"; \
+	if [ -z "$$KUBEBUILDER_ASSETS" ]; then \
+		echo "Error: setup-envtest failed to locate Kubernetes assets for version $(ENVTEST_K8S_VERSION)." >&2; \
+		exit 1; \
+	fi; \
+	KUBEBUILDER_ASSETS="$$KUBEBUILDER_ASSETS" go test ./... -coverprofile cover.out
+
 test-t1-invariants: envtest ## Run T1 per-merge envtest fault-injection matrix under strict mode.
 	@KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path || $(SETUP_ENVTEST) use -p path)"; \
 	if [ -z "$$KUBEBUILDER_ASSETS" ]; then \
@@ -148,11 +156,17 @@ test-pmprofiler: ## Run unit tests for tools/pmprofiler.
 test-t2-guardrail: test-pmprofiler ## Run T2 guardrail scenario runner offline self-test.
 	../verification-suite/run_guardrail_t2.sh --self-test
 
+test-t2-guardrail-only: ## Run T2 guardrail scenario runner offline self-test without prerequisites.
+	../verification-suite/run_guardrail_t2.sh --self-test
+
 test-scalesim: ## Run unit tests for tools/scalesim analytical capacity model.
 	@test "$$(awk '/^go / {print $$2}' go.mod)" = "$$(awk '/^go / {print $$2}' ../tools/scalesim/go.mod)" || { echo "Error: go version mismatch between controller/go.mod and tools/scalesim/go.mod" >&2; exit 1; }
 	cd ../tools/scalesim && go test -v -race ./...
 
 test-t3-guardrail: test-pmprofiler test-scalesim ## Run T3 pmprofiler SLO gate self-test and scalesim capacity model.
+	../verification-suite/run_guardrail_t3_scale.sh --self-test
+
+test-t3-guardrail-only: ## Run T3 guardrail self-test without prerequisites.
 	../verification-suite/run_guardrail_t3_scale.sh --self-test
 
 verify-invariant-governance: ## Run T0 Two-Lane CODEOWNERS governance gate.
@@ -167,6 +181,9 @@ test-invariant-gen: ## Run unit tests for tools/invariant-gen blind-spot detecto
 	cd ../tools/invariant-gen && go test -count=1 -v -race ./...
 
 test-t5-guardrail: verify-invariant-governance test-pmprofiler test-invariant-gen ## Run T5 invariant evolution pipeline self-test.
+	../verification-suite/run_guardrail_t5_evolution.sh --self-test
+
+test-t5-guardrail-only: ## Run T5 invariant evolution pipeline self-test without prerequisites.
 	../verification-suite/run_guardrail_t5_evolution.sh --self-test
 
 test-gpl-source-packager: ## Run release and install tooling self-tests (GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, image signing, webhook path secrets).
