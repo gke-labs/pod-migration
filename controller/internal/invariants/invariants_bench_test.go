@@ -3,7 +3,6 @@
 package invariants
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -86,7 +85,7 @@ func BenchmarkEngineEvaluate_100Pods(b *testing.B) {
 		NamespacePods: pods,
 	}
 	engine := NewEngine(ModeObserve, nil)
-	ctx := context.Background()
+	ctx := b.Context()
 
 	// Warm up once to verify zero violations.
 	if vs, _ := engine.Evaluate(ctx, snap); len(vs) != 0 {
