@@ -48,10 +48,11 @@ type BenchRow struct {
 	Engine   string
 	Scenario string
 
-	Measured  int // migrations in the measured population
-	Restored  int // completed with an explicit restore signal
-	ColdStart int // completed, engine reported the restore failed
-	Completed int // restored + replaced + cold-start
+	Measured         int // migrations in the measured population
+	Restored         int // completed with a restore signal
+	InferredRestored int // completed with an inferred restore signal (RestoreInferred)
+	ColdStart        int // completed, engine reported the restore failed
+	Completed        int // restored + replaced + cold-start
 	// Failed counts trials that didn't complete as a verified migration:
 	// failed, wedged, no-replacement, in-flight, refused, and replaced
 	// (completed with no restore verdict either way).
@@ -128,6 +129,9 @@ func BenchmarkRows(runs []*analyze.Run) []BenchRow {
 			switch m.Outcome {
 			case analyze.OutcomeRestored:
 				r.Restored++
+				if m.RestoreEvidence == analyze.EvidenceInferred {
+					r.InferredRestored++
+				}
 				r.Completed++
 			case analyze.OutcomeColdStart:
 				r.ColdStart++
@@ -225,6 +229,35 @@ func bytesCell(s analyze.Stats) string {
 	return fmtBytes(s.P50)
 }
 
+// formatRestoredCell renders the restore count, noting inferred restores
+// when present (e.g. "10 (inferred)" or "10 (4 inferred)").
+func formatRestoredCell(restored, inferred int) string {
+	if inferred > 0 {
+		if inferred == restored {
+			return fmt.Sprintf("%d (inferred)", restored)
+		}
+		return fmt.Sprintf("%d (%d inferred)", restored, inferred)
+	}
+	return fmt.Sprintf("%d", restored)
+}
+
+func restoredCell(r BenchRow) string {
+	return formatRestoredCell(r.Restored, r.InferredRestored)
+}
+
+func continuityCell(r BenchRow) string {
+	switch {
+	case r.MixedChecks:
+		return "n/a (mixed-engine run)"
+	case r.ContN == 0:
+		if r.Scenario == "B1" || strings.HasPrefix(r.Scenario, "B1 ") {
+			return "n/a"
+		}
+		return NotRecorded
+	}
+	return fmt.Sprintf("%d/%d", r.ContPass, r.ContN)
+}
+
 func ratioCell(pass, n int, mixed bool) string {
 	switch {
 	case mixed:
@@ -285,10 +318,10 @@ func WriteBenchmarkMarkdown(w io.Writer, title string, runs []*analyze.Run, rows
 	b.WriteString("| Engine | Scenario | Trials | Restored | Checkpoint + upload | Archive size (p50) | App pause | End-to-end | State survival | Write continuity | Cold fallback | Invariant violations |\n")
 	b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, r := range rows {
-		fmt.Fprintf(&b, "| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			engineLabel(r.Engine), mdCell(r.Scenario), trialsCell(r), r.Restored,
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			engineLabel(r.Engine), mdCell(r.Scenario), trialsCell(r), restoredCell(r),
 			secCell(r.Checkpoint, r.Completed), bytesCell(r.Archive), secCell(r.AppPause, r.Completed), secCell(r.E2E, r.Completed),
-			ratioCell(r.StatePass, r.StateN, r.MixedChecks), ratioCell(r.ContPass, r.ContN, r.MixedChecks),
+			ratioCell(r.StatePass, r.StateN, r.MixedChecks), continuityCell(r),
 			coldCell(r), invCell(r))
 	}
 
@@ -303,14 +336,14 @@ func WriteBenchmarkMarkdown(w io.Writer, title string, runs []*analyze.Run, rows
 ## How each column is measured
 
 - **Trials**: migrations in the measured population (warmups excluded). Trials that did not complete as a verified migration are listed by outcome.
-- **Restored**: trials with an explicit restore signal: the job's ` + "`Restored=True`" + ` condition or the CRIU engine's ` + "`pod-migrate.io/psengine-restore: restored`" + ` annotation.
-- **Checkpoint + upload**: the job's ` + "`status.snapshottingStartTime`" + ` to the PodSnapshot becoming ready (` + "`Ready`" + `, ` + "`Uploaded`" + ` or ` + "`Finalized`" + ` True), the same way for both engines (trigger, checkpoint and verified upload). The two timestamps come from different clocks (controller and engine).
+- **Restored**: trials with a restore signal: the CRIU engine's ` + "`pod-migrate.io/psengine-restore: restored`" + ` annotation, or the job's ` + "`Restored=True`" + ` condition. GKE Pod Snapshots restores are marked ` + "`(inferred)`" + ` because the engine emits no positive restore signal; the controller infers them after the replacement has stayed Ready, without a restart, for the stabilization window (30 s by default). End-to-end stops at the replacement's ` + "`Ready`" + ` condition, so it does not include that window.
+- **Checkpoint + upload**: the job's ` + "`status.snapshottingStartTime`" + ` to the PodSnapshot becoming ready (` + "`Ready`" + `, ` + "`Uploaded`" + ` or ` + "`Finalized`" + ` True), the same way for both engines (trigger, checkpoint and upload: verified for CRIU, best-effort Ready for GKE Pod Snapshots per engine contract C3). The two timestamps come from different clocks (controller and engine).
 - **Archive size**: the snapshot's total size in the collector's GCS sampling (` + "`collect --gcs-bucket`" + `): the largest sum, within one sample, of the objects in a folder named after the snapshot, leaving out folder entries and the parts of an upload still in progress. ` + "`n/r`" + ` when no sample had any of those objects.
 - **App pause**: the job's ` + "`status.applicationPauseDuration`" + `, recorded by the controller: traffic stopped on the source until the replacement was first Ready.
 - **End-to-end**: job creation to the replacement pod's ` + "`Ready`" + ` condition.
-- **State survival** and **Write continuity**: passing driver checks over recorded checks (` + "`pmprofiler check`" + `, ` + "`pmprofiler continuity`" + `), one per trial. The continuity probe reads only pods that are Running with their Ready condition True, the pods a Service routes to, so a fenced source is skipped even while it runs.
+- **State survival** and **Write continuity**: passing driver checks over recorded checks (` + "`pmprofiler check`" + `, ` + "`pmprofiler continuity`" + `), one per trial. Write continuity renders ` + "`n/a`" + ` for scenarios without a live write probe (B1). The continuity probe reads only pods that are Running with their Ready condition True, the pods a Service routes to, so a fenced source is skipped even while it runs.
 - **Cold fallback**: completed trials whose replacement started cold, over completed trials.
-- **Invariant violations**: the highest ` + "`pod_migration_invariant_violations_total`" + ` each controller pod reported (cumulative since that pod started, across the cluster, not only this row), or InvariantViolation events seen during the run, whichever is higher. A count is only meaningful when the controller runs with ` + "`--invariant-mode=observe`" + ` or ` + "`strict`" + `.
+- **Invariant violations**: the sum of ` + "`pod_migration_invariant_violations_total`" + ` across controller pods for each invariant (cumulative since each pod started, across the cluster, not only this row), or InvariantViolation events seen during the run, whichever is higher. A count is only meaningful when the controller runs with ` + "`--invariant-mode=observe`" + ` or ` + "`strict`" + `.
 `)
 	_, err := w.Write(b.Bytes())
 	return err

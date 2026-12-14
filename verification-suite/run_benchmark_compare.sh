@@ -73,6 +73,7 @@ CRIU_LOCATION="${CRIU_LOCATION:-}"
 GVISOR_TOKEN_SOURCE="${GVISOR_TOKEN_SOURCE:-}"
 CONTROLLER_IMAGE="${CONTROLLER_IMAGE:-}"
 CRIU_ENGINE_IMAGE="${CRIU_ENGINE_IMAGE:-}"
+CRIU_HOLDER_IMAGE="${CRIU_HOLDER_IMAGE:-}"
 REDIS_KEYS="${REDIS_KEYS:-50000}"
 TIMEOUT="${TIMEOUT:-600}"
 PUBLISH="${PUBLISH:-false}"
@@ -132,6 +133,9 @@ Cluster:
                             way; use a bucket only the CRIU engine uses
   --controller-image <ref>  expected controller image (digest); required by --publish
   --criu-engine-image <ref> expected CRIU engine image (digest); required by --publish
+  --criu-holder-image <ref> optional cross-check for CRIU holder image (digest);
+                            when CRIU is tested, the Deployment must have --holder-image
+                            pinned by digest (and matches this flag if passed)
 
 Workloads:
   --busybox-image <ref>     B1 image, by digest (busybox:1.36@sha256:...)
@@ -158,9 +162,11 @@ Run:
                             before left, so only the last trial's remain)
   --pmprofiler-bin <path>   use this pmprofiler instead of building it
   --publish                 after the run, publish the markdown table if the
-                            publish check passes (needs --controller-image and
-                            --criu-engine-image; --report-only uses the run's
-                            environment.json)
+                            publish check passes (needs --controller-image,
+                            --criu-engine-image, and running CRIU holder pinned
+                            by digest; --report-only uses the run's
+                            environment.json, with optional --criu-holder-image
+                            backfill for legacy runs)
   --publish-path <path>     where --publish writes (default
                             docs/benchmarks/v0.1.0-alpha.md)
 EOF
@@ -182,7 +188,7 @@ parse_args() {
         exit 0
         ;;
       --context | --controller-ns | --criu-ns | --criu-api-group | --gvisor-location | \
-        --gvisor-token-source | --criu-location | --controller-image | --criu-engine-image | \
+        --gvisor-token-source | --criu-location | --controller-image | --criu-engine-image | --criu-holder-image | \
         --busybox-image | --redis-image | --redis-keys | --engines | --scenarios | --trials | \
         --warmup | --timeout | --out-dir | --ns-prefix | --pmprofiler-bin | --publish-path)
         need_value "$@"
@@ -196,6 +202,7 @@ parse_args() {
           --criu-location) CRIU_LOCATION="$2" ;;
           --controller-image) CONTROLLER_IMAGE="$2" ;;
           --criu-engine-image) CRIU_ENGINE_IMAGE="$2" ;;
+          --criu-holder-image) CRIU_HOLDER_IMAGE="$2" ;;
           --busybox-image) BUSYBOX_IMAGE="$2" ;;
           --redis-image) REDIS_IMAGE="$2" ;;
           --redis-keys) REDIS_KEYS="$2" ;;
@@ -365,6 +372,58 @@ controller_flag() {
      | if (.value | startswith($f + "=")) then (.value | ltrimstr($f + "="))
        elif .value == $f then ($a[.key + 1].value // "")
        else empty end] | first // ""' <<<"$2"
+}
+
+# deployment_holder_image <deployments-json>: the CRIU engine Deployment's
+# configured holder image (--holder-image flag, falling back to container env
+# HOLDER_IMAGE).
+deployment_holder_image() {
+  jq -r '
+    ([.items[].spec.template.spec.containers[] | ((.command // []) + (.args // []))
+      | to_entries as $a | $a[]
+      | if (.value | startswith("--holder-image=")) then (.value | ltrimstr("--holder-image="))
+        elif .value == "--holder-image" then ($a[.key + 1].value // "")
+        else empty end] | first) //
+    ([.items[].spec.template.spec.containers[].env[]?
+      | select(.name == "HOLDER_IMAGE") | .value] | first) // ""' <<<"$1"
+}
+
+# holder_images_match <ref1> <ref2>: true when both references match exactly
+# or share the same @sha256:... digest suffix.
+holder_images_match() {
+  local r1="$1" r2="$2"
+  [[ -n "$r1" && -n "$r2" ]] || return 1
+  [[ "$r1" == "$r2" ]] && return 0
+  if [[ "$r1" == *@* && "$r2" == *@* ]]; then
+    local d1="${r1##*@}" d2="${r2##*@}"
+    [[ "$d1" == "$d2" && "$d1" =~ ^sha256:[0-9a-f]{64}$ ]] && return 0
+  fi
+  return 1
+}
+
+# criu_holder_problems <cli-holder> <deployments-json> <publish>:
+# checks that the CRIU holder image is configured on the engine Deployment
+# and agrees with any explicitly passed --criu-holder-image.
+criu_holder_problems() {
+  local cli_holder="$1" deploys="$2" publish="$3"
+  local deploy_holder
+  deploy_holder="$(deployment_holder_image "${deploys}")"
+
+  if [[ -n "${cli_holder}" && -z "${deploy_holder}" ]]; then
+    echo "cannot verify --criu-holder-image: no holder image found on CRIU engine deployment (set --holder-image or HOLDER_IMAGE env)"
+  elif [[ -n "${cli_holder}" && -n "${deploy_holder}" ]]; then
+    if ! holder_images_match "${cli_holder}" "${deploy_holder}"; then
+      echo "CRIU engine deployment has holder image ${deploy_holder}, but --criu-holder-image was passed as ${cli_holder}"
+    fi
+  fi
+
+  if [[ "${publish}" == true ]]; then
+    if [[ -z "${deploy_holder}" ]]; then
+      echo "--publish needs the CRIU engine deployment to have --holder-image pinned by digest"
+    elif ! is_digest_ref "${deploy_holder}"; then
+      echo "--publish needs the CRIU engine deployment to have --holder-image pinned by digest, got '${deploy_holder}'"
+    fi
+  fi
 }
 
 # has_item <list> <item>: the comma-separated list holds item.
@@ -703,6 +762,13 @@ preflight() {
     fi
     agent_images="$(daemonset_image_ids "${pods}")"
     [[ -n "${agent_images}" ]] || problems+=("no running CRIU node agent image digest in ${CRIU_NS}")
+    local criu_deploys deploy_holder
+    criu_deploys="$(k -n "${CRIU_NS}" get deploy -o json 2>/dev/null || echo '{"items":[]}')"
+    deploy_holder="$(deployment_holder_image "${criu_deploys}")"
+    while IFS= read -r line; do [[ -z "${line}" ]] || problems+=("${line}"); done < <(criu_holder_problems "${CRIU_HOLDER_IMAGE}" "${criu_deploys}" "${PUBLISH}")
+    if [[ -n "${deploy_holder}" ]]; then
+      CRIU_HOLDER_IMAGE="${deploy_holder}"
+    fi
     local crd_created stale
     crd_created="$(k get crd "podsnapshots.${CRIU_API_GROUP}" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)"
     if [[ -n "${crd_created}" ]]; then
@@ -716,14 +782,14 @@ preflight() {
   fi
   mkdir -p "${OUT_DIR}"
   jq -n --arg busybox "${BUSYBOX_IMAGE}" --arg redis "${REDIS_IMAGE}" \
-    --arg controller "${CONTROLLER_IMAGE}" --arg criu "${CRIU_ENGINE_IMAGE}" --arg agent "${agent_images}" --arg trials "${TRIALS}" \
+    --arg controller "${CONTROLLER_IMAGE}" --arg criu "${CRIU_ENGINE_IMAGE}" --arg holder "${CRIU_HOLDER_IMAGE}" --arg agent "${agent_images}" --arg trials "${TRIALS}" \
     --arg server "$(k version -o json 2>/dev/null | jq -r '.serverVersion.gitVersion // ""')" \
     --arg mode "$(controller_flag invariant-mode "${deploys}")" \
     --arg classes "$(controller_flag migratable-runtime-classes "${deploys}")" \
     --arg routes "$(controller_flag runtime-class-engines "${deploys}")" \
     '{serverVersion: $server, trials: ($trials | tonumber),
       controller: {invariantMode: $mode, migratableRuntimeClasses: $classes, runtimeClassEngines: $routes},
-      images: {busybox: $busybox, redis: $redis, controller: $controller, criuEngine: $criu, criuNodeAgent: $agent}}' \
+      images: {busybox: $busybox, redis: $redis, controller: $controller, criuEngine: $criu, criuHolder: $holder, criuNodeAgent: $agent}}' \
     >"${OUT_DIR}/environment.json"
   log "preflight ok (${OUT_DIR}/environment.json)"
 }
@@ -950,15 +1016,22 @@ environment_problems() {
     echo "no $1 (the preflight writes it; --report-only needs the earlier run's run.XXXXXX directory)"
     return
   }
-  local controller criu mode agent
+  local controller criu mode agent holder
   controller="$(jq -r '.images.controller // ""' "$1")"
   criu="$(jq -r '.images.criuEngine // ""' "$1")"
   agent="$(jq -r '.images.criuNodeAgent // ""' "$1")"
+  holder="$(jq -r '.images.criuHolder // ""' "$1")"
   mode="$(jq -r '.controller.invariantMode // ""' "$1")"
   is_digest_ref "${controller}" || echo "$1 has no controller image digest (run with --controller-image)"
   if has_item "$(list_items "${ENGINES}" | paste -sd, -)" criu; then
     is_digest_ref "${criu}" || echo "$1 has no CRIU engine image digest (run with --criu-engine-image)"
     [[ "${agent}" == *@sha256:* ]] || echo "$1 has no CRIU node agent image digest"
+    if ! jq -e '.images | has("criuHolder")' "$1" >/dev/null 2>&1; then
+      # Legacy runs recorded before criuHolder gate existed are exempt.
+      :
+    else
+      is_digest_ref "${holder}" || echo "$1 has no CRIU holder image digest"
+    fi
   fi
   [[ "${mode}" == observe || "${mode}" == strict ]] || echo "$1 records invariant mode '${mode:-disabled}', want observe or strict"
 }
@@ -1043,6 +1116,9 @@ st_cell() {
     m="$(printf '%02d' "${t}")"
     phase=Succeeded
     cond='{"type":"Restored","status":"True","reason":"RestoreVerified"}'
+    if [[ "${engine}" == "gke-pod-snapshots" ]]; then
+      cond='{"type":"Restored","status":"True","reason":"RestoreInferred"}'
+    fi
     if ((t == bad)); then
       phase=Failed
       cond='{"type":"Ready","status":"False","reason":"SnapshotFailed"}'
@@ -1073,13 +1149,15 @@ st_continuity() {
 run_self_test() {
   log "self-test (offline)"
   command -v jq >/dev/null || fail "self-test needs jq"
+  local d64
+  d64="$(printf 'a%.0s' {1..64})"
 
   # 1. Argument parsing.
   # shellcheck disable=SC2030,SC2031 # each case parses in its own subshell
   [[ "$(parse_args && echo "${TRIALS}/${WARMUP}/${ENGINES}/${SCENARIOS}/${PUBLISH}")" == "10/1/criu,gvisor/B1,B2/false" ]] || fail "self-test: defaults"
   st_ok "defaults: 10 trials, 1 warmup, both engines, B1 and B2"
   # shellcheck disable=SC2030,SC2031
-  [[ "$(parse_args --trials 2 --engines criu --scenarios B2 --publish --context c && echo "${TRIALS}/${ENGINES}/${SCENARIOS}/${PUBLISH}/${KUBE_CONTEXT}")" == "2/criu/B2/true/c" ]] || fail "self-test: flags"
+  [[ "$(parse_args --trials 2 --engines criu --scenarios B2 --publish --context c --criu-holder-image "h@sha256:${d64}" && echo "${TRIALS}/${ENGINES}/${SCENARIOS}/${PUBLISH}/${KUBE_CONTEXT}/${CRIU_HOLDER_IMAGE}")" == "2/criu/B2/true/c/h@sha256:${d64}" ]] || fail "self-test: flags"
   st_ok "flags parsed"
   st_expect_fail "--trials 0" parse_args --trials 0
   st_expect_fail "--trials x" parse_args --trials x
@@ -1090,8 +1168,6 @@ run_self_test() {
   st_expect_fail "--gvisor-token-source bad" parse_args --gvisor-token-source bad
 
   # 2. Validation helpers.
-  local d64
-  d64="$(printf 'a%.0s' {1..64})"
   is_digest_ref "redis:7-alpine@sha256:${d64}" || fail "self-test: digest ref rejected"
   ! is_digest_ref "redis:7-alpine" || fail "self-test: tag accepted as digest"
   ! is_digest_ref "redis@sha256:abc" || fail "self-test: short digest accepted"
@@ -1200,6 +1276,37 @@ run_self_test() {
     -z "$(stale_controller_pods "${cpods}" 2026-12-07T17:00:00Z)" ]] ||
     fail "self-test: stale_controller_pods: '$(stale_controller_pods "${cpods}" 2026-12-07T17:30:14Z)'"
   st_ok "preflight refuses a controller that started before the CRIU CRDs and so polls them"
+  local criu_dep_flag criu_dep_env criu_dep_tag criu_dep_none
+  criu_dep_flag='{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--holder-image=ghcr.io/gke-labs/pod-migration-criu-holder:v0.1.0-alpha@sha256:'"${d64}"'"]}]}}}}]}'
+  criu_dep_env='{"items":[{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"HOLDER_IMAGE","value":"ghcr.io/gke-labs/pod-migration-criu-holder@sha256:'"${d64}"'"}]}]}}}}]}'
+  criu_dep_tag='{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--holder-image=ghcr.io/gke-labs/pod-migration-criu-holder:v0.1.0-alpha"]}]}}}}]}'
+  criu_dep_none='{"items":[{"spec":{"template":{"spec":{"containers":[{}]}}}}]}'
+
+  [[ "$(deployment_holder_image "${criu_dep_flag}")" == "ghcr.io/gke-labs/pod-migration-criu-holder:v0.1.0-alpha@sha256:${d64}" ]] ||
+    fail "self-test: deployment_holder_image flag"
+  [[ "$(deployment_holder_image "${criu_dep_env}")" == "ghcr.io/gke-labs/pod-migration-criu-holder@sha256:${d64}" ]] ||
+    fail "self-test: deployment_holder_image env"
+  [[ "$(deployment_holder_image "${criu_dep_none}")" == "" ]] ||
+    fail "self-test: deployment_holder_image empty"
+
+  holder_images_match "ghcr.io/gke-labs/pod-migration-criu-holder@sha256:${d64}" "ghcr.io/gke-labs/pod-migration-criu-holder:v0.1.0-alpha@sha256:${d64}" ||
+    fail "self-test: holder_images_match tag+digest vs bare digest"
+  ! holder_images_match "holder@sha256:${d64}" "holder@sha256:${d64%?}b" ||
+    fail "self-test: holder_images_match accepted mismatched digest"
+
+  # Good Deployment matching bare digest CLI flag
+  [[ -z "$(criu_holder_problems "ghcr.io/gke-labs/pod-migration-criu-holder@sha256:${d64}" "${criu_dep_flag}" true)" ]] ||
+    fail "self-test: good holder flagged problem: $(criu_holder_problems "ghcr.io/gke-labs/pod-migration-criu-holder@sha256:${d64}" "${criu_dep_flag}" true)"
+  # Deployment with no holder image rejects explicit CLI flag
+  [[ "$(criu_holder_problems "holder@sha256:${d64}" "${criu_dep_none}" false)" == *"cannot verify --criu-holder-image"* ]] ||
+    fail "self-test: empty deployment should reject --criu-holder-image"
+  # Disagreeing CLI flag is rejected
+  [[ "$(criu_holder_problems "holder@sha256:${d64%?}b" "${criu_dep_flag}" false)" == *"CRIU engine deployment has holder image"* ]] ||
+    fail "self-test: disagreeing --criu-holder-image not flagged"
+  # Tagged deployment rejected for publish
+  [[ "$(criu_holder_problems "" "${criu_dep_tag}" true)" == *"--publish needs the CRIU engine deployment to have --holder-image pinned by digest"* ]] ||
+    fail "self-test: tagged holder accepted for publish"
+  st_ok "preflight verifies CRIU holder image against Deployment (flags, env, tag+digest match, and publish digest requirement)"
 
   # 3. Manifests.
   local y
@@ -1273,6 +1380,7 @@ run_self_test() {
   # 5. Report generation against fixture runs, then the publish checks.
   OUT_DIR="${st_root}/run"
   mkdir -p "${OUT_DIR}"
+  chmod 0700 "${OUT_DIR}"
   ensure_pmprofiler
   local n=2
   st_cell "${OUT_DIR}/runs/criu-b1" criu "B1 busybox counter" criu.podmigration.gke.io "${n}" 0
@@ -1284,16 +1392,18 @@ run_self_test() {
   # A leftover cell from an earlier run in the same out-dir.
   st_cell "${OUT_DIR}/runs/stale-b9" other "B9 stale" podsnapshot.gke.io 1 1
   jq -n --arg d "${d64}" '{serverVersion: "v1.36.0-gke.100", controller: {invariantMode: "observe"},
-    images: {controller: ("ctl@sha256:" + $d), criuEngine: ("criu@sha256:" + $d), criuNodeAgent: ("reg/agent@sha256:" + $d)}}' >"${OUT_DIR}/environment.json"
+    images: {controller: ("ctl@sha256:" + $d), criuEngine: ("criu@sha256:" + $d), criuHolder: ("holder@sha256:" + $d), criuNodeAgent: ("reg/agent@sha256:" + $d)}}' >"${OUT_DIR}/environment.json"
   # shellcheck disable=SC2030,SC2031
   (ENGINES=criu,gvisor SCENARIOS=B1,B2 generate_report) 2>/dev/null
   local md
   md="$(cat "${OUT_DIR}/benchmark.md")"
   # Trial 1: checkpoint 10:01:11 -> 10:01:11 (Ready LTT ...:11), pause 1.5s;
   # trial 2: 10:02:11 -> 10:02:12 (1s), pause 2.5s.
-  [[ "${md}" == *"| CRIU (runc) | B1 busybox counter | 2 | 2 | 0 s / 1 s | n/r | 2 s / 2 s | 15 s / 15 s | 2/2 | n/r | 0/2 (0%) | 0 |"* &&
-    "${md}" == *"| GKE Pod Snapshots (gVisor) | B2 redis | 2 | 2 |"* && "${md}" == *"| 2/2 | 2/2 | 0/2 (0%) | 0 |"* &&
-    "${md}" == *"images.controller: \`ctl@sha256:${d64}\`"* && "${md}" == *"controller.invariantMode: \`observe\`"* &&
+  [[ "${md}" == *"| CRIU (runc) | B1 busybox counter | 2 | 2 | 0 s / 1 s | n/r | 2 s / 2 s | 15 s / 15 s | 2/2 | n/a | 0/2 (0%) | 0 |"* &&
+    "${md}" == *"| GKE Pod Snapshots (gVisor) | B2 redis | 2 | 2 (inferred) |"* && "${md}" == *"| 2/2 | 2/2 | 0/2 (0%) | 0 |"* &&
+    "${md}" == *"images.controller: \`ctl@sha256:${d64}\`"* &&
+    "${md}" == *"images.criuHolder: \`holder@sha256:${d64}\`"* &&
+    "${md}" == *"controller.invariantMode: \`observe\`"* &&
     "${md}" != *"B9 stale"* ]] ||
     fail "self-test: markdown table:"$'\n'"${md}"
   [[ -s "${OUT_DIR}/report.html" ]] || fail "self-test: no HTML report"
@@ -1329,8 +1439,45 @@ run_self_test() {
   if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
     fail "self-test: published without a CRIU node agent image digest"
   fi
+  jq '.images.criuHolder = ""' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  # shellcheck disable=SC2030,SC2031
+  if (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1 || [[ -e "${target}" ]]; then
+    fail "self-test: published without a CRIU holder image digest"
+  fi
+  # Legacy environment without criuHolder key is exempt when no holder image is passed
+  jq 'del(.images.criuHolder)' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  rm -f "${target}"
+  # shellcheck disable=SC2030,SC2031
+  if ! (TRIALS=${n} ENGINES=criu,gvisor SCENARIOS=B1,B2 PUBLISH_PATH="${target}" publish) >/dev/null 2>&1; then
+    fail "self-test: legacy environment without criuHolder should be exempt"
+  fi
+  rm -f "${target}"
+  # Supplying --criu-holder-image on legacy report-only without --publish leaves environment.json unchanged
+  # shellcheck disable=SC2030,SC2031
+  (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64}") >/dev/null 2>&1
+  [[ "$(jq -r '.images | has("criuHolder")' "${OUT_DIR}/environment.json")" == "false" ]] ||
+    fail "self-test: report-only without --publish should not mutate environment.json"
+  # Supplying --criu-holder-image on legacy report-only with --publish backfills the key and succeeds
+  # shellcheck disable=SC2030,SC2031
+  (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64}" --publish) >/dev/null 2>&1
+  [[ -s "${target}" ]] || fail "self-test: report-only publish did not write target"
+  grep -q "images.criuHolder: \`holder@sha256:${d64}\`" "${target}" || fail "self-test: target missing backfilled criuHolder image"
+  [[ "$(jq -r '.images.criuHolder // ""' "${OUT_DIR}/environment.json")" == "holder@sha256:${d64}" ]] || fail "self-test: report-only did not backfill CRIU_HOLDER_IMAGE"
+  rm -f "${target}"
+  # Disagreeing --criu-holder-image on report-only fails
+  # shellcheck disable=SC2030,SC2031
+  if (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64%?}b" --publish) >/dev/null 2>&1; then
+    fail "self-test: report-only with disagreeing --criu-holder-image should fail"
+  fi
+  # Non-legacy run with empty criuHolder cannot be backfilled
+  jq '.images.criuHolder = ""' "${OUT_DIR}/environment.good" >"${OUT_DIR}/environment.json"
+  # shellcheck disable=SC2030,SC2031
+  if (main --report-only --out-dir "${OUT_DIR}" --trials "${n}" --publish-path "${target}" --criu-holder-image "holder@sha256:${d64}" --publish) >/dev/null 2>&1; then
+    fail "self-test: report-only on non-legacy empty criuHolder should fail"
+  fi
   cp "${OUT_DIR}/environment.good" "${OUT_DIR}/environment.json"
-  st_ok "publish: refused without invariant evaluation or release image digests (controller, CRIU engine, CRIU node agent)"
+  st_ok "publish: refused without invariant evaluation or release image digests (controller, CRIU engine, CRIU holder, CRIU node agent)"
+  st_ok "publish: legacy runs without criuHolder are exempt and report-only backfills --criu-holder-image"
 
   st_expect_fail "publish check with a ledger short one trial" publish_check <(head -n 7 "${LEDGER}") "${n}" criu,gvisor B1,B2
   st_expect_fail "publish check with a failed trial" publish_check <(fail_line 3 "${LEDGER}") "${n}" criu,gvisor B1,B2
@@ -1375,6 +1522,24 @@ main() {
   if [[ "${MODE}" == report ]]; then use_existing_run_dir; else resolve_out_dir; fi
   LEDGER="${OUT_DIR}/ledger.tsv"
   if [[ "${MODE}" == report ]]; then
+    if [[ -n "${CRIU_HOLDER_IMAGE}" && -s "${OUT_DIR}/environment.json" ]]; then
+      is_digest_ref "${CRIU_HOLDER_IMAGE}" || fail "--criu-holder-image must be a digest reference"
+      local recorded_holder
+      recorded_holder="$(jq -r '.images.criuHolder // ""' "${OUT_DIR}/environment.json")"
+      if [[ -n "${recorded_holder}" ]]; then
+        if ! holder_images_match "${CRIU_HOLDER_IMAGE}" "${recorded_holder}"; then
+          fail "recorded environment has images.criuHolder=${recorded_holder}, but --criu-holder-image was passed as ${CRIU_HOLDER_IMAGE}"
+        fi
+      elif ! jq -e '.images | has("criuHolder")' "${OUT_DIR}/environment.json" >/dev/null 2>&1; then
+        if [[ "${PUBLISH}" == true ]] && has_item "$(list_items "${ENGINES}" | paste -sd, -)" criu; then
+          local updated_env
+          updated_env="$(jq --arg h "${CRIU_HOLDER_IMAGE}" '.images.criuHolder = $h' "${OUT_DIR}/environment.json")"
+          echo "${updated_env}" >"${OUT_DIR}/environment.json"
+        fi
+      else
+        fail "--criu-holder-image cannot backfill run whose environment.json recorded empty criuHolder"
+      fi
+    fi
     ensure_pmprofiler
     generate_report
     [[ "${PUBLISH}" != true ]] || publish

@@ -84,12 +84,14 @@ table for `docs/benchmarks`: trials, restored, checkpoint + upload, archive
 size (from GCS sampling), application pause, end-to-end, state survival, write
 continuity, cold-fallback rate and invariant violations. Durations are p50 /
 p95 over completed trials in whole seconds (Kubernetes timestamps have 1 s
-resolution); `n/r` marks a cell the runs didn't record. `--environment
+resolution); `n/r` marks a cell the runs didn't record, and `n/a` marks a check
+not applicable to that scenario (such as write continuity on B1). `--environment
 <file.json>` lists a JSON object (for example the benchmark's image digests and
-controller flags) under Environment. The invariant column is the highest
-cumulative counter each controller pod reported (cluster-wide, since that pod
-started) or the InvariantViolation events seen, so it is only meaningful with
-`--invariant-mode=observe` or `strict`.
+controller flags) under Environment. The invariant column is the sum of
+`pod_migration_invariant_violations_total` across controller pods for each
+invariant (cumulative since each pod started, across the cluster, not only this
+row), or InvariantViolation events seen during the run, whichever is higher, so
+it is only meaningful with `--invariant-mode=observe` or `strict`.
 
 The publish gate, `--require-trials N` (with optional `--require-engines
 criu,gke-pod-snapshots` and `--require-continuity B2`), writes nothing unless:

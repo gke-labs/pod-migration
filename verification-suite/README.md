@@ -141,9 +141,10 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   `pod-migrate.io/criu-ready=true` from the node agent), with 2+ Ready nodes
   each.
 - Workload images pinned by digest (`--busybox-image`, `--redis-image`);
-  `--publish` also needs `--controller-image` and `--criu-engine-image`,
-  which must be running. The running CRIU node agent's image digest (it
-  carries the CRIU binary) is recorded too.
+  `--publish` also needs `--controller-image` and `--criu-engine-image`
+  (and verifies `--holder-image` on the CRIU engine deployment is pinned by digest;
+  optional `--criu-holder-image` cross-checks that digest). The running CRIU node
+  agent's image digest (it carries the CRIU binary) is recorded too.
 - `--gvisor-location` and `--criu-location` are `gs://<bucket>[/<prefix>]`
   with no empty, `.` or `..` path segment, so every namespace's location
   passes the controller's check.
@@ -165,6 +166,7 @@ delete an existing namespace without that label.
   --redis-image redis:7-alpine@sha256:<DIGEST> \
   --controller-image <YOUR_CONTROLLER_IMAGE>@sha256:<DIGEST> \
   --criu-engine-image <YOUR_CRIU_ENGINE_IMAGE>@sha256:<DIGEST> \
+  --criu-holder-image <YOUR_CRIU_HOLDER_IMAGE>@sha256:<DIGEST> \
   --trials 10 --publish
 ```
 
@@ -175,16 +177,18 @@ group- or world-writable, and a missing one is created with `mkdir -m 700`
 (its parent must exist). The run directory holds one `pmprofiler` run per
 cell in `runs/`, the trial ledger `ledger.tsv`, `report.html` and
 `benchmark.md`, plus `environment.json` (server version, controller flags,
-image digests, including the running CRIU node agent), which the table lists under Environment. Only this
+image digests, including the CRIU holder and running CRIU node agent), which the table lists under Environment. Only this
 invocation's engine x scenario cells are reported, never other cells in the run directory.
 
 `--publish` writes `docs/benchmarks/v0.1.0-alpha.md` only when the ledger shows
 exactly N completed trials and no failed one for every cell, `environment.json`
-records the controller, CRIU engine and CRIU node agent image digests and an invariant mode of
+records the controller, CRIU engine, CRIU holder, and CRIU node agent image digests and an invariant mode of
 `observe` or `strict`, and `pmprofiler report --require-trials` (with
 `--require-continuity B2`) accepts the analyzed runs. Cold starts and failed
 app checks of cold-started trials are published as measurements; a failed
-check on a trial reported as restored blocks publishing.
+check on a trial reported as restored blocks publishing. Runs recorded before the
+CRIU holder gate existed are exempt from recording `criuHolder` for `--publish`.
 `--report-only [--publish] --out-dir <run directory>` re-runs the report in the
 `run.XXXXXX` directory of an earlier run, using the `environment.json` its
-preflight wrote.
+preflight wrote. On legacy runs without `criuHolder`, passing `--criu-holder-image <digest>`
+with `--publish` backfills `images.criuHolder` into `environment.json`.

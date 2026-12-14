@@ -32,10 +32,14 @@ func f64(v float64) *float64 { return &v }
 // (optionally) one write-continuity check per trial.
 func benchRun(engine, scenario string, n int, continuity bool) *analyze.Run {
 	r := &analyze.Run{Scenario: scenario, InvariantMetricsSamples: 3, Populations: map[string]int{"measured": n}}
+	evidence := analyze.EvidenceEngine
+	if engine == "gke-pod-snapshots" {
+		evidence = analyze.EvidenceInferred
+	}
 	for i := 1; i <= n; i++ {
 		r.Migrations = append(r.Migrations, analyze.Migration{
 			PMJ: "pmj", Pod: "p", Engine: engine, EngineSource: analyze.EngineFromJob,
-			Outcome: analyze.OutcomeRestored, Restored: true,
+			Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: evidence,
 			CheckpointS: f64(float64(i)), AppPauseS: f64(0.5 * float64(i)), E2ES: 10 * float64(i),
 			SnapshotBytes: int64(i) << 20,
 		})
@@ -76,6 +80,9 @@ func TestBenchmarkRowsPerEngineAndScenario(t *testing.T) {
 	if r.AppPause.P50 != 2.5 {
 		t.Errorf("app pause p50 = %v, want 2.5", r.AppPause.P50)
 	}
+	if rows[1].InferredRestored != 10 {
+		t.Errorf("gke-pod-snapshots inferred = %d, want 10", rows[1].InferredRestored)
+	}
 	if b2 := rows[2]; b2.ContPass != 10 || b2.ContN != 10 {
 		t.Errorf("B2 continuity = %d/%d, want 10/10", b2.ContPass, b2.ContN)
 	}
@@ -98,8 +105,9 @@ func TestBenchmarkMarkdownTable(t *testing.T) {
 	for _, want := range []string{
 		"# v0.1.0-alpha benchmark",
 		"| Engine | Scenario | Trials | Restored | Checkpoint + upload | Archive size (p50) | App pause | End-to-end | State survival | Write continuity | Cold fallback | Invariant violations |",
-		"| CRIU (runc) | B1 busybox counter | 10 | 10 | 5 s / 10 s | 5.0 MiB | 2 s / 5 s | 50 s / 100 s | 10/10 | n/r | 0/10 (0%) | 0 |",
-		"| GKE Pod Snapshots (gVisor) | B2 redis 50k keys, live writes | 10 | 10 |",
+		"| CRIU (runc) | B1 busybox counter | 10 | 10 | 5 s / 10 s | 5.0 MiB | 2 s / 5 s | 50 s / 100 s | 10/10 | n/a | 0/10 (0%) | 0 |",
+		"| GKE Pod Snapshots (gVisor) | B1 busybox counter | 10 | 10 (inferred) |",
+		"| GKE Pod Snapshots (gVisor) | B2 redis 50k keys, live writes | 10 | 10 (inferred) |",
 		"| 10/10 | 10/10 | 0/10 (0%) | 0 |",
 		"| CRIU (runc) | B3 sparse | 2 (1 wedged) | 0 | n/r | n/r | n/r | 30 s / 30 s | n/r | n/r | 1/1 (100%) | n/r (no /metrics scrape) |",
 		"## How each column is measured",
@@ -255,9 +263,71 @@ func TestColdStartWithoutAppPause(t *testing.T) {
 	if err := WriteBenchmarkMarkdown(&b, "t", rs, rows, nil); err != nil {
 		t.Fatal(err)
 	}
-	want := "| CRIU (runc) | B1 busybox counter | 10 | 9 | 6 s / 10 s (9 of 10) | 5.0 MiB | 3 s / 5 s (9 of 10) | 50 s / 100 s | 9/10 | n/r | 1/10 (10%) | 0 |"
+	want := "| CRIU (runc) | B1 busybox counter | 10 | 9 | 6 s / 10 s (9 of 10) | 5.0 MiB | 3 s / 5 s (9 of 10) | 50 s / 100 s | 9/10 | n/a | 1/10 (10%) | 0 |"
 	if !strings.Contains(b.String(), want) {
 		t.Errorf("markdown missing %q\n---\n%s", want, b.String())
+	}
+}
+
+func TestRestoredAndContinuityCells(t *testing.T) {
+	cases := []struct {
+		name     string
+		row      BenchRow
+		wantRest string
+		wantCont string
+	}{
+		{
+			name:     "CRIU verified, B1 scenario",
+			row:      BenchRow{Scenario: "B1 busybox counter", Restored: 10, InferredRestored: 0, ContN: 0},
+			wantRest: "10",
+			wantCont: "n/a",
+		},
+		{
+			name:     "gVisor inferred, B1 scenario",
+			row:      BenchRow{Scenario: "B1 busybox counter", Restored: 10, InferredRestored: 10, ContN: 0},
+			wantRest: "10 (inferred)",
+			wantCont: "n/a",
+		},
+		{
+			name:     "mixed restore evidence",
+			row:      BenchRow{Scenario: "B2 redis", Restored: 10, InferredRestored: 4, ContN: 10, ContPass: 10},
+			wantRest: "10 (4 inferred)",
+			wantCont: "10/10",
+		},
+		{
+			name:     "B2 scenario with missing continuity check",
+			row:      BenchRow{Scenario: "B2 redis", Restored: 10, InferredRestored: 0, ContN: 0},
+			wantRest: "10",
+			wantCont: "n/r",
+		},
+		{
+			name:     "B10 future scenario with missing continuity check",
+			row:      BenchRow{Scenario: "B10 future", Restored: 10, InferredRestored: 0, ContN: 0},
+			wantRest: "10",
+			wantCont: "n/r",
+		},
+		{
+			name:     "mixed-engine run with MixedChecks",
+			row:      BenchRow{Scenario: "B2 redis", Restored: 10, InferredRestored: 0, MixedChecks: true},
+			wantRest: "10",
+			wantCont: "n/a (mixed-engine run)",
+		},
+		{
+			name:     "0 restored",
+			row:      BenchRow{Scenario: "B1 busybox counter", Restored: 0, InferredRestored: 0},
+			wantRest: "0",
+			wantCont: "n/a",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restoredCell(tc.row); got != tc.wantRest {
+				t.Errorf("restoredCell = %q, want %q", got, tc.wantRest)
+			}
+			if got := continuityCell(tc.row); got != tc.wantCont {
+				t.Errorf("continuityCell = %q, want %q", got, tc.wantCont)
+			}
+		})
 	}
 }
 

@@ -210,7 +210,7 @@ details.explainer dd { margin: 2px 0 0 0; color: var(--ink-2); }
   </div>
   <figure class="viz">
     <figcaption><span class="t">Scenarios side by side</span>
-    <div class="c">"State verified" is the driver's app-level token check — the authoritative number. "Restore-signaled" counts only explicit engine restore signals reconstructed from the cluster watch.</div></figcaption>
+    <div class="c">"State verified" is the driver's app-level token check — the authoritative number. "Restore-signaled" counts restore signals (explicit engine annotations, or inferred by the controller after the stabilization window).</div></figcaption>
     <table>
       <thead><tr><th>scenario</th><th>attempts</th><th>state verified</th><th>restore-signaled</th><th>median gap</th><th>p90 e2e</th><th>wedged</th></tr></thead>
       <tbody>
@@ -222,8 +222,8 @@ details.explainer dd { margin: 2px 0 0 0; color: var(--ink-2); }
     <summary>How to read this report</summary>
     <div class="body"><dl>
       <dt>State verified / token check</dt><dd>The scenario driver plants a state token (e.g. a redis nonce, a monotonic counter with an instance ID) in the pod before migration and checks it in the replacement. SURVIVED means the token crossed intact — the strongest evidence of a live migration. SERVED means the replacement answered requests; used for apps that hold no verifiable state by design (nginx, memcached).</dd>
-      <dt>Restore-signaled</dt><dd>The migration engine explicitly annotated the replacement pod with its restore outcome. Counted from the cluster watch; weaker than a token check (it is the engine grading its own work).</dd>
-      <dt>Replaced (no signal)</dt><dd>The migration finished and a replacement pod appeared, but no engine signal proves the state was restored. Not counted as a restore.</dd>
+      <dt>Restore-signaled</dt><dd>The replacement pod carried a restore signal: an explicit annotation by the migration engine (CRIU), or inferred by the controller after the replacement stayed Ready without a restart across the stabilization window (GKE Pod Snapshots). Counted from the cluster watch; weaker than a token check (it is the engine/controller grading its own work).</dd>
+      <dt>Replaced (no signal)</dt><dd>The migration finished and a replacement pod appeared, but no restore signal proves the state was restored. Not counted as a restore.</dd>
       <dt>Service gap</dt><dd>Seconds between the source pod being deleted and the replacement reporting Ready. If the replacement was Ready before the source disappeared, the gap is 0.</dd>
       <dt>Snapshot ready / checkpoint + upload</dt><dd>Time from migration start until the checkpoint was taken and durably uploaded — only then is the source allowed to be evicted ("evict-allowed").</dd>
       <dt>Evict window</dt><dd>Time from snapshot-ready until the source pod was actually deleted.</dd>
@@ -268,11 +268,11 @@ details.explainer dd { margin: 2px 0 0 0; color: var(--ink-2); }
     {{if $r.AppRows}}
     <figure class="viz">
       <figcaption><span class="t">Outcome by application</span>
-      <div class="c">Terminal attempts per app. "Restored" requires an explicit engine restore signal; "replaced" means a replacement appeared but no signal proves the state came back. "Driver verified" joins the scenario driver's own checks.</div></figcaption>
+      <div class="c">Terminal attempts per app. "Restored" counts explicit engine restore signals and controller-inferred restores; "replaced" means a replacement appeared but no signal proves the state came back. "Driver verified" joins the scenario driver's own checks.</div></figcaption>
       <table>
         <thead><tr><th>application</th><th>attempts</th><th>restored</th><th>replaced (no signal)</th><th>cold start</th><th>failed</th><th>no replacement</th><th>wedged</th><th>restore-signaled</th><th>driver verified</th></tr></thead>
         <tbody>
-        {{range $r.AppRows}}<tr><td>{{.App}}</td><td>{{.Total}}</td><td>{{.Restored}}</td><td>{{.Replaced}}</td><td>{{.Cold}}</td><td>{{.Failed}}</td><td>{{.NoRepl}}</td><td>{{.Wedged}}</td><td><span class="status {{.Status}}">{{.Rate}}</span></td><td>{{.Verified}}</td></tr>{{end}}
+        {{range $r.AppRows}}<tr><td>{{.App}}</td><td>{{.Total}}</td><td>{{.RestoredCell}}</td><td>{{.Replaced}}</td><td>{{.Cold}}</td><td>{{.Failed}}</td><td>{{.NoRepl}}</td><td>{{.Wedged}}</td><td><span class="status {{.Status}}">{{.Rate}}</span></td><td>{{.Verified}}</td></tr>{{end}}
         </tbody>
       </table>
     </figure>

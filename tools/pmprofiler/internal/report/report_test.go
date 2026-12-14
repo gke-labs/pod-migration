@@ -261,3 +261,146 @@ func TestMigrationsTableShowsRestoreEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestInferredRestoresInHTMLReport(t *testing.T) {
+	r := &analyze.Run{
+		Scenario:    "B1 gVisor counter",
+		Populations: map[string]int{"measured": 2},
+		Outcomes:    map[string]int{analyze.OutcomeRestored: 2},
+		Migrations: []analyze.Migration{
+			{
+				PMJ: "pmj-1", Pod: "counter-0", Engine: "gke-pod-snapshots",
+				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
+			},
+			{
+				PMJ: "pmj-2", Pod: "counter-1", Engine: "gke-pod-snapshots",
+				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
+			},
+			{
+				PMJ: "pmj-warmup", Pod: "counter-warmup", Engine: "gke-pod-snapshots",
+				Outcome: analyze.OutcomeRestored, Restored: true, RestoreEvidence: analyze.EvidenceInferred,
+				Population: analyze.PopPreCollection,
+			},
+		},
+		Checks: []analyze.Check{
+			{Name: "state survived (counter)", Pass: true, Value: 1, Total: 1},
+		},
+	}
+
+	// 1. Verify appMatrix captures Inferred and formats RestoredCell
+	matrix := appMatrix(r.Migrations, r.Checks)
+	if len(matrix) != 1 {
+		t.Fatalf("appMatrix returned %d rows, want 1", len(matrix))
+	}
+	if matrix[0].Inferred != 2 || matrix[0].Restored != 2 {
+		t.Errorf("appMatrix row = %+v, want Restored=2, Inferred=2", matrix[0])
+	}
+	if cell := matrix[0].RestoredCell(); cell != "2 (inferred)" {
+		t.Errorf("appMatrix RestoredCell = %q, want '2 (inferred)'", cell)
+	}
+
+	// 2. Verify buildRunView reflects inferred restore rate and summary note
+	rv := buildRunView(r)
+	if !strings.Contains(rv.RestoredRate, "inferred") {
+		t.Errorf("buildRunView RestoredRate = %q, want inferred marker", rv.RestoredRate)
+	}
+	if len(rv.Summary) < 2 || !strings.Contains(rv.Summary[1].Note, "inferred restore") {
+		t.Errorf("buildRunView Summary[1].Note = %q, want 'inferred restore'", rv.Summary[1].Note)
+	}
+
+	// 3. Verify Generate emits inferred counts into the HTML report
+	out := filepath.Join(t.TempDir(), "report.html")
+	if err := Generate(out, "Inferred test", []*analyze.Run{r}, ""); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	wantTD := "<td>" + rv.RestoredRate + "</td>"
+	for _, want := range []string{
+		"all inferred",
+		"2 (inferred)",
+		wantTD,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("HTML missing %q", want)
+		}
+	}
+}
+
+func TestRestoredRate(t *testing.T) {
+	cases := []struct {
+		name     string
+		num, den int
+		inferred int
+		want     string
+	}{
+		{name: "zero attempts", num: 0, den: 0, inferred: 0, want: "–"},
+		{name: "zero attempts with inferred", num: 0, den: 0, inferred: 2, want: "–"},
+		{name: "all verified", num: 10, den: 10, inferred: 0, want: "100.0%"},
+		{name: "all inferred", num: 10, den: 10, inferred: 10, want: "100.0% (inferred)"},
+		{name: "partial inferred", num: 10, den: 10, inferred: 4, want: "100.0% (4 inferred)"},
+		{name: "partial rate with inferred", num: 8, den: 10, inferred: 3, want: "80.0% (3 inferred)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restoredRate(tc.num, tc.den, tc.inferred); got != tc.want {
+				t.Errorf("restoredRate(%d, %d, %d) = %q, want %q", tc.num, tc.den, tc.inferred, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRunViewZeroRestored(t *testing.T) {
+	r := &analyze.Run{
+		Scenario:    "B1 zero restore",
+		Populations: map[string]int{"measured": 2},
+		Outcomes:    map[string]int{analyze.OutcomeColdStart: 2},
+	}
+	rv := buildRunView(r)
+	if len(rv.Summary) < 2 || !strings.Contains(rv.Summary[1].Note, "0 of 2 attempts carried a restore signal") {
+		t.Errorf("buildRunView Summary[1].Note = %q, want '0 of 2 attempts carried a restore signal'", rv.Summary[1].Note)
+	}
+}
+
+func TestAppRowRestoredCell(t *testing.T) {
+	cases := []struct {
+		name string
+		row  AppRow
+		want string
+	}{
+		{name: "all verified", row: AppRow{Restored: 5, Inferred: 0}, want: "5"},
+		{name: "all inferred", row: AppRow{Restored: 5, Inferred: 5}, want: "5 (inferred)"},
+		{name: "partially inferred", row: AppRow{Restored: 5, Inferred: 2}, want: "5 (2 inferred)"},
+		{name: "zero restored", row: AppRow{Restored: 0, Inferred: 0}, want: "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.row.RestoredCell(); got != tc.want {
+				t.Errorf("RestoredCell() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoreSignalOverallTileInferred(t *testing.T) {
+	runs := []RunView{
+		{Outcomes: map[string]int{"restored": 10}},
+	}
+	tile := restoreSignalOverallTile(runs, 10, 10, 10)
+	if !strings.Contains(tile.Note, "all inferred") {
+		t.Errorf("expected tile note to mention 'all inferred', got: %q", tile.Note)
+	}
+
+	tileMixed := restoreSignalOverallTile(runs, 10, 4, 10)
+	if !strings.Contains(tileMixed.Note, "4 inferred") {
+		t.Errorf("expected tile note to mention '4 inferred', got: %q", tileMixed.Note)
+	}
+
+	tileExplicit := restoreSignalOverallTile(runs, 10, 0, 10)
+	if !strings.Contains(tileExplicit.Note, "explicit engine restore signal") {
+		t.Errorf("expected tile note to mention 'explicit engine restore signal', got: %q", tileExplicit.Note)
+	}
+}
