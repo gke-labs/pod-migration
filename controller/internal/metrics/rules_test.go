@@ -349,7 +349,7 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 				for annoKey, annoVal := range rule.Annotations {
 					for _, match := range invalidAnnotationTemplateRegex.FindAllStringSubmatch(annoVal, -1) {
 						field := match[1]
-						if field != "Labels" && field != "ExternalLabels" && field != "Value" {
+						if field != "Labels" && field != "ExternalLabels" && field != "ExternalURL" && field != "Value" {
 							t.Errorf("alert %q: annotation %q contains invalid template reference %q; Prometheus alert annotations must use {{$labels.%s}} or {{.Labels.%s}}", rule.Alert, annoKey, match[0], field, field)
 						}
 					}

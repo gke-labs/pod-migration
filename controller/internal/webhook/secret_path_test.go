@@ -131,7 +131,7 @@ func TestSecretPathServer_ServesEachWebhookOnlyAtItsSecretPath(t *testing.T) {
 			body := rec.Body.String()
 			for _, leak := range []string{testEvictionSecret[:16], testMutatingSecret[:16], "pod-eviction", "scheduling-gate"} {
 				if strings.Contains(body, leak) {
-					t.Errorf("404 body %q echoes the path", body)
+					t.Errorf("response body %q echoes the path", body)
 				}
 			}
 		})

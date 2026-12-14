@@ -230,7 +230,7 @@ if [[ "${HAS_EVICTION}" -eq 1 ]]; then
         local other="mutating"
         if [[ "${which}" == "mutating" ]]; then other="eviction"; fi
         local other_val
-        if ! rotating "${other}" && other_val="$(cluster_value "${other}" 2>/dev/null || true)" && ! valid "${other_val}"; then
+        if other_val="$(cluster_value "${other}" 2>/dev/null)" && ! valid "${other_val}"; then
           echo "ERROR: the ${SECRET_NAME} Secret has no valid ${which} or ${other} key: pass --rotate both to give them new values" >&2
           exit 1
         fi

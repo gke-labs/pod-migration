@@ -43,7 +43,7 @@ If the webhook configurations are updated before the controller replicas have re
 | `veviction` (eviction)        | eviction | `Ignore`        | The eviction goes ahead without a migration (a cold eviction).                                                                 |
 | `mpodgate` (gVisor Pods)      | mutating | `Fail`          | Creating a gVisor Pod in a managed namespace is refused. Workload controllers retry.                                           |
 | `mpodgate-runc` (other Pods)  | mutating | `Ignore`        | The Pod is created without the scheduling gate; a replacement starts cold.                                                     |
-| `mpodstatus` (Job Pod status) | mutating | `Ignore`        | A migrating Job Pod's exit code isn't rewritten, so it counts toward `backoffLimit`.                                           |
+| `mpodstatus` (Job Pod status) | mutating | `Ignore`        | A migrating Job Pod's exit code isn't rewritten: the Job counts the Pod as succeeded and doesn't recreate it.                  |
 | `mpodfence` (fenced Pods)     | mutating | `Fail`          | A fenced source Pod's status updates are refused: it stays NotReady and can't finish deleting until the webhook answers again. |
 
 Only the webhooks of the rotated secret are affected. Updating the Secret first and confirming that all replicas have reloaded avoids this window, subject to the two operational limits above (applying the webhook configurations before the grace period expires, and avoiding replica restarts mid-rotation).
@@ -249,13 +249,13 @@ During a rotation, replicas reload within minutes and accept previous secrets du
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller
    ```
 3. If they don't agree, a manifest was applied with other values, or without its placeholders filled in. Fill it in again with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values. If it reports that the Secret has no valid key, pass `--rotate` with the key it names, or `both`. Apply the Secret, wait for reload, and apply the configurations as in Step 3.
-4. If they agree and every replica has reloaded the secret, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting webhook access with NetworkPolicy](../webhook-network-policy.md)).
+4. If they agree and every replica has reloaded the secret, the requests don't come from the API server. Where your cluster enforces NetworkPolicy, allow only the control plane to reach the controller's webhook port, 9443 (see [Restricting the webhook port](../webhook-network-policy.md)).
 
 ## 8. If Unexpected Requests Reach the Webhooks
 
 The `PodMigrationWebhookUnexpectedRequests` alert (`info`) fires when, for 30 minutes, requests for a webhook that carry another secret keep getting a `404` while other calls to the same webhook succeed, or requests keep arriving on other paths (`webhook="unknown"`), a webhook's path without a secret included. A rotation's minute or two of rejected calls doesn't reach the alert.
 
-1. Check that the webhook configurations and the Secret agree, as in [Verification](#4-verification) step 1. If the webhook configurations were reverted to plain paths without secrets, requests to those bare paths are rejected with `webhook="unknown"` (and never match `PodMigrationWebhookRequestsRejected`). Re-apply the configurations with `patches/fill-webhook-path-secrets.sh` as in Step 2 and Step 3.
+1. Check that the webhook configurations and the Secret agree, as in [Verification](#4-verification) step 1 (if the webhook configurations were reverted to plain paths without secrets, both `grep` counts print `0`, and requests to those bare paths are rejected with `webhook="unknown"`). Fill in the manifest again with `patches/fill-webhook-path-secrets.sh` without `--rotate`, which keeps the Secret's values, then apply as in Step 3.
 2. A controller replica may have failed to reload the Secret. Check replica logs for reload errors (`failed to reload webhook path secrets`), or restart the deployment to force a clean reload:
    ```bash
    kubectl -n pod-migration-system rollout restart deployment/pod-migration-controller

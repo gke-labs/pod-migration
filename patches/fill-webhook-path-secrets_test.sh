@@ -35,8 +35,10 @@ C1="1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c"
 # The fake kubectl answers only the exact calls the script should make, for a
 # cluster whose pod-migration-webhook-path Secret is FAKE_STATE:
 #   both           the Secret holds FAKE_EVICTION and FAKE_MUTATING
+#   all            the Secret holds FAKE_EVICTION, FAKE_MUTATING, and FAKE_CRIU
 #   eviction-only  the Secret has no mutating key
 #   both-invalid   the Secret holds placeholders for both keys
+#   criu-invalid   the Secret holds placeholders for all keys (or FAKE_CRIU_STATE)
 #   none           no Secret and no webhook configuration (a new cluster)
 #   none-plain     no Secret, webhook configuration on plain paths (an
 #                  install from before the webhook path secrets)
@@ -290,6 +292,8 @@ check_filled "Secret without a mutating key, --rotate mutating" "${E1}" "$(secre
 
 if run both-invalid; then fail "Secret with both keys invalid: succeeded"; fi
 check_refused "Secret with both keys invalid" "has no valid eviction or mutating key: pass --rotate both"
+if run both-invalid --rotate eviction; then fail "Secret with both keys invalid, --rotate eviction: succeeded"; fi
+check_refused "Secret with both keys invalid, --rotate eviction" "has no valid mutating or eviction key: pass --rotate both"
 run both-invalid --rotate both || fail "Secret with both keys invalid, --rotate both: exit $?"
 check_filled "Secret with both keys invalid, --rotate both" "$(secret_in_output eviction)" "$(secret_in_output mutating)"
 
@@ -386,7 +390,7 @@ if run none --rotate ""; then fail "empty --rotate value: succeeded"; fi
 check_refused "empty --rotate value" "--rotate needs eviction, mutating, criu, both or all"
 
 # 10. No secret variable is passed as a command argument in the target script.
-if grep -nE '\<(sed|awk|kubectl|cat|grep|printf|echo)[[:space:]]+.*\$[{]?(EVICTION_SECRET|MUTATING_SECRET|CRIU_SECRET|RESOLVED)(}|[^a-zA-Z0-9_]|$)' "${TARGET}" | grep -v 'awk '\''{'; then
+if grep -nE '\<(sed|awk|kubectl|cat|grep|printf|echo)[[:space:]]+.*\$[{]?(EVICTION_SECRET|MUTATING_SECRET|CRIU_SECRET|RESOLVED)(}|[^a-zA-Z0-9_]|$)' "${TARGET}"; then
   fail "secret variable passed directly as command argument in ${TARGET}"
 fi
 
