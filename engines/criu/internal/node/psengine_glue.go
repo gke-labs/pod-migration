@@ -35,6 +35,7 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/errdefs"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -262,6 +263,15 @@ func (r *Node) PSEngineIsSiblingRunning(ctx context.Context, snapshotName string
 		return false, nil
 	}
 	return r.Restorer.IsRunning(ctx, migrationName)
+}
+
+// PSEngineRestoredSnapshot returns the snapshot that this node restored into
+// the pod with the given namespace and UID, or "" if it restored none.
+func (r *Node) PSEngineRestoredSnapshot(ctx context.Context, podNamespace string, podUID types.UID) (string, error) {
+	if r.Restorer == nil {
+		return "", nil
+	}
+	return r.Restorer.restoredSnapshot(ctx, podNamespace, podUID)
 }
 
 // PSEngineSignalHolder sends a signal (e.g. syscall.SIGINT) to the holder container process.

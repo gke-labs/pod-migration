@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -461,4 +462,8 @@ func (a *nodeOpsAdapter) IsSiblingRunning(ctx context.Context, in psengine.Resto
 
 func (a *nodeOpsAdapter) SignalHolder(ctx context.Context, in psengine.RestoreInputs, sig int) error {
 	return a.n.PSEngineSignalHolder(ctx, in.PodNamespace, in.TargetPod, in.TargetPodUID, in.ContainerName, sig)
+}
+
+func (a *nodeOpsAdapter) RestoredSnapshot(ctx context.Context, in psengine.RestoreInputs) (string, error) {
+	return a.n.PSEngineRestoredSnapshot(ctx, in.PodNamespace, types.UID(in.TargetPodUID))
 }
