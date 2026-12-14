@@ -585,6 +585,74 @@ func TestFenceSource_WaitsForInProgressDownsize(t *testing.T) {
 	}
 }
 
+// TestFenceSource_WaitsForInProgressDownsize_LimitsOnly verifies that fenceSource pauses and waits
+// when requests are identical between spec and status, but limits have been downsized in spec
+// and not yet enacted in status by kubelet (#332). This pins the limits != 0 comparison.
+func TestFenceSource_WaitsForInProgressDownsize_LimitsOnly(t *testing.T) {
+	source := fenceTestSource(fenceTestCID, 0)
+	// Spec requests are identical to status (500m / 2Gi), but limits downsized from 16Gi to 4Gi
+	source.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("4Gi"),
+		},
+	}
+	// Status reflects matching requests, but pre-downsize limits (status ahead of spec)
+	source.Status.ContainerStatuses[0].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("16Gi"),
+		},
+	}
+	source.Status.Resize = ""
+
+	f := newFenceFixture(t, interceptor.Funcs{}, source, fenceTestSnapshottingJob())
+
+	// First pass: must fail waiting for limits downsize to be enacted and NOT trigger checkpoint
+	_, err := f.reconcile(t)
+	if err == nil {
+		t.Fatal("expected reconcile to fail waiting for in-progress limits downsize, got nil")
+	}
+	if !strings.Contains(err.Error(), "waiting for pending or in-progress resize") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if f.provider.ensureCalls != 0 {
+		t.Fatalf("EnsureTrigger calls = %d, want 0 while limits downsize is in progress", f.provider.ensureCalls)
+	}
+
+	// Now simulate kubelet finishing downsize actuation: status limits match spec
+	pod := f.pod(t)
+	pod.Status.ContainerStatuses[0].Resources.Limits = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("4Gi"),
+	}
+	if err := f.client.Status().Update(context.Background(), pod); err != nil {
+		t.Fatalf("failed to update pod status: %v", err)
+	}
+
+	// Second pass: now succeeds and captures enacted limits
+	if _, err := f.reconcile(t); err != nil {
+		t.Fatalf("second Reconcile failed: %v", err)
+	}
+	if f.provider.ensureCalls != 1 {
+		t.Fatalf("EnsureTrigger calls = %d, want 1", f.provider.ensureCalls)
+	}
+	job := f.job(t)
+	if len(job.Status.OriginContainerResources) != 1 {
+		t.Fatalf("len(OriginContainerResources) = %d, want 1", len(job.Status.OriginContainerResources))
+	}
+	rec := job.Status.OriginContainerResources[0]
+	limMem := rec.Limits[corev1.ResourceMemory]
+	if limMem.Cmp(resource.MustParse("4Gi")) != 0 {
+		t.Errorf("record.Limits[memory] = %v, want 4Gi", limMem)
+	}
+}
+
 // TestFenceSource_CapturesResizeAdmittedInGap verifies that re-reading the source pod
 // after labeling it fenced captures a resize admitted right before the fence was applied (#332 item 3).
 func TestFenceSource_CapturesResizeAdmittedInGap(t *testing.T) {

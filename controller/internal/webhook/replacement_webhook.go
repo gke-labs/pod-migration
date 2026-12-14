@@ -385,8 +385,8 @@ func resourceListsEqual(a, b corev1.ResourceList) bool {
 
 // restoreOriginContainerResources restores the recorded source pod container requests
 // and limits onto the replacement pod's matching containers (#332). This guarantees that
-// even if downstream mutating webhooks (such as Vertical Pod Autoscaler) size new pods from
-// their current recommendations, warm replacement pods preserve the exact resource allocations
+// even if downstream mutating webhooks or LimitRange defaults size new pods or inject
+// default limits, warm replacement pods preserve the exact resource allocations
 // under which their checkpoints were taken.
 func restoreOriginContainerResources(pod *corev1.Pod, originResources []pmv1alpha1.ContainerResourceRecord) int {
 	if pod == nil || len(originResources) == 0 {

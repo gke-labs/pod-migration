@@ -1867,10 +1867,10 @@ func TestRestoreOriginContainerResources(t *testing.T) {
 	}
 }
 
-// TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNone tests that
-// when an origin pod had no limits (Burstable/BestEffort) or no pod-level limits, any
-// limits injected by downstream VPA mutating webhooks are cleared on the warm replacement pod (#332).
-func TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNone(t *testing.T) {
+// TestRestoreOriginContainerResources_ClearsInjectedLimitsWhenOriginHadNone tests that
+// when an origin pod had no limits (e.g. Burstable) or no pod-level limits, any
+// limits injected by LimitRange defaults or mutating webhooks are cleared on the warm replacement pod (#332).
+func TestRestoreOriginContainerResources_ClearsInjectedLimitsWhenOriginHadNone(t *testing.T) {
 	originRecs := []pmv1alpha1.ContainerResourceRecord{
 		{
 			Name: "burstable",
@@ -1881,9 +1881,11 @@ func TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNon
 			Limits: corev1.ResourceList{},
 		},
 		{
-			Name:     "besteffort",
+			Name:     "limitsonly",
 			Requests: corev1.ResourceList{},
-			Limits:   corev1.ResourceList{},
+			Limits: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("2Gi"),
+			},
 		},
 		{
 			Name: "",
@@ -1911,13 +1913,21 @@ func TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNon
 					},
 				},
 				{
-					Name: "besteffort",
+					Name: "limitsonly",
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("200m"),
 						},
 						Limits: corev1.ResourceList{
-							corev1.ResourceMemory: resource.MustParse("512Mi"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+				{
+					Name: "untracked",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("100m"),
 						},
 					},
 				},
@@ -1935,7 +1945,7 @@ func TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNon
 
 	restored := restoreOriginContainerResources(pod, originRecs)
 	if restored != 3 {
-		t.Fatalf("restoreOriginContainerResources returned %d, want 3 (burstable + besteffort + pod-level mutated)", restored)
+		t.Fatalf("restoreOriginContainerResources returned %d, want 3 (burstable + limitsonly + pod-level mutated)", restored)
 	}
 
 	// Burstable container limits must be cleared
@@ -1947,13 +1957,19 @@ func TestRestoreOriginContainerResources_ClearsVPAInjectedLimitsWhenOriginHadNon
 		t.Errorf("burstable request CPU = %v, want 500m", bContainer.Resources.Requests[corev1.ResourceCPU])
 	}
 
-	// Besteffort container requests and limits must both be cleared
-	beContainer := pod.Spec.Containers[1]
-	if len(beContainer.Resources.Requests) != 0 {
-		t.Errorf("besteffort requests = %v, want empty/nil", beContainer.Resources.Requests)
+	// Limits-only container requests must be cleared, limits preserved
+	loContainer := pod.Spec.Containers[1]
+	if len(loContainer.Resources.Requests) != 0 {
+		t.Errorf("limitsonly requests = %v, want empty/nil", loContainer.Resources.Requests)
 	}
-	if len(beContainer.Resources.Limits) != 0 {
-		t.Errorf("besteffort limits = %v, want empty/nil", beContainer.Resources.Limits)
+	if loContainer.Resources.Limits[corev1.ResourceMemory] != resource.MustParse("2Gi") {
+		t.Errorf("limitsonly limit memory = %v, want 2Gi", loContainer.Resources.Limits[corev1.ResourceMemory])
+	}
+
+	// Untracked container without origin record must remain untouched
+	utContainer := pod.Spec.Containers[2]
+	if utContainer.Resources.Requests[corev1.ResourceCPU] != resource.MustParse("100m") {
+		t.Errorf("untracked requests CPU = %v, want 100m", utContainer.Resources.Requests[corev1.ResourceCPU])
 	}
 
 	// Pod-level limits must be cleared
