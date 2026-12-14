@@ -21,7 +21,7 @@ Snapshot storage is the critical state persistence medium connecting the source 
 
 Storage failures typically fall into four buckets:
 
-1. **IAM & Workload Identity Misconfigurations:** The service account bound to the source pod, or the CRIU node agent's or engine controller's service account, lacks `roles/storage.objectUser` or `roles/storage.bucketViewer` on the target bucket (`gs://<bucket>/path`). For the CRIU engine, that includes a bucket that grants an earlier UID of one of them, after it was deleted and created again.
+1. **IAM & Workload Identity Misconfigurations:** The service account bound to the source pod, or the CRIU node agent's or engine controller's service account, lacks `roles/storage.objectUser` or `roles/storage.bucketViewer` on the target bucket (`gs://<bucket>/path`). That includes a bucket that grants an earlier UID of one of them, after it was deleted and created again: the CRIU engine's bucket and a bucket from `patches/setup-storage.sh` grant by UID. For the latter, it also includes a Pod that runs as a KSA of the `default` namespace that `GKE_SERVICE_ACCOUNTS` doesn't list.
 2. **Premature Bucket Lifecycle Garbage Collection:** An aggressive GCS Object Lifecycle Rule (e.g. `Delete after 1 day` or `Age > 0 days`) purged the snapshot file while a pod was queued for restore.
 3. **Storage Quota & Rate Limiting:** High-frequency migration drains generated hundreds of concurrent multipart uploads, exceeding GCS bucket QPS or regional API quotas.
 4. **Egress NetworkPolicy / Firewall Blocks:** Egress to Google APIs (`storage.googleapis.com:443`) or the cluster's internal storage endpoint was restricted by network policies applied to the namespace.
@@ -88,17 +88,18 @@ Verify that lifecycle rules do not delete objects with age < 7 days. Pod migrati
 
 For GKE Workload Identity environments:
 
-1. Grant storage access on the target bucket:
+1. Grant storage access on the target bucket to the workload's KSA by its UID. Don't grant it by namespace and name (`.../subject/ns/<namespace>/sa/<ksa-name>`): every cluster of the project shares the Workload Identity pool, so that also matches same-named KSAs in the project's other clusters. If the KSA was deleted and created again, its UID changed: grant the new one, and remove the grant to the old one.
    ```bash
+   KSA_UID=$(kubectl --context=<CONTEXT> -n <namespace> get serviceaccount <ksa-name> -o jsonpath='{.metadata.uid}')
    gcloud storage buckets add-iam-policy-binding gs://<bucket-name> \
-     --member="principal://iam.googleapis.com/projects/<PROJECT_NUM>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/<namespace>/sa/<ksa-name>" \
+     --member="principal://iam.googleapis.com/projects/<PROJECT_NUM>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/kubernetes.serviceaccount.uid/${KSA_UID}" \
      --role="roles/storage.objectUser"
    ```
-2. For quick development/testing cluster fixes, rerun the bundled setup script:
+2. For a bucket from the bundled setup script, rerun it instead, with the context of the cluster that uses the bucket, and the KSAs that need it in `GKE_SERVICE_ACCOUNTS` (`default,pm-test-ksa` unless you set it). If one of them was deleted and created again, the script lists the grant to its old UID, with the command that removes it, and exits without changing anything: remove it and run the script again.
    ```bash
-   ./patches/setup-storage.sh <PROJECT_ID> [bucket-name]
+   GKE_KUBE_CONTEXT=<CONTEXT> ./patches/setup-storage.sh <PROJECT_ID> [bucket-name]
    ```
-3. For the CRIU engine's bucket, don't grant by namespace and name as in step 1, which same-named service accounts in the project's other clusters match too. Rerun its setup script instead, which grants the engine's two service accounts by UID (see "Storage credentials" in `engines/criu/README.md`):
+3. For the CRIU engine's bucket, don't grant by hand as in step 1. Rerun its setup script instead, which grants the engine's two service accounts by UID (see "Storage credentials" in `engines/criu/README.md`):
    ```bash
    CRIU_KUBE_CONTEXT=<CONTEXT> ./patches/setup-criu-storage.sh <PROJECT_ID> <bucket-name>
    ```

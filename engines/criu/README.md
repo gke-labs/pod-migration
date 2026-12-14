@@ -730,7 +730,7 @@ archive from being restored (see [Archive signing](#archive-signing)), but
 not anyone from reading one. That rules out:
 
 - GKE Pod Snapshots' bucket, as `patches/setup-storage.sh` sets it up: it
-  grants every service account in the `default` namespace, and the GKE
+  grants workload service accounts of the `default` namespace, and the GKE
   service agent.
 - A new bucket's default policy, which grants the project's Owners and
   Editors (`roles/storage.legacyBucketOwner` and
