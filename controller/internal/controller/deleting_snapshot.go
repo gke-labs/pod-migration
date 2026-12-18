@@ -240,21 +240,12 @@ func (r *PodMigrationJobReconciler) failSnapshotGone(ctx context.Context, req ct
 // If completed, and the source is fenced, the same write keeps it fenced
 // (FenceKept), for why.
 func (r *PodMigrationJobReconciler) failUnrestorableSnapshot(ctx context.Context, req ctrl.Request, job, origJob *pmv1alpha1.PodMigrationJob, reason, message string, completed bool, why string) (ctrl.Result, error) {
-	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-	now := metav1.Now()
-	job.Status.CompletionTime = &now
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: job.Generation,
-	})
+	var extraConditions []metav1.Condition
 	kept := false
 	if fenced := meta.FindStatusCondition(job.Status.Conditions, ConditionSourceFenced); completed && fenced != nil &&
 		fenced.Status == metav1.ConditionTrue && fenced.Reason == util.ReasonFenced {
 		kept = true
-		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
+		extraConditions = append(extraConditions, metav1.Condition{
 			Type:               ConditionSourceFenced,
 			Status:             metav1.ConditionTrue,
 			Reason:             util.ReasonFenceKept,
@@ -262,13 +253,13 @@ func (r *PodMigrationJobReconciler) failUnrestorableSnapshot(ctx context.Context
 			ObservedGeneration: job.Generation,
 		})
 	}
-	if err := r.patchStatus(ctx, job, origJob); err != nil {
+	if err := r.failJob(ctx, job, origJob, failJobOptions{
+		Reason:          reason,
+		Message:         message,
+		ExtraConditions: extraConditions,
+	}); err != nil {
 		return r.handleStatusError(ctx, err, "Failed to update job status to Failed for an unrestorable snapshot")
 	}
-	metrics.MarkPMJInactive(req.NamespacedName.String())
-	metrics.RecordOutcome("failed")
-	r.recordPreviousPhaseDuration(job, pmv1alpha1.PodMigrationJobPhaseSnapshotting)
-	r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "%s", message)
 	if kept {
 		metrics.RecordSourceFence("kept")
 		r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "SourceKeptFenced", "The source stays fenced: %s", why)
