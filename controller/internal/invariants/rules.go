@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 	"github.com/gke-labs/pod-migration/controller/internal/restore"
@@ -94,48 +95,6 @@ var DefaultRules = []Rule{
 	NewDebouncedRule(RuleI10(), 3, 30*time.Second),
 	NewDebouncedRule(RuleI11(), 3, 30*time.Second),
 	RuleI12(),
-}
-
-func allPMJs(s *ReconcileSnapshot) []pmv1alpha1.PodMigrationJob {
-	if s == nil {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(s.NamespacePMJs)+1)
-	var out []pmv1alpha1.PodMigrationJob
-	if s.PrimaryPMJ != nil && s.PrimaryPMJ.Name != "" {
-		key := s.PrimaryPMJ.Namespace + "/" + s.PrimaryPMJ.Name
-		seen[key] = struct{}{}
-		out = append(out, *s.PrimaryPMJ)
-	}
-	for _, job := range s.NamespacePMJs {
-		key := job.Namespace + "/" + job.Name
-		if _, ok := seen[key]; !ok {
-			seen[key] = struct{}{}
-			out = append(out, job)
-		}
-	}
-	return out
-}
-
-func allPods(s *ReconcileSnapshot) []corev1.Pod {
-	if s == nil {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(s.NamespacePods)+1)
-	var out []corev1.Pod
-	if s.PrimaryPod != nil && s.PrimaryPod.Name != "" {
-		key := s.PrimaryPod.Namespace + "/" + s.PrimaryPod.Name
-		seen[key] = struct{}{}
-		out = append(out, *s.PrimaryPod)
-	}
-	for _, p := range s.NamespacePods {
-		key := p.Namespace + "/" + p.Name
-		if _, ok := seen[key]; !ok {
-			seen[key] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // IsTerminalPhase reports whether phase is a terminal PodMigrationJobPhase.
@@ -232,7 +191,7 @@ func inspectPodRestoreOrder(s *ReconcileSnapshot, engineName string, pod *corev1
 // assigned-pmj annotation), named as effectiveJobEngineName names it, and
 // whether that job is in jobByKey. Without a job in the snapshot, it returns
 // "" and false, and callers accept the restore order of any registered engine.
-func assignedJobEngine(jobByKey map[string]pmv1alpha1.PodMigrationJob, pod *corev1.Pod) (string, bool) {
+func assignedJobEngine(jobByKey map[string]*pmv1alpha1.PodMigrationJob, pod *corev1.Pod) (string, bool) {
 	if pod == nil || pod.Annotations == nil {
 		return "", false
 	}
@@ -244,7 +203,7 @@ func assignedJobEngine(jobByKey map[string]pmv1alpha1.PodMigrationJob, pod *core
 	if !ok {
 		return "", false
 	}
-	return effectiveJobEngineName(&job), true
+	return effectiveJobEngineName(job), true
 }
 
 // restoreKeyProbe is a snapshot name that no engine orders. readsRestoreKey
@@ -365,9 +324,8 @@ func restoresJobSnapshot(s *ReconcileSnapshot, engineName, snapshotRef string, p
 // job other than job that was created at or after it, so that the pod was
 // migrated again. Creation timestamps have one-second resolution, so a job
 // created in the same second counts.
-func migratedAgain(job *pmv1alpha1.PodMigrationJob, targeting []pmv1alpha1.PodMigrationJob) bool {
-	for i := range targeting {
-		other := &targeting[i]
+func migratedAgain(job *pmv1alpha1.PodMigrationJob, targeting []*pmv1alpha1.PodMigrationJob) bool {
+	for _, other := range targeting {
 		if other.Name != job.Name && !other.CreationTimestamp.Before(&job.CreationTimestamp) {
 			return true
 		}
@@ -402,29 +360,34 @@ func restoreVerified(job *pmv1alpha1.PodMigrationJob) bool {
 // consumed job's engine.
 func EvaluateI1(s *ReconcileSnapshot) []Violation {
 	var violations []Violation
-	jobs := allPMJs(s)
-	pods := allPods(s)
-
-	jobByKey := make(map[string]pmv1alpha1.PodMigrationJob, len(jobs))
-	for _, j := range jobs {
-		jobByKey[j.Namespace+"/"+j.Name] = j
-	}
+	idx := s.getIndex()
+	jobs := idx.jobs
+	pods := idx.pods
+	jobByKey := idx.jobByKey
 
 	// consumers maps a snapshot name to the orders to restore it seen so far,
 	// with the pod (UID, or namespace/name without one) that carries each.
 	type consumer struct {
-		order snapshotOrder
-		podID string
+		order  snapshotOrder
+		podID  string
+		podIdx int
 	}
 	consumers := make(map[string][]consumer)
 	// podOrders[i] holds the orders counted for pods[i], and jobKnown[i] whether
 	// its job is in the snapshot; the rebind check below reads them again.
 	podOrders := make([][]snapshotOrder, len(pods))
 	jobKnown := make([]bool, len(pods))
-	for i := range pods {
-		pod := &pods[i]
+	// When RestoreOrders is provided and a pod's job is not in the snapshot,
+	// its order for a specific consumed job's engine might not be the first
+	// order returned by inspectPodRestoreOrder(s, "", pod). Track such pods
+	// separately so the common case stays O(1) per job via consumers[snap].
+	var unknownJobPods []int
+	for i, pod := range pods {
 		engName, known := assignedJobEngine(jobByKey, pod)
 		podOrders[i], jobKnown[i] = restoredSnapshots(s, engName, pod), known
+		if !known && s != nil && s.RestoreOrders != nil {
+			unknownJobPods = append(unknownJobPods, i)
+		}
 		podID := string(pod.UID)
 		if podID == "" {
 			podID = pod.Namespace + "/" + pod.Name
@@ -443,38 +406,80 @@ func EvaluateI1(s *ReconcileSnapshot) []Violation {
 					break
 				}
 			}
-			consumers[order.snap] = append(consumers[order.snap], consumer{order: order, podID: podID})
+			consumers[order.snap] = append(consumers[order.snap], consumer{order: order, podID: podID, podIdx: i})
 		}
 	}
 
-	for _, job := range jobs {
-		if job.Status.Consumed && job.Status.GateReleased && job.Status.SnapshotRef != "" {
-			engName := effectiveJobEngineName(&job)
-			for i := range pods {
-				pod := &pods[i]
-				if job.Status.RestoredPodUID != "" &&
-					string(pod.UID) != "" &&
-					string(pod.UID) != job.Status.RestoredPodUID &&
-					restoresJobSnapshot(s, engName, job.Status.SnapshotRef, pod, jobKnown[i], podOrders[i]) {
-					// The rebound pod is the one about to restore the consumed
-					// snapshot, so report against the job it is attached to when
-					// it has one; strict mode fails only the job a violation names (#198).
-					owner := job.Name
-					if pod.Annotations != nil && pod.Annotations[AnnotationAssignedPMJ] != "" {
-						owner = pod.Annotations[AnnotationAssignedPMJ]
-					}
-					violations = append(violations, Violation{
-						InvariantID:   "I1",
-						InvariantName: "AtMostOnceRestore",
-						Reason:        "ConsumedSnapshotReboundAfterGateRelease",
-						Message: fmt.Sprintf("PMJ %s/%s already released gate for consumer UID %q on snapshot %q, but pod %s (UID %q) is bound to the same snapshot",
-							job.Namespace, job.Name, job.Status.RestoredPodUID, job.Status.SnapshotRef, pod.Name, pod.UID),
-						Namespace: job.Namespace,
-						PMJName:   owner,
-						PodName:   pod.Name,
-					})
+	var unknownByEngine map[string]map[string][]int
+	unknownFor := func(engName, snap string) []int {
+		if len(unknownJobPods) == 0 {
+			return nil
+		}
+		bySnap, ok := unknownByEngine[engName]
+		if !ok {
+			bySnap = make(map[string][]int)
+			for _, i := range unknownJobPods {
+				if pods[i].UID == "" {
+					continue
+				}
+				if got, bypass, present := inspectPodRestoreOrder(s, engName, pods[i]); present && !bypass && got != "" {
+					bySnap[got] = append(bySnap[got], i)
 				}
 			}
+			if unknownByEngine == nil {
+				unknownByEngine = make(map[string]map[string][]int, 2)
+			}
+			unknownByEngine[engName] = bySnap
+		}
+		return bySnap[snap]
+	}
+	usesOrders := s != nil && s.RestoreOrders != nil
+
+	var candidates []int
+	for _, job := range jobs {
+		if !job.Status.Consumed || !job.Status.GateReleased || job.Status.SnapshotRef == "" || job.Status.RestoredPodUID == "" {
+			continue
+		}
+		engName := effectiveJobEngineName(job)
+		candidates = candidates[:0]
+		last := -1
+		for _, c := range consumers[job.Status.SnapshotRef] {
+			if c.podIdx == last || (usesOrders && !jobKnown[c.podIdx]) {
+				continue
+			}
+			last = c.podIdx
+			candidates = append(candidates, c.podIdx)
+		}
+		if usesOrders && len(unknownJobPods) > 0 {
+			candidates = append(candidates, unknownFor(engName, job.Status.SnapshotRef)...)
+			if len(candidates) > 1 {
+				slices.Sort(candidates)
+			}
+		}
+		for _, i := range candidates {
+			pod := pods[i]
+			if string(pod.UID) == "" ||
+				string(pod.UID) == job.Status.RestoredPodUID ||
+				!restoresJobSnapshot(s, engName, job.Status.SnapshotRef, pod, jobKnown[i], podOrders[i]) {
+				continue
+			}
+			// The rebound pod is the one about to restore the consumed
+			// snapshot, so report against the job it is attached to when
+			// it has one; strict mode fails only the job a violation names (#198).
+			owner := job.Name
+			if pod.Annotations != nil && pod.Annotations[AnnotationAssignedPMJ] != "" {
+				owner = pod.Annotations[AnnotationAssignedPMJ]
+			}
+			violations = append(violations, Violation{
+				InvariantID:   "I1",
+				InvariantName: "AtMostOnceRestore",
+				Reason:        "ConsumedSnapshotReboundAfterGateRelease",
+				Message: fmt.Sprintf("PMJ %s/%s already released gate for consumer UID %q on snapshot %q, but pod %s (UID %q) is bound to the same snapshot",
+					job.Namespace, job.Name, job.Status.RestoredPodUID, job.Status.SnapshotRef, pod.Name, pod.UID),
+				Namespace: job.Namespace,
+				PMJName:   owner,
+				PodName:   pod.Name,
+			})
 		}
 	}
 	return violations
@@ -501,27 +506,32 @@ func EvaluateI1(s *ReconcileSnapshot) []Violation {
 // sandbox of every gVisor pod, and can restore a leftover snapshot without it (#151).
 func EvaluateI2(s *ReconcileSnapshot) []Violation {
 	var violations []Violation
-	jobs := allPMJs(s)
-	pods := allPods(s)
+	idx := s.getIndex()
+	jobs := idx.jobs
+	pods := idx.pods
+	podByKey := idx.podByKey
+	jobByKey := idx.jobByKey
 
-	podByKey := make(map[string]corev1.Pod, len(pods))
-	for _, p := range pods {
-		podByKey[p.Namespace+"/"+p.Name] = p
-	}
-	jobByKey := make(map[string]pmv1alpha1.PodMigrationJob, len(jobs))
-	jobsByTargetUID := make(map[string][]pmv1alpha1.PodMigrationJob, len(jobs))
-	for _, j := range jobs {
-		jobByKey[j.Namespace+"/"+j.Name] = j
-		if j.Spec.TargetPodUID != "" {
-			jobsByTargetUID[j.Spec.TargetPodUID] = append(jobsByTargetUID[j.Spec.TargetPodUID], j)
+	var jobsByTargetUID map[string][]*pmv1alpha1.PodMigrationJob
+	ensureJobsByTargetUID := func() map[string][]*pmv1alpha1.PodMigrationJob {
+		if jobsByTargetUID != nil {
+			return jobsByTargetUID
 		}
-	}
-	if s != nil {
-		for _, j := range s.TargetingPMJs {
+		jobsByTargetUID = make(map[string][]*pmv1alpha1.PodMigrationJob, len(jobs))
+		for _, j := range jobs {
 			if j.Spec.TargetPodUID != "" {
 				jobsByTargetUID[j.Spec.TargetPodUID] = append(jobsByTargetUID[j.Spec.TargetPodUID], j)
 			}
 		}
+		if s != nil {
+			for i := range s.TargetingPMJs {
+				j := &s.TargetingPMJs[i]
+				if j.Spec.TargetPodUID != "" {
+					jobsByTargetUID[j.Spec.TargetPodUID] = append(jobsByTargetUID[j.Spec.TargetPodUID], j)
+				}
+			}
+		}
+		return jobsByTargetUID
 	}
 
 	for _, job := range jobs {
@@ -547,17 +557,17 @@ func EvaluateI2(s *ReconcileSnapshot) []Violation {
 				if job.Status.RestoredPodUID != "" && pod.UID != "" && string(pod.UID) != job.Status.RestoredPodUID {
 					continue
 				}
-				engName := effectiveJobEngineName(&job)
-				snapAnn, coldStartBypass, present := inspectPodRestoreOrder(s, engName, &pod)
+				engName := effectiveJobEngineName(job)
+				snapAnn, coldStartBypass, present := inspectPodRestoreOrder(s, engName, pod)
 				restoreCompleted := pod.Annotations[AnnotationRestoreCompleted]
-				if coldStartBypass && restoreVerified(&job) && restoreCompleted != "" && restoreCompleted == job.Status.SnapshotRef {
+				if coldStartBypass && restoreVerified(job) && restoreCompleted != "" && restoreCompleted == job.Status.SnapshotRef {
 					continue
 				}
 				bypassingJob := pod.Annotations[AnnotationColdStartBypassJob]
 				hasBypassJob := pod.UID != "" && bypassingJob != "" && bypassingJob != job.Name && bypassingJob == util.FormatPMJName(pod.Name, string(pod.UID))
 				// The TargetingPMJs / migratedAgain lookup stays alongside the stamp
 				// to support pods that were stamped by an older controller (#156, #163).
-				if coldStartBypass && (hasBypassJob || (pod.UID != "" && migratedAgain(&job, jobsByTargetUID[string(pod.UID)]))) {
+				if coldStartBypass && (hasBypassJob || (pod.UID != "" && migratedAgain(job, ensureJobsByTargetUID()[string(pod.UID)]))) {
 					continue
 				}
 				if !present || snapAnn != job.Status.SnapshotRef || coldStartBypass {
@@ -580,15 +590,15 @@ func EvaluateI2(s *ReconcileSnapshot) []Violation {
 	// has either a non-empty snapshot name or the explicit cold-start bypass order of its
 	// job's engine (of any registered engine when the job isn't in the snapshot).
 	for _, pod := range pods {
-		if pod.DeletionTimestamp != nil || podHasGate(&pod) || pod.Annotations == nil {
+		if pod.DeletionTimestamp != nil || podHasGate(pod) || pod.Annotations == nil {
 			continue
 		}
 		assigned := pod.Annotations[AnnotationAssignedPMJ]
 		if assigned == "" {
 			continue
 		}
-		engName, jobKnown := assignedJobEngine(jobByKey, &pod)
-		if _, _, hasOrder := inspectPodRestoreOrder(s, engName, &pod); !hasOrder {
+		engName, jobKnown := assignedJobEngine(jobByKey, pod)
+		if _, _, hasOrder := inspectPodRestoreOrder(s, engName, pod); !hasOrder {
 			wantOrder := "any registered engine"
 			if jobKnown {
 				wantOrder = fmt.Sprintf("engine %q", engName)
@@ -606,8 +616,8 @@ func EvaluateI2(s *ReconcileSnapshot) []Violation {
 		}
 		// Without its job in the snapshot, the pod's engine is unknown, so
 		// only a pod whose job's engine is known is checked here.
-		if jobKnown && isGVisorPod(&pod) && !readsRestoreKey(s, engName, &pod, AnnotationPSName) {
-			if gkeSnap, gkeBypass, gkePresent := gkeRestoreOrder(&pod); !gkePresent || !gkeBypass {
+		if jobKnown && isGVisorPod(pod) && !readsRestoreKey(s, engName, pod, AnnotationPSName) {
+			if gkeSnap, gkeBypass, gkePresent := gkeRestoreOrder(pod); !gkePresent || !gkeBypass {
 				violations = append(violations, Violation{
 					InvariantID:   "I2",
 					InvariantName: "NoSilentColdStart",
@@ -635,16 +645,12 @@ func EvaluateI3(s *ReconcileSnapshot) []Violation {
 		now = s.Now
 	}
 
-	jobs := allPMJs(s)
-	pods := allPods(s)
-
-	jobByKey := make(map[string]pmv1alpha1.PodMigrationJob, len(jobs))
-	for _, j := range jobs {
-		jobByKey[j.Namespace+"/"+j.Name] = j
-	}
+	idx := s.getIndex()
+	pods := idx.pods
+	jobByKey := idx.jobByKey
 
 	for _, pod := range pods {
-		if pod.DeletionTimestamp != nil || !podHasGate(&pod) {
+		if pod.DeletionTimestamp != nil || !podHasGate(pod) {
 			continue
 		}
 		assigned := ""
@@ -762,11 +768,11 @@ func EvaluateI4(s *ReconcileSnapshot) []Violation {
 	// from the reconcile step that is actively timing it out.
 	const progressGraceSlack = 30 * time.Second
 
-	for _, job := range allPMJs(s) {
+	for _, job := range s.getIndex().jobs {
 		if job.Status.Phase == pmv1alpha1.PodMigrationJobPhasePending ||
 			job.Status.Phase == pmv1alpha1.PodMigrationJobPhaseSnapshotting ||
 			job.Status.Phase == pmv1alpha1.PodMigrationJobPhaseEvicting {
-			effectiveTimeout := EffectiveMigrationTimeout(&job)
+			effectiveTimeout := EffectiveMigrationTimeout(job)
 			budget := effectiveTimeout + progressGraceSlack
 
 			// The deadline and its MaxMigrationTimeout (2h) hard cap run from the PMJ's
@@ -789,7 +795,7 @@ func EvaluateI4(s *ReconcileSnapshot) []Violation {
 			if job.Status.Phase == pmv1alpha1.PodMigrationJobPhaseSnapshotting &&
 				job.Status.SnapshotRef != "" &&
 				(anchor.IsZero() || now.Sub(anchor) <= util.MaxMigrationTimeout+progressGraceSlack) {
-				if prog, ok := snapshotProgressForJob(s, &job, now); ok && !prog.Failed {
+				if prog, ok := snapshotProgressForJob(s, job, now); ok && !prog.Failed {
 					if (prog.Ready && prog.LastProgressTime.IsZero()) || (!prog.LastProgressTime.IsZero() && now.Sub(prog.LastProgressTime) <= budget) {
 						continue
 					}
@@ -899,13 +905,9 @@ func EvaluateI5(s *ReconcileSnapshot) []Violation {
 // against the old job (#394). Jobs that record no UID fall back to matching by name.
 func EvaluateI6(s *ReconcileSnapshot) []Violation {
 	var violations []Violation
-	jobs := allPMJs(s)
-	pods := allPods(s)
-
-	podByKey := make(map[string]corev1.Pod, len(pods))
-	for _, p := range pods {
-		podByKey[p.Namespace+"/"+p.Name] = p
-	}
+	idx := s.getIndex()
+	jobs := idx.jobs
+	podByKey := idx.podByKey
 
 	for _, job := range jobs {
 		targetPodName := job.Status.RestoredPodName
@@ -1003,8 +1005,8 @@ func EvaluateI7(s *ReconcileSnapshot) []Violation {
 		return nil
 	}
 	var violations []Violation
-	pods := allPods(s)
-	for _, job := range allPMJs(s) {
+	idx := s.getIndex()
+	for _, job := range idx.jobs {
 		if job.Status.Phase != pmv1alpha1.PodMigrationJobPhaseRestoring &&
 			job.Status.Phase != pmv1alpha1.PodMigrationJobPhaseSucceeded {
 			continue
@@ -1025,19 +1027,17 @@ func EvaluateI7(s *ReconcileSnapshot) []Violation {
 			})
 		}
 		if job.Spec.TargetPodUID != "" {
-			for _, pod := range pods {
-				if pod.Namespace == job.Namespace && string(pod.UID) == job.Spec.TargetPodUID && pod.DeletionTimestamp == nil {
-					violations = append(violations, Violation{
-						InvariantID:   "I7",
-						InvariantName: "DisruptionBoundingPDBCompliance",
-						Reason:        "OriginPodStillRunningInRestoringPhase",
-						Message: fmt.Sprintf("PMJ %s/%s advanced to phase %q while origin pod %s (UID %q) is still running without eviction",
-							job.Namespace, job.Name, job.Status.Phase, pod.Name, pod.UID),
-						Namespace: job.Namespace,
-						PMJName:   job.Name,
-						PodName:   pod.Name,
-					})
-				}
+			if pod, ok := idx.podByUID[types.UID(job.Spec.TargetPodUID)]; ok && pod.Namespace == job.Namespace && pod.DeletionTimestamp == nil {
+				violations = append(violations, Violation{
+					InvariantID:   "I7",
+					InvariantName: "DisruptionBoundingPDBCompliance",
+					Reason:        "OriginPodStillRunningInRestoringPhase",
+					Message: fmt.Sprintf("PMJ %s/%s advanced to phase %q while origin pod %s (UID %q) is still running without eviction",
+						job.Namespace, job.Name, job.Status.Phase, pod.Name, pod.UID),
+					Namespace: job.Namespace,
+					PMJName:   job.Name,
+					PodName:   pod.Name,
+				})
 			}
 		}
 	}
@@ -1053,8 +1053,9 @@ func isSystemExcludedNamespace(ns string) bool {
 // must never be gated or targeted by a PodMigrationJob.
 func EvaluateI8(s *ReconcileSnapshot) []Violation {
 	var violations []Violation
-	for _, pod := range allPods(s) {
-		if isSystemExcludedNamespace(pod.Namespace) && podHasGate(&pod) {
+	idx := s.getIndex()
+	for _, pod := range idx.pods {
+		if isSystemExcludedNamespace(pod.Namespace) && podHasGate(pod) {
 			violations = append(violations, Violation{
 				InvariantID:   "I8",
 				InvariantName: "PlatformAndControlPlaneIsolation",
@@ -1065,7 +1066,7 @@ func EvaluateI8(s *ReconcileSnapshot) []Violation {
 			})
 		}
 	}
-	for _, job := range allPMJs(s) {
+	for _, job := range idx.jobs {
 		if isSystemExcludedNamespace(job.Namespace) {
 			violations = append(violations, Violation{
 				InvariantID:   "I8",
@@ -1086,13 +1087,10 @@ func EvaluateI8(s *ReconcileSnapshot) []Violation {
 // the PMJ must not remain in PhaseRestoring or transition to PhaseSucceeded.
 func EvaluateI9(s *ReconcileSnapshot) []Violation {
 	var violations []Violation
-	pods := allPods(s)
-	podByKey := make(map[string]corev1.Pod, len(pods))
-	for _, p := range pods {
-		podByKey[p.Namespace+"/"+p.Name] = p
-	}
+	idx := s.getIndex()
+	podByKey := idx.podByKey
 
-	for _, job := range allPMJs(s) {
+	for _, job := range idx.jobs {
 		crashCond := meta.FindStatusCondition(job.Status.Conditions, "RestoreCrashed")
 		hasCrashCond := crashCond != nil && crashCond.Status == metav1.ConditionTrue
 		matched := hasCrashCond || (s != nil && s.RestoreCrashSignatureMatched && s.PrimaryPMJ != nil && s.PrimaryPMJ.Name == job.Name)
@@ -1100,7 +1098,7 @@ func EvaluateI9(s *ReconcileSnapshot) []Violation {
 		if !matched && job.Status.RestoredPodName != "" {
 			if pod, ok := podByKey[job.Namespace+"/"+job.Status.RestoredPodName]; ok {
 				if job.Status.RestoredPodUID == "" || string(pod.UID) == job.Status.RestoredPodUID {
-					if verdict := restore.Classify(&pod, restore.DefaultEngines()...); verdict.Class == restore.FailureFatal {
+					if verdict := restore.Classify(pod, restore.DefaultEngines()...); verdict.Class == restore.FailureFatal {
 						matched = true
 					}
 				}
@@ -1178,8 +1176,8 @@ func EvaluateI11(s *ReconcileSnapshot) []Violation {
 		now = s.Now
 	}
 	var violations []Violation
-	pods := allPods(s)
-	for _, job := range allPMJs(s) {
+	idx := s.getIndex()
+	for _, job := range idx.jobs {
 		if isTerminalPhase(job.Status.Phase) {
 			continue
 		}
@@ -1190,53 +1188,57 @@ func EvaluateI11(s *ReconcileSnapshot) []Violation {
 		if !fencedCond.LastTransitionTime.IsZero() && now.Sub(fencedCond.LastTransitionTime.Time) < SourceFencedGraceWindow {
 			continue
 		}
-		for i := range pods {
-			pod := &pods[i]
-			if !isSourcePodForPMJ(pod, &job) {
-				continue
-			}
-			fencedLabel := ""
-			if pod.Labels != nil {
-				fencedLabel = pod.Labels[LabelPodFenced]
-			}
-			if fencedLabel != "true" {
-				violations = append(violations, Violation{
-					InvariantID:   "I11",
-					InvariantName: "SourceFencedAfterCheckpoint",
-					Reason:        "SourcePodMissingFenceLabel",
-					Message: fmt.Sprintf("PMJ %s/%s has %s=True, but source pod %s has label %s=%q (want \"true\")",
-						job.Namespace, job.Name, ConditionSourceFenced, pod.Name, LabelPodFenced, fencedLabel),
-					Namespace: job.Namespace,
-					PMJName:   job.Name,
-					PodName:   pod.Name,
-				})
-			}
+		var pod *corev1.Pod
+		if job.Spec.TargetPodUID != "" {
+			pod = idx.podByUID[types.UID(job.Spec.TargetPodUID)]
+		}
+		if pod == nil && job.Spec.PodRef.Name != "" {
+			pod = idx.podByKey[job.Namespace+"/"+job.Spec.PodRef.Name]
+		}
+		if !isSourcePodForPMJ(pod, job) {
+			continue
+		}
+		fencedLabel := ""
+		if pod.Labels != nil {
+			fencedLabel = pod.Labels[LabelPodFenced]
+		}
+		if fencedLabel != "true" {
+			violations = append(violations, Violation{
+				InvariantID:   "I11",
+				InvariantName: "SourceFencedAfterCheckpoint",
+				Reason:        "SourcePodMissingFenceLabel",
+				Message: fmt.Sprintf("PMJ %s/%s has %s=True, but source pod %s has label %s=%q (want \"true\")",
+					job.Namespace, job.Name, ConditionSourceFenced, pod.Name, LabelPodFenced, fencedLabel),
+				Namespace: job.Namespace,
+				PMJName:   job.Name,
+				PodName:   pod.Name,
+			})
+		}
 
-			var readyCond *corev1.PodCondition
-			for j := range pod.Status.Conditions {
-				if pod.Status.Conditions[j].Type == corev1.PodReady {
-					readyCond = &pod.Status.Conditions[j]
-					break
-				}
+		var readyCond *corev1.PodCondition
+		for j := range pod.Status.Conditions {
+			if pod.Status.Conditions[j].Type == corev1.PodReady {
+				readyCond = &pod.Status.Conditions[j]
+				break
 			}
-			if readyCond == nil || readyCond.Status != corev1.ConditionFalse || readyCond.Reason != ReasonPodMigrationFenced {
-				actualStatus := "absent"
-				actualReason := ""
-				if readyCond != nil {
-					actualStatus = string(readyCond.Status)
-					actualReason = readyCond.Reason
-				}
-				violations = append(violations, Violation{
-					InvariantID:   "I11",
-					InvariantName: "SourceFencedAfterCheckpoint",
-					Reason:        "SourcePodReadyNotFenced",
-					Message: fmt.Sprintf("PMJ %s/%s has %s=True, but source pod %s has Ready=%s (reason=%q, want False/%s)",
-						job.Namespace, job.Name, ConditionSourceFenced, pod.Name, actualStatus, actualReason, ReasonPodMigrationFenced),
-					Namespace: job.Namespace,
-					PMJName:   job.Name,
-					PodName:   pod.Name,
-				})
+		}
+		if readyCond == nil || readyCond.Status != corev1.ConditionFalse || readyCond.Reason != ReasonPodMigrationFenced {
+			actualStatus := "absent"
+			actualReason := ""
+			if readyCond != nil {
+				actualStatus = string(readyCond.Status)
+				actualReason = readyCond.Reason
 			}
+			violations = append(violations, Violation{
+				InvariantID:   "I11",
+				InvariantName: "SourceFencedAfterCheckpoint",
+				Reason:        "SourcePodReadyNotFenced",
+				Message: fmt.Sprintf("PMJ %s/%s has %s=True, but source pod %s has Ready=%s (reason=%q, want False/%s)",
+					job.Namespace, job.Name, ConditionSourceFenced, pod.Name, actualStatus, actualReason, ReasonPodMigrationFenced),
+				Namespace: job.Namespace,
+				PMJName:   job.Name,
+				PodName:   pod.Name,
+			})
 		}
 	}
 	return violations
@@ -1276,8 +1278,8 @@ func EvaluateI12(s *ReconcileSnapshot) []Violation {
 		return nil
 	}
 	var violations []Violation
-	for _, job := range allPMJs(s) {
-		engName := effectiveJobEngineName(&job)
+	for _, job := range s.getIndex().jobs {
+		engName := effectiveJobEngineName(job)
 		restoredCond := meta.FindStatusCondition(job.Status.Conditions, ConditionRestored)
 		readyCond := meta.FindStatusCondition(job.Status.Conditions, "Ready")
 
