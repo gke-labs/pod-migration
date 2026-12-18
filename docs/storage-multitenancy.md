@@ -30,11 +30,12 @@ In Layout A, every tenant namespace is provisioned with its own distinct Google 
 
 - **Bucket Mapping**: Namespace `tenant-a` uses `gs://cluster-tenant-a-snapshots/`, while `tenant-b` uses `gs://cluster-tenant-b-snapshots/`.
 - **Identity & Token Source**: `spec.storage.tokenSource: podKSA` (or omitted).
-- **IAM Boundaries**: Bucket IAM bindings (`roles/storage.objectUser` and `roles/storage.bucketViewer`) are granted strictly to that tenant's Kubernetes Service Account (`KSA`) or Workload Identity pool principal:
+- **IAM Boundaries**: Bucket IAM bindings (`roles/storage.objectUser` and `roles/storage.bucketViewer`) are granted strictly to that tenant's Kubernetes Service Accounts (`KSA`s), each by its UID:
   ```bash
-  principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/namespace/${TENANT_NAMESPACE}
+  principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/kubernetes.serviceaccount.uid/${KSA_UID}
   ```
-- **Security Guarantee**: Because tenants do not share a storage bucket, a compromised container or tenant in `tenant-b` cannot read, list, or overwrite checkpoints belonging to `tenant-a`, even if they attempt direct GCS API requests.
+  with `${KSA_UID}` from `kubectl --context=<CONTEXT> -n ${TENANT_NAMESPACE} get serviceaccount <KSA> -o jsonpath='{.metadata.uid}'`. Don't grant the namespace (`principalSet://.../namespace/${TENANT_NAMESPACE}`) or a KSA by name (`principal://.../subject/ns/${TENANT_NAMESPACE}/sa/<KSA>`): every cluster of the project shares the Workload Identity pool, so those also match the same namespace in the project's other clusters. A UID belongs to one KSA in one cluster, so when a KSA is deleted and created again, grant its new UID and remove the grant to the old one. `patches/setup-storage.sh` grants KSAs of the `default` namespace this way, and only those: for another tenant, create its bucket and grants yourself (the script would also grant the `default` namespace's KSAs, and it stops on grants that it doesn't manage).
+- **Security Guarantee**: Because tenants do not share a storage bucket, a compromised container or tenant in `tenant-b` cannot read, list, or overwrite checkpoints belonging to `tenant-a`, even if they attempt direct GCS API requests (within the limits in [What the Bucket's Policy Can't Keep Out](#what-the-buckets-policy-cant-keep-out)).
 
 ---
 
@@ -48,7 +49,7 @@ When deploying a single shared GCS bucket across multiple tenants, GCS **hierarc
   - `tenant-b`: `spec.storage.location: "gs://shared-snapshots-bucket/tenant-b"`
 - **Token Source**: `spec.storage.tokenSource: "federatedP4SA"`. (Note: `tokenSource` is GKE Pod Snapshots only; the CRIU engine uses node agent STS credentials, see below).
 - **IAM Setup**:
-  1. **Zero Bucket-Wide Workload Grants**: Workload Service Accounts (`KSA`) are **never** granted bucket-level IAM roles (`roles/storage.objectUser` or `roles/storage.bucketViewer`) on the shared bucket.
+  1. **Zero Bucket-Wide Workload Grants**: Workload Service Accounts (`KSA`) are **never** granted bucket-level IAM roles (`roles/storage.objectUser` or `roles/storage.bucketViewer`) on the shared bucket. In multi-tenant mode, `patches/setup-storage.sh` removes the grant to the whole `default` namespace that earlier versions made, and stops on grants to KSAs by UID, such as single-tenant mode makes, with the commands that remove them.
   2. **GKE Node Agent Role**: The GKE node service account is granted `roles/storage.admin` on the bucket. Per official GKE Pod Snapshots documentation ("Prepare for Pod snapshots"), GKE node agents (`service-${PROJECT_NUMBER}@gcp-sa-gkenode.iam.gserviceaccount.com`) require `roles/storage.admin` on the bucket to manage bucket metadata and mint path-restricted session tokens for `federatedP4SA`:
      ```bash
      gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
@@ -62,6 +63,23 @@ When deploying a single shared GCS bucket across multiple tenants, GCS **hierarc
      ```
   4. **Path-Restricted Tokens**: At checkpoint/restore time, "token restricted to the managed folder" rests entirely on GKE's `federatedP4SA` scoping to the PSSC path: the GKE node agent mints a short-lived token restricted specifically to the tenant's configured storage location prefix (`gs://${BUCKET_NAME}/${TENANT_NAMESPACE}/`).
   5. Containers running in `tenant-b` cannot read, list, or overwrite checkpoints under `tenant-a`'s prefix because their issued credentials lack permission outside their own path.
+
+---
+
+### What the Bucket's Policy Can't Keep Out
+
+The project is the boundary of both layouts. Whatever a bucket grants to KSAs, these still reach the checkpoints in it:
+
+| Who | How |
+|---|---|
+| The GKE service agent, `service-${PROJECT_NUMBER}@container-engine-robot.iam.gserviceaccount.com` | Both layouts grant it `roles/storage.objectUser`. A project has one, which all its clusters share. |
+| The GKE node service agent, `service-${PROJECT_NUMBER}@gcp-sa-gkenode.iam.gserviceaccount.com` | Layout B grants it `roles/storage.admin`, to mint path-restricted tokens. A project has one too. |
+| The project's Owners, Editors and Viewers | A new bucket's legacy convenience bindings (`projectOwner`, `projectEditor` and `projectViewer` on the `roles/storage.legacy*` roles) let Viewers read objects, and Owners and Editors read and write them. `setup-storage.sh` leaves them in place. |
+| The nodes' service account, if it is a project Editor (the default Compute Engine service account often is) | Through those bindings, and with it any workload that gets the node's credentials, for example on a node pool without the GKE metadata server. |
+| Principals with storage roles on the project | Roles granted on the project, or above it, apply to every bucket in it. |
+| Whoever can create Pods in a granted namespace | A Pod can run as any KSA of its namespace, including the granted ones. |
+
+So keep clusters and cluster administrators that you don't trust in another project, run untrusted workloads as tenants of Layout B rather than in the `default` namespace of a single-tenant bucket, and run nodes as a service account without project roles such as Editor. A cluster that uses its fleet host project's Workload Identity pool needs grants with that project's number and pool: `setup-storage.sh` grants principals of the pool of `PROJECT_ID`. With fleet Workload Identity, clusters of other projects that join the fleet share the fleet host project's pool, so keep clusters that you don't trust out of the fleet too.
 
 ---
 
@@ -142,14 +160,14 @@ When upgrading to this release:
 
 Before onboarding multiple tenant namespaces to a shared cluster:
 
-1. **Run `patches/setup-storage.sh`**:
+1. **Run `patches/setup-storage.sh`**, with `<CONTEXT>` the kubectl context of the cluster that uses the bucket:
    - For single-tenant dedicated bucket (default):
      ```bash
-     ./patches/setup-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION] single-tenant
+     GKE_KUBE_CONTEXT=<CONTEXT> ./patches/setup-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION] single-tenant
      ```
    - For multi-tenant shared bucket:
      ```bash
-     ./patches/setup-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION] multi-tenant "tenant-a,tenant-b"
+     GKE_KUBE_CONTEXT=<CONTEXT> ./patches/setup-storage.sh [PROJECT_ID] [BUCKET_NAME] [REGION] multi-tenant "tenant-a,tenant-b"
      ```
 2. **Apply Admission Policy**:
    ```bash

@@ -730,7 +730,7 @@ archive from being restored (see [Archive signing](#archive-signing)), but
 not anyone from reading one. That rules out:
 
 - GKE Pod Snapshots' bucket, as `patches/setup-storage.sh` sets it up: it
-  grants every service account in the `default` namespace, and the GKE
+  grants workload service accounts of the `default` namespace, and the GKE
   service agent.
 - A new bucket's default policy, which grants the project's Owners and
   Editors (`roles/storage.legacyBucketOwner` and
@@ -748,13 +748,16 @@ service accounts don't exist or the context's cluster is in another project
 (if it can't read the cluster's service account issuer, it warns and goes on).
 It creates the bucket (by default `<PROJECT_ID>-criu-snapshots`, with
 uniform bucket-level access and no soft delete), or checks an existing one
-first: if that bucket doesn't use uniform bucket-level access (object ACLs
-could still grant access), or grants anyone but the two service accounts (by
-UID, or by namespace and name as earlier versions of the script granted them)
-and the legacy convenience bindings, such as a namespace's service accounts,
-the GKE service agent, the nodes' service account or a service account UID
-that is no longer the engine's, the script says why, prints what would fix
-it, and exits without changing anything. It never strips a shared bucket.
+first: if that bucket belongs to another project (bucket names are shared by
+all Cloud Storage users, so pass another name) or its project can't be read
+(that needs gcloud 439.0.0 or later), doesn't use uniform bucket-level access
+(object ACLs could still grant access), or grants anyone but the two service
+accounts (by UID, or by namespace and name as earlier versions of the script
+granted them) and the project's own legacy convenience bindings, such as a
+namespace's service accounts, the GKE service agent, the nodes' service
+account, a service account UID that is no longer the engine's, or another
+project's Owners, Editors or Viewers, the script says why, prints what would
+fix it, and exits without changing anything. It never strips a shared bucket.
 Otherwise it grants the two service accounts by UID, removes the grants by
 name of earlier versions and the four legacy convenience bindings after
 printing them (leaving for last the one through which project Editors may
