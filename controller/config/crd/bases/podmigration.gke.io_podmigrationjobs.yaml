@@ -182,6 +182,41 @@ spec:
                   GateReleased indicates whether the scheduling gate on the replacement pod has been
                   successfully removed. Written after the Pod update succeeds or self-healed by the PMJ controller.
                 type: boolean
+              originContainerResources:
+                description: |-
+                  OriginContainerResources records the container resource requests and limits
+                  of the source pod at migration time. Used to preserve rightsized container sizes
+                  across warm moves against VPA admission recommendations (#332).
+                items:
+                  description: ContainerResourceRecord records the resource requests
+                    and limits of a single container.
+                  properties:
+                    limits:
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: ResourceList is a set of (resource name, quantity)
+                        pairs.
+                      type: object
+                    name:
+                      type: string
+                    requests:
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: ResourceList is a set of (resource name, quantity)
+                        pairs.
+                      type: object
+                  required:
+                  - name
+                  type: object
+                type: array
               originNodeInstanceType:
                 description: |-
                   OriginNodeInstanceType records the machine type of the origin node, its
