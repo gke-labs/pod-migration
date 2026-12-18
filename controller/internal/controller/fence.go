@@ -321,6 +321,33 @@ func (r *PodMigrationJobReconciler) fenceSource(ctx context.Context, job, origJo
 		return err
 	}
 
+	// Re-read source pod once the fence label lands (#332).
+	// Once fenced, admission policy rejects any incoming in-place resize.
+	// Re-reading from liveReader captures any resize admitted in the gap
+	// before the fence label landed.
+	pod, err = r.sourcePod(ctx, job, r.liveReader())
+	if err != nil || pod == nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return err
+	}
+
+	// If a resize was accepted before fence time but is still pending or in progress
+	// (kubelet has not yet finished actuating cgroups), wait for it to settle (#332).
+	if isPodResizePendingOrInProgress(pod) {
+		return fmt.Errorf("waiting for pending or in-progress resize on source pod %s to be enacted by kubelet", pod.Name)
+	}
+
+	// Record origin container resources at fence time (#332).
+	// In-place resizes are permitted while waiting in Pending; only once fenced
+	// are in-place resizes rejected by admission policy. Recording at fence time
+	// captures enacted allocations from status.containerStatuses[].resources at checkpoint time.
+	r.recordSourcePodResources(job, pod)
+	if len(job.Status.OriginContainerResources) > 0 && len(origJob.Status.OriginContainerResources) == 0 {
+		if err := r.patchStatus(ctx, job, origJob); err != nil {
+			return err
+		}
+		*origJob = *job.DeepCopy()
+	}
+
 	data, err := json.Marshal(baselineOf(pod))
 	if err != nil {
 		return err
@@ -832,4 +859,75 @@ func (r *PodMigrationJobReconciler) finalizeSourceFence(ctx context.Context, job
 		return ctrl.Result{}, r.removeSourceFenceFinalizer(ctx, job, origJob)
 	}
 	return res, err
+}
+
+// isPodResizePendingOrInProgress reports whether originPod has an accepted in-place
+// resize that has not yet been enacted by the kubelet (#332).
+func isPodResizePendingOrInProgress(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if pod.Status.Resize == corev1.PodResizeStatusInProgress || pod.Status.Resize == corev1.PodResizeStatusDeferred {
+		return true
+	}
+	var hasInfeasibleResize bool
+	if pod.Status.Resize == corev1.PodResizeStatusInfeasible {
+		hasInfeasibleResize = true
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodResizeInProgress && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+		if cond.Type == corev1.PodResizePending && cond.Status == corev1.ConditionTrue {
+			if cond.Reason == "Infeasible" {
+				hasInfeasibleResize = true
+			} else {
+				return true
+			}
+		}
+	}
+
+	statusByName := make(map[string]corev1.ContainerStatus, len(pod.Status.ContainerStatuses))
+	for _, cs := range pod.Status.ContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+
+	for _, c := range pod.Spec.Containers {
+		cs, ok := statusByName[c.Name]
+		if !ok || cs.Resources == nil {
+			continue
+		}
+		// If allocated resources differ from acknowledged cgroup resources.
+		// Compare only keys present in cs.Resources.Requests (#332): status resources
+		// carry only cgroup-managed resources (cpu/memory/ephemeral-storage). Non-resizable
+		// extended resources (such as nvidia.com/gpu) appear in AllocatedResources but are
+		// omitted from status resources.
+		if len(cs.AllocatedResources) > 0 {
+			for k, v := range cs.AllocatedResources {
+				cur, exists := cs.Resources.Requests[k]
+				if !exists {
+					continue
+				}
+				if v.Cmp(cur) != 0 {
+					return true
+				}
+			}
+		}
+		// If spec resources are ahead of container status resources (spec ahead of status).
+		// For an Infeasible resize, status is the real running size and the requested upsize
+		// cannot fit on this node, so skip the spec/status comparison to avoid timing out at fence cap (#332).
+		if !hasInfeasibleResize {
+			for k, specReq := range c.Resources.Requests {
+				if statusReq, exists := cs.Resources.Requests[k]; exists && specReq.Cmp(statusReq) > 0 {
+					return true
+				}
+			}
+			for k, specLim := range c.Resources.Limits {
+				if statusLim, exists := cs.Resources.Limits[k]; exists && specLim.Cmp(statusLim) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
