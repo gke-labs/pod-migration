@@ -33,25 +33,27 @@
 #      CRIU_KUBE_CONTEXT, and prints them with the cluster they belong to.
 #   2. Creates the bucket if it doesn't exist: uniform bucket-level access,
 #      hierarchical namespace, no soft delete. An existing bucket is checked
-#      before anything changes: if it doesn't use uniform bucket-level access
+#      before anything changes: if it belongs to another project (bucket
+#      names are global), if it doesn't use uniform bucket-level access
 #      (object ACLs could still grant access), or if it grants anyone but the
 #      engine's two service accounts (by UID, or by namespace and name as
-#      earlier versions of this script granted them) and the legacy project
-#      convenience bindings (for example a namespace's principalSet, the GKE
-#      service agent, the nodes' service account, or a service account UID
-#      that is no longer the engine's), the script says why, prints what would
-#      fix it, and exits 1 without changing anything. It never strips a shared
-#      bucket.
+#      earlier versions of this script granted them) and the legacy
+#      convenience bindings of PROJECT_ID (for example a namespace's
+#      principalSet, the GKE service agent, the nodes' service account, a
+#      service account UID that is no longer the engine's, or another
+#      project's Owners, Editors or Viewers), the script says why, prints what
+#      would fix it, and exits 1 without changing anything. It never strips a
+#      shared bucket.
 #   3. Grants roles/storage.objectUser and roles/storage.bucketViewer to the
 #      Workload Identity principals of the two service accounts, by UID.
 #   4. Removes the grants by namespace and name that earlier versions of this
 #      script made, after printing them. Any other cluster of the project that
 #      used the bucket through them loses access to it.
 #   5. Removes the bucket's legacy project convenience bindings (projectOwner,
-#      projectEditor and projectViewer on the roles/storage.legacy* roles),
-#      after printing them. The projectEditor binding on legacyBucketOwner,
-#      which is how a project Editor may change the bucket's IAM policy, goes
-#      last, so the policy isn't left half done.
+#      projectEditor and projectViewer of PROJECT_ID on the
+#      roles/storage.legacy* roles), after printing them. The projectEditor
+#      binding on legacyBucketOwner, which is how a project Editor may change
+#      the bucket's IAM policy, goes last, so the policy isn't left half done.
 #   6. Checks that the bucket grants the two service accounts and nobody else.
 #   7. Warns that roles granted on the project, and GKE access to the
 #      engine's namespace, still reach the archives.
@@ -148,6 +150,12 @@ echo "  ${CRIU_NAMESPACE}/${CRIU_AGENT_SA}: UID ${AGENT_UID}"
 echo "  ${CRIU_NAMESPACE}/${CRIU_CONTROLLER_SA}: UID ${CONTROLLER_UID}"
 
 PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')
+case "${PROJECT_NUMBER}" in
+  "" | *[!0-9]*)
+    echo "Error: couldn't read the project number of ${PROJECT_ID}; nothing was changed." >&2
+    exit 1
+    ;;
+esac
 WI_POOL="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog"
 UID_PRINCIPAL="${WI_POOL}/kubernetes.serviceaccount.uid/"
 AGENT="${UID_PRINCIPAL}${AGENT_UID}"
@@ -159,7 +167,9 @@ NAMED_AGENT="${WI_POOL}/subject/ns/${CRIU_NAMESPACE}/sa/${CRIU_AGENT_SA}"
 NAMED_CONTROLLER="${WI_POOL}/subject/ns/${CRIU_NAMESPACE}/sa/${CRIU_CONTROLLER_SA}"
 COMPUTE_SA="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 LEGACY_ROLE='^roles/storage[.]legacy(Bucket|Object)(Owner|Reader)$'
-LEGACY_MEMBER='^project(Owner|Editor|Viewer):'
+# The legacy convenience bindings of a bucket in PROJECT_ID name PROJECT_ID.
+# Members are compared whole: one that names another project is somebody else.
+LEGACY_MEMBERS=" projectOwner:${PROJECT_ID} projectEditor:${PROJECT_ID} projectViewer:${PROJECT_ID} "
 
 # bindings prints every role and member the bucket grants, as "role,member"
 # lines.
@@ -171,14 +181,14 @@ bindings() {
 
 # require_criu_only exits 1, listing them, if the bucket grants anyone but
 # the engine's two service accounts (by UID, or by name as earlier versions
-# of this script granted them) and the legacy convenience bindings. $1 says
-# what has been changed so far.
+# of this script granted them) and PROJECT_ID's legacy convenience bindings.
+# $1 says what has been changed so far.
 require_criu_only() {
   local others
   if ! others=$(bindings | awk -F, -v agent="${AGENT}" -v controller="${CONTROLLER}" \
       -v named_agent="${NAMED_AGENT}" -v named_controller="${NAMED_CONTROLLER}" \
-      -v lrole="${LEGACY_ROLE}" -v lmember="${LEGACY_MEMBER}" \
-      '$2 != agent && $2 != controller && $2 != named_agent && $2 != named_controller && !($1 ~ lrole && $2 ~ lmember)'); then
+      -v lrole="${LEGACY_ROLE}" -v lmembers="${LEGACY_MEMBERS}" \
+      '$2 != agent && $2 != controller && $2 != named_agent && $2 != named_controller && !($1 ~ lrole && index(lmembers, " " $2 " "))'); then
     echo "Error: couldn't read the IAM policy of gs://${BUCKET_NAME}; $1" >&2
     exit 1
   fi
@@ -210,8 +220,27 @@ require_criu_only() {
   fi
 }
 
-# 2. The bucket.
+# 2. The bucket. Bucket names are global, and describe finds a bucket of any
+# project (--project doesn't filter), so an existing bucket is used only if it
+# belongs to PROJECT_ID. That is checked first: the checks after it print
+# commands that change the bucket.
 if gcloud storage buckets describe "gs://${BUCKET_NAME}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  bucket_project=$(gcloud storage buckets describe "gs://${BUCKET_NAME}" --raw --format='value(projectNumber)') || bucket_project=""
+  if [ -z "${bucket_project}" ]; then
+    echo "Error: couldn't read which project gs://${BUCKET_NAME} belongs to; nothing was changed. Check it with:" >&2
+    echo "  gcloud storage buckets describe gs://${BUCKET_NAME} --raw --format='value(projectNumber)'" >&2
+    echo "It should print ${PROJECT_NUMBER}, the project number of ${PROJECT_ID}. The --raw flag needs gcloud 439.0.0 or later." >&2
+    exit 1
+  fi
+  if [ "${bucket_project}" != "${PROJECT_NUMBER}" ]; then
+    echo "Error: gs://${BUCKET_NAME} already exists, but in another project (project number ${bucket_project}), not in" >&2
+    echo "${PROJECT_ID} (project number ${PROJECT_NUMBER}); nothing was changed. Bucket names are shared by all Cloud Storage" >&2
+    echo "users, and this script only sets up a bucket that belongs to ${PROJECT_ID}. Pass another bucket name as the second argument:" >&2
+    echo "  CRIU_KUBE_CONTEXT=${CRIU_KUBE_CONTEXT} $0 ${PROJECT_ID} <BUCKET_NAME> ${REGION}" >&2
+    echo "If archives were already stored in gs://${BUCKET_NAME}, the owners of that project can read them: point your" >&2
+    echo "PodMigrations at the new bucket." >&2
+    exit 1
+  fi
   echo "Bucket gs://${BUCKET_NAME} already exists; checking that only the CRIU engine uses it..."
   # Without uniform bucket-level access, object ACLs (usually the default ACL,
   # which gives project Viewers READER on every new object) can still grant
@@ -230,11 +259,15 @@ if gcloud storage buckets describe "gs://${BUCKET_NAME}" --project="${PROJECT_ID
   require_criu_only "nothing was changed"
 else
   echo "Creating bucket gs://${BUCKET_NAME}..."
-  gcloud storage buckets create "gs://${BUCKET_NAME}" \
-    --project="${PROJECT_ID}" \
-    --location="${REGION}" \
-    --uniform-bucket-level-access \
-    --enable-hierarchical-namespace
+  if ! gcloud storage buckets create "gs://${BUCKET_NAME}" \
+      --project="${PROJECT_ID}" \
+      --location="${REGION}" \
+      --uniform-bucket-level-access \
+      --enable-hierarchical-namespace; then
+    echo "Error: couldn't create gs://${BUCKET_NAME}; nothing was changed. Bucket names are shared by all Cloud Storage" >&2
+    echo "users: if another project has this one (HTTPError 409), pass another bucket name as the second argument." >&2
+    exit 1
+  fi
 
   echo "Disabling soft-delete policy on gs://${BUCKET_NAME}..."
   gcloud storage buckets update "gs://${BUCKET_NAME}" \
@@ -283,8 +316,8 @@ fi
 # 5. The legacy project convenience bindings, in an order that leaves the
 # projectEditor binding on legacyBucketOwner, through which a project Editor
 # may change the policy, for last.
-if ! legacy=$(bindings | awk -F, -v lrole="${LEGACY_ROLE}" -v lmember="${LEGACY_MEMBER}" '
-    $1 ~ lrole && $2 ~ lmember && !seen[$0]++ {
+if ! legacy=$(bindings | awk -F, -v lrole="${LEGACY_ROLE}" -v lmembers="${LEGACY_MEMBERS}" '
+    $1 ~ lrole && index(lmembers, " " $2 " ") && !seen[$0]++ {
       rank = 0
       if ($1 == "roles/storage.legacyObjectReader") rank = 1
       else if ($1 == "roles/storage.legacyObjectOwner") rank = 2

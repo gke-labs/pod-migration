@@ -181,13 +181,14 @@ test-t5-guardrail: verify-invariant-governance test-pmprofiler test-invariant-ge
 test-t5-guardrail-only: ## Run T5 invariant evolution pipeline self-test without prerequisites.
 	../verification-suite/run_guardrail_t5_evolution.sh --self-test
 
-test-gpl-source-packager: ## Run release and install tooling self-tests (GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, image signing, webhook path secrets).
+test-gpl-source-packager: ## Run release and install tooling self-tests (GPL source packager, Dockerfile notices, in-image notice verifier, manifest renderer, image signing, webhook path secrets, storage setup scripts).
 	../tools/release/package_gpl_sources_test.sh
 	../tools/release/dockerfile_notices_test.sh
 	../tools/release/verify_notices_test.sh
 	../tools/release/render_manifests_test.sh
 	../tools/release/sign_images_test.sh
 	../patches/fill-webhook-path-secrets_test.sh
+	../patches/setup-storage-scripts_test.sh
 
 install: manifests ## Install CRDs into the K8s cluster and wait for them to be ready.
 	kubectl apply -f config/crd/bases/

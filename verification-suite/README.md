@@ -150,10 +150,18 @@ Requirements checked by the preflight (`--preflight-only` runs only that):
   passes the controller's check.
 
 Not checked, set these up yourself: use a bucket only the CRIU engine uses for
-CRIU, and with `podKSA` grant the gVisor bucket to the benchmark namespaces as
-`patches/setup-storage.sh` does for `default`. The script labels the
-namespaces it creates (`pod-migration.gke.io/benchmark-owner`) and refuses to
-delete an existing namespace without that label.
+CRIU. With `podKSA`, the gVisor bucket must grant the `default` service
+account of each gVisor benchmark namespace. The script creates those
+namespaces afresh on every run, so a grant by UID made beforehand can't match
+them: grant each namespace instead
+(`principalSet://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/namespace/<NAMESPACE>`).
+That grant also matches the namespace of that name in the project's other
+clusters, so use a bucket and a project that only the benchmark uses (see
+`docs/storage-multitenancy.md`). A later run of `patches/setup-storage.sh` on
+that bucket stops on those grants, as grants it doesn't manage. The script
+labels the namespaces it creates
+(`pod-migration.gke.io/benchmark-owner`) and refuses to delete an existing
+namespace without that label.
 
 ```bash
 # offline: argument parsing, manifests, report generation and the publish check
