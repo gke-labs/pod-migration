@@ -34,10 +34,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
@@ -668,11 +671,12 @@ func (r *PodMigrationReconciler) updateCoverageMetrics(ctx context.Context, conf
 //
 // A merge patch replaces status.conditions as a whole (custom resources don't
 // support strategic merge patch), so a write computed from a stale copy can
-// overwrite newer conditions and restamp a LastTransitionTime. That's safe
-// only because this reconciler is the sole writer of PodMigration status, and
-// the write's own watch event reconciles the PodMigration again from a newer
-// copy. A second writer would need server-side apply or
-// client.MergeFromWithOptimisticLock.
+// overwrite newer conditions and restamp a LastTransitionTime. This reconciler
+// is the sole writer of status.conditions on PodMigration; terminal
+// PodMigrationJob completions record cumulative statistics via merge-patch
+// targeting status.statistics alone. Because status.conditions and
+// status.statistics are independent keys, JSON merge patches to one do not
+// overwrite or conflict with the other.
 func (r *PodMigrationReconciler) patchStatus(ctx context.Context, config *pmv1alpha1.PodMigration, before *pmv1alpha1.PodMigrationStatus) error {
 	if equality.Semantic.DeepEqual(before, &config.Status) {
 		return nil
@@ -1095,6 +1099,42 @@ func rendersObject(registry *engine.Registry, pm *pmv1alpha1.PodMigration, gk sc
 	return false
 }
 
+// podMigrationIgnoreStatisticsOnlyPredicate filters out update events where only
+// status.statistics changed, preventing status metrics writes from triggering
+// unnecessary reconciles, peer enqueues, and namespace coverage pod listings.
+func podMigrationIgnoreStatisticsOnlyPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			oldPM, ok1 := e.ObjectOld.(*pmv1alpha1.PodMigration)
+			newPM, ok2 := e.ObjectNew.(*pmv1alpha1.PodMigration)
+			if !ok1 || !ok2 {
+				return true
+			}
+			if oldPM.Generation != newPM.Generation {
+				return true
+			}
+			if !equality.Semantic.DeepEqual(oldPM.DeletionTimestamp, newPM.DeletionTimestamp) {
+				return true
+			}
+			if !equality.Semantic.DeepEqual(oldPM.Finalizers, newPM.Finalizers) {
+				return true
+			}
+			if !equality.Semantic.DeepEqual(oldPM.Labels, newPM.Labels) ||
+				!equality.Semantic.DeepEqual(oldPM.Annotations, newPM.Annotations) {
+				return true
+			}
+			if !equality.Semantic.DeepEqual(oldPM.Status.Conditions, newPM.Status.Conditions) {
+				return true
+			}
+			// Only status.statistics (or other non-reconciled fields) changed
+			return false
+		},
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 //
 // Besides PodMigrations, it watches the policy and storage objects that the
@@ -1105,9 +1145,10 @@ func rendersObject(registry *engine.Registry, pm *pmv1alpha1.PodMigration, gk sc
 // and the controller restarts.
 func (r *PodMigrationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	logger := mgr.GetLogger().WithName("podmigration-setup")
+	pred := podMigrationIgnoreStatisticsOnlyPredicate()
 	bldr := ctrl.NewControllerManagedBy(mgr).
-		For(&pmv1alpha1.PodMigration{}).
-		Watches(&pmv1alpha1.PodMigration{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePeers))
+		For(&pmv1alpha1.PodMigration{}, builder.WithPredicates(pred)).
+		Watches(&pmv1alpha1.PodMigration{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePeers), builder.WithPredicates(pred))
 
 	var groups []string
 	if registry, err := r.engines(); err == nil && registry != nil {

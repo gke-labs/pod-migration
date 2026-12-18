@@ -405,12 +405,23 @@ func BuildPMJLabelsAndAnnotationsForPolicy(
 		if idx, ok := pod.Labels[LabelJobCompletionIndex]; ok && idx != "" {
 			jobLabels[LabelJobCompletionIndex] = idx
 		}
+		if ws, ok := pod.Labels[LabelKubeflowWorkspaceName]; ok && ws != "" {
+			jobLabels[LabelKubeflowWorkspaceName] = ws
+		}
 	}
 	if triggerSource != "" {
 		jobLabels[LabelTriggerSource] = triggerSource
 	}
 
 	var jobAnnotations map[string]string
+	if pod != nil && pod.Annotations != nil {
+		if ws, ok := pod.Annotations[AnnotationKubeflowWorkspaceName]; ok && ws != "" {
+			if jobAnnotations == nil {
+				jobAnnotations = make(map[string]string)
+			}
+			jobAnnotations[AnnotationKubeflowWorkspaceName] = ws
+		}
+	}
 	if pod != nil && !IsBuiltInWorkloadKind(parentKind) {
 		if rk, ok := ResolveOperatorReplicaKey(pod, parentKind); ok && rk != "" {
 			if jobAnnotations == nil {

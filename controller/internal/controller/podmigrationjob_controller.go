@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -219,6 +222,18 @@ type PodMigrationJobReconciler struct {
 	// that build the reconciler directly) reads through Client.
 	invariantReader     client.Reader
 	invariantCachedGVKs map[schema.GroupVersionKind]bool
+
+	// statsStripedMu serializes statistics updates across namespaces using a fixed-size
+	// striped mutex pool to prevent concurrent workers from colliding on singleton
+	// PodMigration status without leaking memory on ephemeral namespaces.
+	statsStripedMu [64]sync.Mutex
+}
+
+func (r *PodMigrationJobReconciler) getNamespaceStatsLock(ns string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(ns))
+	idx := h.Sum32() % 64
+	return &r.statsStripedMu[idx]
 }
 
 func (r *PodMigrationJobReconciler) getMigrationTimeout(job *pmv1alpha1.PodMigrationJob) time.Duration {
@@ -778,6 +793,8 @@ func (r *PodMigrationJobReconciler) getSnapshotProvider(job *pmv1alpha1.PodMigra
 // +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrationjobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrationjobs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrationjobs/finalizers,verbs=update
+// +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrations,verbs=get;list;watch
+// +kubebuilder:rbac:groups=podmigration.gke.io,resources=podmigrations/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=podsnapshot.gke.io,resources=podsnapshotmanualtriggers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=podsnapshot.gke.io,resources=podsnapshots,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=podsnapshot.gke.io,resources=podsnapshots/status,verbs=get
@@ -2301,6 +2318,8 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				logger.Error(err, "Failed to clear mismatch-since annotation on PMJ")
 				return ctrl.Result{}, err
 			}
+			// Refresh origJob so subsequent status patches in this reconcile loop (e.g. terminal transitions forcing optimistic locking) carry the fresh resourceVersion.
+			origJob = job.DeepCopy()
 		}
 
 		// 4b. Self-healing GateReleased: if the consumer pod has been un-gated
@@ -2313,6 +2332,7 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			if err := r.patchStatus(ctx, job, origJob); err != nil {
 				return r.handleStatusError(ctx, err, "Failed to self-heal GateReleased on PMJ status")
 			}
+			origJob = job.DeepCopy()
 		}
 
 		// 5. Restore-crash detection, for a pod that is NOT yet Ready.
@@ -2956,11 +2976,36 @@ func (r *PodMigrationJobReconciler) mapSnapshotToPMJ(ctx context.Context, obj cl
 // patchStatus updates the PodMigrationJob status using a MergeFrom patch,
 // falling back to Update if orig is nil.
 func (r *PodMigrationJobReconciler) patchStatus(ctx context.Context, job *pmv1alpha1.PodMigrationJob, orig *pmv1alpha1.PodMigrationJob, opts ...client.MergeFromOption) error {
+	isEnteringTerminal := invariants.IsTerminalPhase(job.Status.Phase) && (orig == nil || !invariants.IsTerminalPhase(orig.Status.Phase))
+	var err error
 	if orig != nil {
+		if isEnteringTerminal {
+			hasOptLock := false
+			for _, opt := range opts {
+				if _, ok := opt.(client.MergeFromWithOptimisticLock); ok {
+					hasOptLock = true
+					break
+				}
+			}
+			if !hasOptLock {
+				opts = append(opts, client.MergeFromWithOptimisticLock{})
+			}
+		}
 		patch := client.MergeFromWithOptions(orig, opts...)
-		return r.Status().Patch(ctx, job, patch)
+		err = r.Status().Patch(ctx, job, patch)
+	} else {
+		err = r.Status().Update(ctx, job)
 	}
-	return r.Status().Update(ctx, job)
+	if err != nil {
+		return err
+	}
+	if isEnteringTerminal {
+		// Observability is best-effort (at-most-once) and must not block the job's terminal transition.
+		if statsErr := r.recordTerminalStatistics(ctx, job); statsErr != nil {
+			log.FromContext(ctx).Error(statsErr, "Failed to record terminal statistics on PodMigration (best effort)", "job", job.Name, "namespace", job.Namespace)
+		}
+	}
+	return nil
 }
 
 // handleStatusError logs an error or gracefully requeues on optimistic lock conflicts.
@@ -2973,4 +3018,266 @@ func (r *PodMigrationJobReconciler) handleStatusError(ctx context.Context, err e
 	}
 	log.FromContext(ctx).Error(err, msg)
 	return ctrl.Result{}, err
+}
+
+// recordTerminalStatistics updates the active PodMigration's status.statistics
+// with the terminal outcome of this job, guarded by per-namespace synchronization,
+// live API reader to avoid stale-cache conflicts, and optimistic locking merge patch
+// (MergeFromWithOptimisticLock) with conflict retry.
+func (r *PodMigrationJobReconciler) recordTerminalStatistics(
+	ctx context.Context,
+	job *pmv1alpha1.PodMigrationJob,
+) error {
+	if !invariants.IsTerminalPhase(job.Status.Phase) {
+		return nil
+	}
+
+	logger := log.FromContext(ctx).WithValues("job", job.Name, "namespace", job.Namespace)
+
+	activePM, err := util.ActivePodMigration(ctx, r.Client, job.Namespace)
+	if err != nil {
+		return fmt.Errorf("failed to get active PodMigration: %w", err)
+	}
+	if activePM == nil {
+		logger.Info("No active PodMigration in namespace; skipping statistics recording")
+		return nil
+	}
+
+	outcome := determineOutcome(job)
+	isFallback := (outcome == "fallback")
+	source := r.determineWorkloadSource(ctx, job, activePM)
+	trigger := determineTrigger(job)
+	completionTime := job.Status.CompletionTime
+	if completionTime == nil {
+		now := metav1.Now()
+		completionTime = &now
+	}
+
+	// Synchronize updates per namespace to prevent concurrent workers from colliding
+	// on the singleton PodMigration status subresource.
+	mu := r.getNamespaceStatsLock(job.Namespace)
+	mu.Lock()
+	defer mu.Unlock()
+
+	pmKey := client.ObjectKeyFromObject(activePM)
+	reader := r.liveReader()
+
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latestPM := &pmv1alpha1.PodMigration{}
+		if getErr := reader.Get(ctx, pmKey, latestPM); getErr != nil {
+			return getErr
+		}
+
+		origPM := latestPM.DeepCopy()
+		if latestPM.Status.Statistics == nil {
+			latestPM.Status.Statistics = &pmv1alpha1.PodMigrationStatistics{}
+		}
+		stats := latestPM.Status.Statistics
+
+		stats.MigrationsTotal++
+		switch job.Status.Phase {
+		case pmv1alpha1.PodMigrationJobPhaseSucceeded:
+			stats.MigrationsSucceeded++
+		case pmv1alpha1.PodMigrationJobPhaseSucceededWithoutRestore:
+			stats.MigrationsSucceededWithoutRestore++
+		case pmv1alpha1.PodMigrationJobPhaseFailed:
+			stats.MigrationsFailed++
+		}
+
+		if isFallback {
+			stats.MigrationsFallback++
+		}
+
+		if stats.LastMigrationTime == nil || completionTime.After(stats.LastMigrationTime.Time) {
+			stats.LastMigrationTime = completionTime
+		}
+
+		updateSourceStatistics(stats, source, job.Status.Phase)
+		updateTriggerStatistics(stats, trigger, job.Status.Phase)
+
+		patch := client.MergeFromWithOptions(origPM, client.MergeFromWithOptimisticLock{})
+		return r.Status().Patch(ctx, latestPM, patch)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to patch PodMigration statistics: %w", err)
+	}
+
+	return nil
+}
+
+func determineOutcome(job *pmv1alpha1.PodMigrationJob) string {
+	reason := ""
+	if cond := meta.FindStatusCondition(job.Status.Conditions, "Restored"); cond != nil && cond.Reason != "" {
+		reason = cond.Reason
+	}
+	if reason == "" {
+		if cond := meta.FindStatusCondition(job.Status.Conditions, "Ready"); cond != nil && cond.Reason != "" {
+			reason = cond.Reason
+		}
+	}
+	if readyCond := meta.FindStatusCondition(job.Status.Conditions, "Ready"); readyCond != nil {
+		if readyCond.Reason == ReasonRestoreCrashFallback ||
+			readyCond.Reason == "Deleted" ||
+			readyCond.Reason == ReasonEngineNotRegistered ||
+			strings.Contains(strings.ToLower(readyCond.Reason), "fallback") {
+			reason = readyCond.Reason
+		}
+	}
+	return metrics.OutcomeFor(job.Status.Phase, reason)
+}
+
+func (r *PodMigrationJobReconciler) determineWorkloadSource(
+	ctx context.Context,
+	job *pmv1alpha1.PodMigrationJob,
+	pm *pmv1alpha1.PodMigration,
+) string {
+	// 1. Explicit generic workload source label/annotation on job or PM
+	if job.Labels != nil && job.Labels[util.LabelWorkloadSource] != "" {
+		return job.Labels[util.LabelWorkloadSource]
+	}
+	if job.Annotations != nil && job.Annotations[util.AnnotationWorkloadSource] != "" {
+		return job.Annotations[util.AnnotationWorkloadSource]
+	}
+	if pm != nil && pm.Labels != nil && pm.Labels[util.LabelWorkloadSource] != "" {
+		return pm.Labels[util.LabelWorkloadSource]
+	}
+
+	// 2. Add-on managed-by or workspace-specific label compatibility
+	if pm != nil && pm.Labels != nil && pm.Labels[util.LabelAppManagedBy] == util.ValueGKEWorkspaceSnapshotAddon {
+		return util.WorkloadSourceKubeflowWorkspaces
+	}
+	if job.Labels != nil && job.Labels[util.LabelKubeflowWorkspaceName] != "" {
+		return util.WorkloadSourceKubeflowWorkspaces
+	}
+	if job.Annotations != nil && job.Annotations[util.AnnotationKubeflowWorkspaceName] != "" {
+		return util.WorkloadSourceKubeflowWorkspaces
+	}
+	if job.Spec.PodRef.Name != "" {
+		pod := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Spec.PodRef.Name}, pod); err == nil {
+			if pod.Labels != nil && pod.Labels[util.LabelWorkloadSource] != "" {
+				return pod.Labels[util.LabelWorkloadSource]
+			}
+			if (pod.Labels != nil && pod.Labels[util.LabelKubeflowWorkspaceName] != "") ||
+				(pod.Annotations != nil && pod.Annotations[util.AnnotationKubeflowWorkspaceName] != "") {
+				return util.WorkloadSourceKubeflowWorkspaces
+			}
+		}
+	}
+	if job.Status.RestoredPodName != "" {
+		restoredPod := &corev1.Pod{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Status.RestoredPodName}, restoredPod); err == nil {
+			if restoredPod.Labels != nil && restoredPod.Labels[util.LabelWorkloadSource] != "" {
+				return restoredPod.Labels[util.LabelWorkloadSource]
+			}
+			if (restoredPod.Labels != nil && restoredPod.Labels[util.LabelKubeflowWorkspaceName] != "") ||
+				(restoredPod.Annotations != nil && restoredPod.Annotations[util.AnnotationKubeflowWorkspaceName] != "") {
+				return util.WorkloadSourceKubeflowWorkspaces
+			}
+		}
+	}
+	return util.WorkloadSourceDirect
+}
+
+func determineTrigger(job *pmv1alpha1.PodMigrationJob) string {
+	var triggerSource string
+	if job.Labels != nil {
+		triggerSource = job.Labels[util.LabelTriggerSource]
+	}
+	if triggerSource == "" && job.Annotations != nil {
+		triggerSource = job.Annotations[util.AnnotationTriggerSource]
+	}
+
+	switch triggerSource {
+	case util.TriggerSourceSpotPreemption, util.MigrationTriggerSpotPreemption:
+		return util.MigrationTriggerSpotPreemption
+	case util.TriggerSourceEviction, util.MigrationTriggerEviction:
+		return util.MigrationTriggerEviction
+	default:
+		return util.MigrationTriggerManual
+	}
+}
+
+const (
+	maxSourceEntries = 16
+	maxSourceLength  = 63
+)
+
+func sanitizeWorkloadSource(source string) string {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return util.WorkloadSourceDirect
+	}
+	if len(source) > maxSourceLength {
+		return util.WorkloadSourceOther
+	}
+	for _, ch := range source {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') {
+			return util.WorkloadSourceOther
+		}
+	}
+	return source
+}
+
+func updateSourceStatistics(stats *pmv1alpha1.PodMigrationStatistics, rawSource string, phase pmv1alpha1.PodMigrationJobPhase) {
+	source := sanitizeWorkloadSource(rawSource)
+	for i := range stats.BySource {
+		if stats.BySource[i].Source == source {
+			stats.BySource[i].Total++
+			if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+				stats.BySource[i].Succeeded++
+			}
+			return
+		}
+	}
+	// If distinct sources reach or exceed the cap and this source is not already present,
+	// fold it into util.WorkloadSourceOther to keep BySource strictly bounded.
+	if len(stats.BySource) >= maxSourceEntries {
+		source = util.WorkloadSourceOther
+		for i := range stats.BySource {
+			if stats.BySource[i].Source == source {
+				stats.BySource[i].Total++
+				if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+					stats.BySource[i].Succeeded++
+				}
+				return
+			}
+		}
+	}
+	succeeded := int64(0)
+	if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+		succeeded = 1
+	}
+	stats.BySource = append(stats.BySource, pmv1alpha1.MigrationSourceStatistics{
+		Source:    source,
+		Total:     1,
+		Succeeded: succeeded,
+	})
+	sort.Slice(stats.BySource, func(i, j int) bool {
+		return stats.BySource[i].Source < stats.BySource[j].Source
+	})
+}
+
+func updateTriggerStatistics(stats *pmv1alpha1.PodMigrationStatistics, trigger string, phase pmv1alpha1.PodMigrationJobPhase) {
+	for i := range stats.ByTrigger {
+		if stats.ByTrigger[i].Trigger == trigger {
+			stats.ByTrigger[i].Total++
+			if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+				stats.ByTrigger[i].Succeeded++
+			}
+			return
+		}
+	}
+	succeeded := int64(0)
+	if phase == pmv1alpha1.PodMigrationJobPhaseSucceeded {
+		succeeded = 1
+	}
+	stats.ByTrigger = append(stats.ByTrigger, pmv1alpha1.MigrationTriggerStatistics{
+		Trigger:   trigger,
+		Total:     1,
+		Succeeded: succeeded,
+	})
+	sort.Slice(stats.ByTrigger, func(i, j int) bool {
+		return stats.ByTrigger[i].Trigger < stats.ByTrigger[j].Trigger
+	})
 }

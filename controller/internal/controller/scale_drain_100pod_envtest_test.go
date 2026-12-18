@@ -52,11 +52,12 @@ import (
 // trackedScaleAPIReader intercepts and counts direct apiserver calls to ensure
 // no per-reconcile uncached API storms (APF regression guard).
 type trackedScaleAPIReader struct {
-	reader              client.Reader
-	getCount            atomic.Int64
-	listCount           atomic.Int64
-	rsGetCount          atomic.Int64
-	podSnapshotGetCount atomic.Int64
+	reader               client.Reader
+	getCount             atomic.Int64
+	listCount            atomic.Int64
+	rsGetCount           atomic.Int64
+	podSnapshotGetCount  atomic.Int64
+	podMigrationGetCount atomic.Int64
 }
 
 func (t *trackedScaleAPIReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -64,17 +65,23 @@ func (t *trackedScaleAPIReader) Get(ctx context.Context, key client.ObjectKey, o
 	switch o := obj.(type) {
 	case *appsv1.ReplicaSet:
 		t.rsGetCount.Add(1)
+	case *pmv1alpha1.PodMigration:
+		t.podMigrationGetCount.Add(1)
 	case *unstructured.Unstructured:
 		if o.GetKind() == "ReplicaSet" {
 			t.rsGetCount.Add(1)
 		} else if o.GetKind() == "PodSnapshot" {
 			t.podSnapshotGetCount.Add(1)
+		} else if o.GetKind() == "PodMigration" {
+			t.podMigrationGetCount.Add(1)
 		}
 	default:
 		if obj.GetObjectKind().GroupVersionKind().Kind == "ReplicaSet" {
 			t.rsGetCount.Add(1)
 		} else if obj.GetObjectKind().GroupVersionKind().Kind == "PodSnapshot" {
 			t.podSnapshotGetCount.Add(1)
+		} else if obj.GetObjectKind().GroupVersionKind().Kind == "PodMigration" {
+			t.podMigrationGetCount.Add(1)
 		}
 	}
 	return t.reader.Get(ctx, key, obj, opts...)
@@ -176,17 +183,19 @@ func TestScale100PodConcurrentDrain(t *testing.T) {
 		maxHeapIncreaseBytes   = int64(32 * 1024 * 1024)
 	)
 	// Uncached API Reader ceilings:
-	// In this 100-pod concurrent drain fixture, exactly 200 uncached GETs are executed,
-	// all originating from PodGateReconciler:
+	// In this 100-pod concurrent drain fixture, uncached GETs are executed:
 	// 1. 100 PodSnapshot reads via snapshot.PodSnapshotUnrestorable at pod_gate_controller.go:400
 	//    verifying durable snapshot readiness directly via APIReader before releasing the gate in Restoring phase.
 	// 2. 100 ReplicaSet GETs via ResolveCollision -> ResolveParentWorkload
 	//    to verify workload lineage directly via APIReader for each gated replacement pod.
-	// We budget ReplicaSet and PodSnapshot GETs separately at podCount + 10 so neither
-	// lineage nor snapshot verification costs can silently grow.
+	// 3. 100 PodMigration GETs via recordTerminalStatistics at podmigrationjob_controller.go:3055
+	//    to live-read the namespace's active PodMigration before optimistic-lock patching cumulative statistics.
+	// We budget ReplicaSet, PodSnapshot, and PodMigration GETs separately at podCount + 10 so neither
+	// lineage, snapshot, nor statistics verification costs can silently grow.
 	maxRSGets := int64(podCount + 10)
 	maxSnapshotGets := int64(podCount + 10)
-	maxUncachedGets := int64(2*podCount + 10)
+	maxPMGets := int64(podCount + 10)
+	maxUncachedGets := int64(3*podCount + 10)
 	maxUncachedLists := int64(podCount + 10)
 
 	reportPath := os.Getenv("SCALE_SUMMARY_PATH")
@@ -329,6 +338,23 @@ func TestScale100PodConcurrentDrain(t *testing.T) {
 	}
 	if err := k8sClient.Create(ctx, rs); err != nil {
 		t.Fatalf("create parent ReplicaSet: %v", err)
+	}
+
+	// Create namespace's active PodMigration so that terminal PMJ completions
+	// record cumulative statistics and exercise the statistics live-read path.
+	pm := &pmv1alpha1.PodMigration{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "web-scale-pm",
+		},
+		Spec: pmv1alpha1.PodMigrationSpec{
+			Storage: pmv1alpha1.StorageSpec{
+				Location: fmt.Sprintf("gs://scale-drain-bucket/%s/snapshots", ns),
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, pm); err != nil {
+		t.Fatalf("create PodMigration: %v", err)
 	}
 
 	isController := true
@@ -665,17 +691,36 @@ func TestScale100PodConcurrentDrain(t *testing.T) {
 	// SLO 8: Zero uncached API storms (APIReader Get/List bounds)
 	actualRSGets := trackedReader.rsGetCount.Load()
 	actualSnapshotGets := trackedReader.podSnapshotGetCount.Load()
+	actualPMGets := trackedReader.podMigrationGetCount.Load()
 	if actualRSGets > maxRSGets {
 		t.Fatalf("SLO Breach: uncached ReplicaSet API get calls %d exceeded ceiling %d", actualRSGets, maxRSGets)
 	}
 	if actualSnapshotGets > maxSnapshotGets {
 		t.Fatalf("SLO Breach: uncached PodSnapshot API get calls %d exceeded ceiling %d", actualSnapshotGets, maxSnapshotGets)
 	}
+	if actualPMGets > maxPMGets {
+		t.Fatalf("SLO Breach: uncached PodMigration API get calls %d exceeded ceiling %d", actualPMGets, maxPMGets)
+	}
 	if actualGets > maxUncachedGets {
 		t.Fatalf("SLO Breach: uncached API get calls %d exceeded ceiling %d", actualGets, maxUncachedGets)
 	}
 	if actualLists > maxUncachedLists {
 		t.Fatalf("SLO Breach: uncached API list calls %d exceeded ceiling %d", actualLists, maxUncachedLists)
+	}
+
+	// Verify all 100 migrations are recorded on PodMigration statistics
+	var gotPM pmv1alpha1.PodMigration
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: pm.Name}, &gotPM); err != nil {
+		t.Fatalf("get PodMigration %s: %v", pm.Name, err)
+	}
+	if gotPM.Status.Statistics == nil {
+		t.Fatalf("expected non-nil Statistics on PodMigration %s", pm.Name)
+	}
+	if gotPM.Status.Statistics.MigrationsTotal != int64(podCount) {
+		t.Fatalf("expected MigrationsTotal=%d, got %d", podCount, gotPM.Status.Statistics.MigrationsTotal)
+	}
+	if gotPM.Status.Statistics.MigrationsSucceeded != int64(podCount) {
+		t.Fatalf("expected MigrationsSucceeded=%d, got %d", podCount, gotPM.Status.Statistics.MigrationsSucceeded)
 	}
 
 	t.Logf("Scale Regression Gate PASSED: %d pods in %.2fs (%.1f pods/sec), heap=%dMB (net=+%dMB), uncachedGets=%d, uncachedLists=%d, gateP95=%.2fs, migP95=%.2fs, violations=0",
