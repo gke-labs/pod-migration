@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   assign-reviewers:
-    name: Assign 2 reviewers
+    name: Request maintainer reviews
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -46,13 +46,6 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
-
-          existing_count="$(gh api "repos/$REPO/pulls/$PR_NUMBER/requested_reviewers" \
-            --jq '((.users // []) | length) + ((.teams // []) | length)')"
-          if [ "$existing_count" -gt 0 ]; then
-            echo "PR #$PR_NUMBER already has $existing_count requested reviewer(s); skipping auto-assignment."
-            exit 0
-          fi
 
           # GitHub clears requested_reviewers once reviews are submitted, so also
           # skip if a non-author, non-bot reviewer has already left a decisive
@@ -71,25 +64,20 @@ jobs:
             exit 0
           fi
 
-          # Every handle in this pool must remain a repository collaborator
-          # (update this list when maintainers change): POST .../requested_reviewers
-          # rejects the entire request with 422 if any single handle is not a
+          # Request every active maintainer except the author.  CODEOWNERS may
+          # already have requested some of them; requesting them again is a
+          # no-op, so this adds to those requests rather than skipping.
+          # kyber775 reviews every PR on its own, so it isn't requested here.
+          # Every handle must remain a repository collaborator (update this
+          # list when maintainers change): POST .../requested_reviewers rejects
+          # the entire request with 422 if any single handle is not a
           # collaborator or has been renamed.
           payload="$(jq -n \
             --arg author "$PR_AUTHOR" \
-            --argjson pr_number "$PR_NUMBER" \
             '
-            ["bnaylor", "MichelineMedhat", "kyber775", "neomaoo"]
+            ["bnaylor", "MichelineMedhat", "neomaoo"]
             | map(select(ascii_downcase != ($author | ascii_downcase)))
-            | length as $n
-            | if $n == 0 then
-                {reviewers: []}
-              elif $n <= 2 then
-                {reviewers: .}
-              else
-                ($pr_number % $n) as $start
-                | {reviewers: [.[$start], .[($start + 1) % $n]]}
-              end
+            | {reviewers: .}
             ')"
 
           selected_count="$(printf '%s\n' "$payload" | jq '.reviewers | length')"
