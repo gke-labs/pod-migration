@@ -219,24 +219,10 @@ func budgetRecheckAfter(cond *metav1.Condition, deadline, now time.Time) time.Du
 func (r *PodMigrationJobReconciler) failSourceGone(ctx context.Context, job, origJob *pmv1alpha1.PodMigrationJob) error {
 	const message = "Origin pod no longer exists in Pending state"
 	log.FromContext(ctx).Info("The dry-run eviction found no origin pod in Pending state, failing migration job")
-	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-	now := metav1.Now()
-	job.Status.CompletionTime = &now
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		Reason:             "PodNotFound",
-		Message:            message,
-		ObservedGeneration: job.Generation,
+	return r.failJob(ctx, job, origJob, failJobOptions{
+		Reason:  "PodNotFound",
+		Message: message,
 	})
-	if err := r.patchStatus(ctx, job, origJob); err != nil {
-		return err
-	}
-	metrics.MarkPMJInactive(job.Namespace + "/" + job.Name)
-	metrics.RecordPhaseDuration("pending", time.Since(job.CreationTimestamp.Time).Seconds())
-	metrics.RecordOutcome("failed")
-	r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", message)
-	return nil
 }
 
 // waitingForDisruptionBudget reports whether a Pending job's last budget check

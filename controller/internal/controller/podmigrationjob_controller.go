@@ -421,30 +421,18 @@ func (r *PodMigrationJobReconciler) jobEngine(job *pmv1alpha1.PodMigrationJob) e
 // isn't registered (cause). Without its engine, nothing can checkpoint the
 // job, read its checkpoint or clean up after it, so there's no cleanup.
 func (r *PodMigrationJobReconciler) failEngineNotRegistered(ctx context.Context, job, origJob *pmv1alpha1.PodMigrationJob, cause error) (ctrl.Result, error) {
-	prevPhase := origJob.Status.Phase
 	message := fmt.Sprintf("Snapshot engine %q is not registered in this controller (registered: %s); failing the migration",
 		strings.TrimSpace(job.Annotations[engine.AnnotationEngine]), strings.Join(r.Engines.Names(), ","))
 	log.FromContext(ctx).Info("Job names an unregistered snapshot engine, transitioning to Failed",
-		"job", job.Name, "phase", prevPhase, "error", cause.Error())
+		"job", job.Name, "phase", origJob.Status.Phase, "error", cause.Error())
 
-	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-	now := metav1.Now()
-	job.Status.CompletionTime = &now
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		Reason:             ReasonEngineNotRegistered,
-		Message:            message,
-		ObservedGeneration: job.Generation,
-	})
-	if err := r.patchStatus(ctx, job, origJob); err != nil {
+	if err := r.failJob(ctx, job, origJob, failJobOptions{
+		Reason:  ReasonEngineNotRegistered,
+		Message: message,
+		Outcome: "engine_not_registered",
+	}); err != nil {
 		return r.handleStatusError(ctx, err, "Failed to update job status to Failed for an unregistered engine")
 	}
-	metrics.MarkPMJInactive(types.NamespacedName{Namespace: job.Namespace, Name: job.Name}.String())
-	metrics.RecordOutcome("engine_not_registered")
-	r.recordPreviousPhaseDuration(job, prevPhase)
-	// The message quotes the job's annotation: not a format string.
-	r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "%s", message)
 	return ctrl.Result{}, nil
 }
 
@@ -643,30 +631,6 @@ func (r *PodMigrationJobReconciler) concludeRestoreCrash(
 	logger.Info("Restore crash detected; failing migration and deleting replacement pod for cold start",
 		"pod", pod.Name, "engine", verdict.Engine, "signature", verdict.Signature)
 
-	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-	now := metav1.Now()
-	job.Status.CompletionTime = &now
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               ConditionRestoreCrashed,
-		Status:             metav1.ConditionTrue,
-		Reason:             ReasonRestoreCrashFallback,
-		Message:            message,
-		ObservedGeneration: job.Generation,
-	})
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               "Restored",
-		Status:             metav1.ConditionFalse,
-		Reason:             ReasonRestoreCrashFallback,
-		Message:            message,
-		ObservedGeneration: job.Generation,
-	})
-	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
-		Status:             metav1.ConditionFalse,
-		Reason:             ReasonRestoreCrashFallback,
-		Message:            message,
-		ObservedGeneration: job.Generation,
-	})
 	// The crash has now been attributed to a signature, so any standing
 	// "unrecognised" report is superseded.
 	r.clearUnrecognizedRestoreCrash(job)
@@ -674,14 +638,30 @@ func (r *PodMigrationJobReconciler) concludeRestoreCrash(
 	// The status write MUST land before the Delete.  If we deleted first and
 	// then crashed, the PMJ would stay in its pre-fallback phase with its
 	// recorded pod gone and no record of why.
-	if err := r.patchStatus(ctx, job, origJob); err != nil {
+	if err := r.failJob(ctx, job, origJob, failJobOptions{
+		Reason:       ReasonRestoreCrashFallback,
+		Message:      message,
+		Outcome:      "fallback",
+		EventMessage: fmt.Sprintf("Restore failed: %s", verdict.Signature),
+		ExtraConditions: []metav1.Condition{
+			{
+				Type:               ConditionRestoreCrashed,
+				Status:             metav1.ConditionTrue,
+				Reason:             ReasonRestoreCrashFallback,
+				Message:            message,
+				ObservedGeneration: job.Generation,
+			},
+			{
+				Type:               "Restored",
+				Status:             metav1.ConditionFalse,
+				Reason:             ReasonRestoreCrashFallback,
+				Message:            message,
+				ObservedGeneration: job.Generation,
+			},
+		},
+	}); err != nil {
 		return r.handleStatusError(ctx, err, "Failed to update job status on restore crash")
 	}
-
-	metrics.MarkPMJInactive(req.NamespacedName.String())
-	metrics.RecordOutcome("fallback")
-	r.recordPreviousPhaseDuration(job, pmv1alpha1.PodMigrationJobPhaseRestoring)
-	r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "Restore failed: %s", verdict.Signature)
 
 	r.eventf(job, corev1.EventTypeWarning, ReasonRestoreCrashFallback, "%s", message)
 
@@ -1025,30 +1005,20 @@ func (r *PodMigrationJobReconciler) evaluateInvariantsWithSnapshot(ctx context.C
 	})
 	if shouldFailStrict && len(violations) > 0 && !invariants.IsTerminalPhase(job.Status.Phase) {
 		orig := job.DeepCopy()
-		prevPhase := job.Status.Phase
 		v := violations[0]
-		job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-		now := metav1.Now()
-		job.Status.CompletionTime = &now
-		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-			Type:               "Ready",
-			Status:             metav1.ConditionFalse,
-			Reason:             invariants.EventReasonInvariantViolation,
-			Message:            fmt.Sprintf("[%s:%s] %s", v.InvariantID, v.InvariantName, v.Message),
-			ObservedGeneration: job.Generation,
-		})
 		// Persist status BEFORE Cleanup so a status patch failure never leaves the PMJ
 		// in an active phase with its trigger already deleted.
-		if patchErr := r.patchStatus(ctx, job, orig); patchErr != nil {
+		if patchErr := r.failJob(ctx, job, orig, failJobOptions{
+			Reason:    invariants.EventReasonInvariantViolation,
+			Message:   fmt.Sprintf("[%s:%s] %s", v.InvariantID, v.InvariantName, v.Message),
+			SkipEvent: true,
+		}); patchErr != nil {
 			if reconcileErr != nil {
 				*reconcileErr = patchErr
 			}
 			return
 		}
 		_ = r.getSnapshotProvider(job).Cleanup(ctx, job, job.Spec.PodRef.Name)
-		metrics.MarkPMJInactive(job.Namespace + "/" + job.Name)
-		metrics.RecordOutcome("failed")
-		r.recordPreviousPhaseDuration(job, prevPhase)
 		if res != nil {
 			*res = ctrl.Result{}
 		}
@@ -1235,7 +1205,6 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 					}
 				}
 
-				prevPhase := origJob.Status.Phase
 				reason := "Timeout"
 				outcome := "timeout"
 				message := fmt.Sprintf("Migration job timed out (exceeded %v limit)", migrationTimeout)
@@ -1251,28 +1220,17 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 						migrationTimeout, trigger, job.Namespace, trigger)
 				}
 				logger.Info("Migration job timed out, transitioning to Failed", "job", job.Name, "timeout", migrationTimeout, "reason", reason)
-				job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-				now := metav1.Now()
-				job.Status.CompletionTime = &now
-
-				meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-					Type:               "Ready",
-					Status:             metav1.ConditionFalse,
-					Reason:             reason,
-					Message:            message,
-					ObservedGeneration: job.Generation,
-				})
 
 				// Clean up snapshot trigger if it exists (best effort)
 				_ = r.getSnapshotProvider(job).Cleanup(ctx, job, podName)
 
-				if err := r.patchStatus(ctx, job, origJob); err != nil {
+				if err := r.failJob(ctx, job, origJob, failJobOptions{
+					Reason:  reason,
+					Message: message,
+					Outcome: outcome,
+				}); err != nil {
 					return r.handleStatusError(ctx, err, "Failed to update job status to Failed on timeout")
 				}
-				metrics.MarkPMJInactive(req.NamespacedName.String())
-				metrics.RecordOutcome(outcome)
-				r.recordPreviousPhaseDuration(job, prevPhase)
-				r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", message)
 				return ctrl.Result{}, nil
 			}
 		}
@@ -1436,25 +1394,12 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			if err != nil {
 				if apierrors.IsNotFound(err) {
 					logger.Info("Origin pod no longer exists in Pending state, failing migration job")
-					job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-					now := metav1.Now()
-					job.Status.CompletionTime = &now
-
-					meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-						Type:               "Ready",
-						Status:             metav1.ConditionFalse,
-						Reason:             "PodNotFound",
-						Message:            "Origin pod no longer exists in Pending state",
-						ObservedGeneration: job.Generation,
-					})
-
-					if err := r.patchStatus(ctx, job, origJob); err != nil {
+					if err := r.failJob(ctx, job, origJob, failJobOptions{
+						Reason:  "PodNotFound",
+						Message: "Origin pod no longer exists in Pending state",
+					}); err != nil {
 						return r.handleStatusError(ctx, err, "Failed to update job status to Failed on missing origin pod")
 					}
-					metrics.MarkPMJInactive(req.NamespacedName.String())
-					metrics.RecordPhaseDuration("pending", time.Since(job.CreationTimestamp.Time).Seconds())
-					metrics.RecordOutcome("failed")
-					r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "Origin pod no longer exists in Pending state")
 					return ctrl.Result{}, nil
 				}
 				logger.Error(err, "Failed to get origin pod for PV analysis in Pending state")
@@ -1464,25 +1409,12 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// If the pod was replaced with a new instance (UID changed), fail the migration job.
 			if string(originPod.UID) != job.Spec.TargetPodUID {
 				logger.Info("Origin pod UID mismatch in Pending state, failing migration job", "expectedUID", job.Spec.TargetPodUID, "actualUID", originPod.UID)
-				job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-				now := metav1.Now()
-				job.Status.CompletionTime = &now
-
-				meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-					Type:               "Ready",
-					Status:             metav1.ConditionFalse,
-					Reason:             "PodNotFound",
-					Message:            "Origin pod UID mismatch in Pending state",
-					ObservedGeneration: job.Generation,
-				})
-
-				if err := r.patchStatus(ctx, job, origJob); err != nil {
+				if err := r.failJob(ctx, job, origJob, failJobOptions{
+					Reason:  "PodNotFound",
+					Message: "Origin pod UID mismatch in Pending state",
+				}); err != nil {
 					return r.handleStatusError(ctx, err, "Failed to update job status to Failed on origin pod UID mismatch")
 				}
-				metrics.MarkPMJInactive(req.NamespacedName.String())
-				metrics.RecordPhaseDuration("pending", time.Since(job.CreationTimestamp.Time).Seconds())
-				metrics.RecordOutcome("failed")
-				r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "Origin pod UID mismatch in Pending state")
 				return ctrl.Result{}, nil
 			}
 
@@ -1502,25 +1434,13 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				}
 
 				logger.Info(logMsg, "phase", originPod.Status.Phase, "reason", reason)
-				job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-				now := metav1.Now()
-				job.Status.CompletionTime = &now
-
-				meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-					Type:               "Ready",
-					Status:             metav1.ConditionFalse,
-					Reason:             reason,
-					Message:            msg,
-					ObservedGeneration: job.Generation,
-				})
-
-				if err := r.patchStatus(ctx, job, origJob); err != nil {
+				if err := r.failJob(ctx, job, origJob, failJobOptions{
+					Reason:       reason,
+					Message:      msg,
+					EventMessage: eventMsg,
+				}); err != nil {
 					return r.handleStatusError(ctx, err, "Failed to update job status to Failed on origin pod termination")
 				}
-				metrics.MarkPMJInactive(req.NamespacedName.String())
-				metrics.RecordPhaseDuration("pending", time.Since(job.CreationTimestamp.Time).Seconds())
-				metrics.RecordOutcome("failed")
-				r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", eventMsg)
 				return ctrl.Result{}, nil
 			}
 
@@ -1670,24 +1590,13 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 			logger.Info("Snapshot provider reported terminal failure, transitioning to Failed", "phase", snapStatus.Phase, "reason", reason, "message", snapStatus.Message)
 			_ = r.getSnapshotProvider(job).Cleanup(ctx, job, podName)
-			job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-			now := metav1.Now()
-			job.Status.CompletionTime = &now
-			meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-				Type:               "Ready",
-				Status:             metav1.ConditionFalse,
-				Reason:             reason,
-				Message:            snapStatus.Message,
-				ObservedGeneration: job.Generation,
-			})
-			err = r.patchStatus(ctx, job, origJob)
-			if err != nil {
+			if err := r.failJob(ctx, job, origJob, failJobOptions{
+				Reason:       reason,
+				Message:      snapStatus.Message,
+				EventMessage: fmt.Sprintf("Snapshot failed: %s - %s", reason, snapStatus.Message),
+			}); err != nil {
 				return r.handleStatusError(ctx, err, "Failed to update job status to Failed on snapshot failure")
 			}
-			metrics.MarkPMJInactive(req.NamespacedName.String())
-			metrics.RecordOutcome("failed")
-			r.recordPreviousPhaseDuration(job, pmv1alpha1.PodMigrationJobPhaseSnapshotting)
-			r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "Snapshot failed: %s - %s", reason, snapStatus.Message)
 			return ctrl.Result{}, nil
 
 		case snapshot.PhaseReady:
@@ -1744,24 +1653,13 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 					logger.Info(logMsg, "phase", originPod.Status.Phase, "reason", reason)
 					_ = r.getSnapshotProvider(job).Cleanup(ctx, job, podName)
-					job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
-					now := metav1.Now()
-					job.Status.CompletionTime = &now
-					meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
-						Type:               "Ready",
-						Status:             metav1.ConditionFalse,
-						Reason:             reason,
-						Message:            msg,
-						ObservedGeneration: job.Generation,
-					})
-					err = r.patchStatus(ctx, job, origJob)
-					if err != nil {
+					if err := r.failJob(ctx, job, origJob, failJobOptions{
+						Reason:       reason,
+						Message:      msg,
+						EventMessage: eventMsg,
+					}); err != nil {
 						return r.handleStatusError(ctx, err, "Failed to update job status to Failed on origin pod termination during snapshotting")
 					}
-					metrics.MarkPMJInactive(req.NamespacedName.String())
-					metrics.RecordOutcome("failed")
-					r.recordPreviousPhaseDuration(job, pmv1alpha1.PodMigrationJobPhaseSnapshotting)
-					r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", eventMsg)
 					return ctrl.Result{}, nil
 				}
 			}
@@ -2440,6 +2338,56 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	return ctrl.Result{}, nil
+}
+
+type failJobOptions struct {
+	Reason          string
+	Message         string
+	ExtraConditions []metav1.Condition // optional conditions applied in the same status patch
+	Outcome         string             // defaults to "failed"
+	EventMessage    string             // defaults to Message; omitted if SkipEvent is true
+	SkipEvent       bool               // for invariant-violation site that emits its own event
+}
+
+// failJob transitions a PodMigrationJob to Failed, sets CompletionTime if unset,
+// applies the Ready (False) condition alongside any ExtraConditions, patches
+// status, and—only after the status patch succeeds—records inactive/outcome/phase
+// duration metrics and emits a MigrationFailed warning event (unless SkipEvent).
+func (r *PodMigrationJobReconciler) failJob(ctx context.Context, job, origJob *pmv1alpha1.PodMigrationJob, opts failJobOptions) error {
+	prevPhase := job.Status.Phase
+	job.Status.Phase = pmv1alpha1.PodMigrationJobPhaseFailed
+	if job.Status.CompletionTime == nil {
+		now := metav1.Now()
+		job.Status.CompletionTime = &now
+	}
+	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
+		Type:               "Ready",
+		Status:             metav1.ConditionFalse,
+		Reason:             opts.Reason,
+		Message:            opts.Message,
+		ObservedGeneration: job.Generation,
+	})
+	for _, cond := range opts.ExtraConditions {
+		meta.SetStatusCondition(&job.Status.Conditions, cond)
+	}
+	if err := r.patchStatus(ctx, job, origJob); err != nil {
+		return err
+	}
+	metrics.MarkPMJInactive(types.NamespacedName{Namespace: job.Namespace, Name: job.Name}.String())
+	outcome := opts.Outcome
+	if outcome == "" {
+		outcome = "failed"
+	}
+	metrics.RecordOutcome(outcome)
+	r.recordPreviousPhaseDuration(job, prevPhase)
+	if !opts.SkipEvent {
+		eventMsg := opts.EventMessage
+		if eventMsg == "" {
+			eventMsg = opts.Message
+		}
+		r.recordPodEvent(ctx, job, corev1.EventTypeWarning, "MigrationFailed", "%s", eventMsg)
+	}
+	return nil
 }
 
 // markSucceededWithoutRestore concludes the PMJ with the given reason on both
