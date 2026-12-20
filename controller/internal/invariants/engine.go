@@ -266,11 +266,14 @@ func (e *Engine) Evaluate(ctx context.Context, s *ReconcileSnapshot) ([]Violatio
 		rules = DefaultRules
 	}
 
+	// Build the pointer index once on a shallow copy so all rules share it without
+	// mutating the caller's ReconcileSnapshot (preventing stale caches or data races).
+	evalSnap := *s
+	evalSnap.index = buildSnapshotIndex(&evalSnap)
+
 	var violations []Violation
-	ruleByID := make(map[string]Rule, len(rules))
 	for _, rule := range rules {
-		ruleByID[rule.ID()] = rule
-		vs := rule.Evaluate(s)
+		vs := rule.Evaluate(&evalSnap)
 		if len(vs) > 0 {
 			violations = append(violations, vs...)
 		}
@@ -316,6 +319,11 @@ func (e *Engine) Evaluate(ctx context.Context, s *ReconcileSnapshot) ([]Violatio
 		}
 		e.mu.Unlock()
 		return nil, false
+	}
+
+	ruleByID := make(map[string]Rule, len(rules))
+	for _, rule := range rules {
+		ruleByID[rule.ID()] = rule
 	}
 
 	if _, exists := e.activeViolations[scopeKey]; !exists && len(e.activeViolations) >= maxActiveViolationScopes {

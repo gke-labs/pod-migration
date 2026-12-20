@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 )
@@ -83,6 +84,96 @@ type ReconcileSnapshot struct {
 	// cold-start bypass without mutating the pod (C5). When nil, invariants fall
 	// back to the GKE Pod Snapshots podsnapshot.gke.io/ps-name annotation.
 	RestoreOrders RestoreOrderFunc `json:"-"`
+
+	// index holds a prebuilt, read-only pointer index over Primary/Namespace pods
+	// and PMJs shared across all rules within a single Engine.Evaluate call.
+	index *snapshotIndex
+}
+
+// snapshotIndex holds a read-only pointer index over Primary/Namespace pods and
+// PMJs shared across rules in a single evaluation. It assumes namespaced
+// Kubernetes objects with unique UIDs: pods and jobs are deduplicated
+// first-seen by "<namespace>/<name>", and podByUID indexes non-empty UIDs
+// first-seen.
+type snapshotIndex struct {
+	pods     []*corev1.Pod
+	jobs     []*pmv1alpha1.PodMigrationJob
+	podByKey map[string]*corev1.Pod
+	podByUID map[types.UID]*corev1.Pod
+	jobByKey map[string]*pmv1alpha1.PodMigrationJob
+}
+
+func buildSnapshotIndex(s *ReconcileSnapshot) *snapshotIndex {
+	if s == nil {
+		return &snapshotIndex{}
+	}
+
+	jobCap := len(s.NamespacePMJs)
+	if s.PrimaryPMJ != nil && s.PrimaryPMJ.Name != "" {
+		jobCap++
+	}
+	jobs := make([]*pmv1alpha1.PodMigrationJob, 0, jobCap)
+	jobByKey := make(map[string]*pmv1alpha1.PodMigrationJob, jobCap)
+	if s.PrimaryPMJ != nil && s.PrimaryPMJ.Name != "" {
+		key := s.PrimaryPMJ.Namespace + "/" + s.PrimaryPMJ.Name
+		jobByKey[key] = s.PrimaryPMJ
+		jobs = append(jobs, s.PrimaryPMJ)
+	}
+	for i := range s.NamespacePMJs {
+		j := &s.NamespacePMJs[i]
+		key := j.Namespace + "/" + j.Name
+		if _, ok := jobByKey[key]; !ok {
+			jobByKey[key] = j
+			jobs = append(jobs, j)
+		}
+	}
+
+	podCap := len(s.NamespacePods)
+	if s.PrimaryPod != nil && s.PrimaryPod.Name != "" {
+		podCap++
+	}
+	pods := make([]*corev1.Pod, 0, podCap)
+	podByKey := make(map[string]*corev1.Pod, podCap)
+	podByUID := make(map[types.UID]*corev1.Pod, podCap)
+	if s.PrimaryPod != nil && s.PrimaryPod.Name != "" {
+		key := s.PrimaryPod.Namespace + "/" + s.PrimaryPod.Name
+		podByKey[key] = s.PrimaryPod
+		pods = append(pods, s.PrimaryPod)
+		if s.PrimaryPod.UID != "" {
+			podByUID[s.PrimaryPod.UID] = s.PrimaryPod
+		}
+	}
+	for i := range s.NamespacePods {
+		p := &s.NamespacePods[i]
+		key := p.Namespace + "/" + p.Name
+		if _, ok := podByKey[key]; !ok {
+			podByKey[key] = p
+			pods = append(pods, p)
+			if p.UID != "" {
+				if _, seenUID := podByUID[p.UID]; !seenUID {
+					podByUID[p.UID] = p
+				}
+			}
+		}
+	}
+
+	return &snapshotIndex{
+		pods:     pods,
+		jobs:     jobs,
+		podByKey: podByKey,
+		podByUID: podByUID,
+		jobByKey: jobByKey,
+	}
+}
+
+func (s *ReconcileSnapshot) getIndex() *snapshotIndex {
+	if s == nil {
+		return &snapshotIndex{}
+	}
+	if s.index != nil {
+		return s.index
+	}
+	return buildSnapshotIndex(s)
 }
 
 // SnapshotProgress captures the point-in-time checkpoint progress observed for an
