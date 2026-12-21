@@ -56,8 +56,9 @@ var (
 	})
 
 	// OutcomesTotal counts completed pod migration jobs by outcome label.
-	// Outcomes: succeeded | failed | timeout | budget_timeout | fallback | succeeded_without_restore | engine_not_registered | restore_lost | deleted
+	// Outcomes: succeeded | failed | timeout | budget_timeout | policy_timeout | fallback | succeeded_without_restore | engine_not_registered | restore_lost | deleted
 	// (budget_timeout: timed out waiting in Pending for the PodDisruptionBudget, with nothing checkpointed;
+	// policy_timeout: timed out waiting in Pending for an admission webhook on evictions that couldn't be called, with nothing checkpointed, #292;
 	// engine_not_registered: the job names a snapshot engine that the controller doesn't register;
 	// restore_lost: a restored replacement's container restarted before the restore was verified;
 	// deleted: an active job was deleted before migration completed;
@@ -118,9 +119,11 @@ var (
 		Help: "Total number of pods skipped for spot preemption migration by reason.",
 	}, []string{"reason"})
 
-	// BudgetChecksTotal counts the dry-run evictions that check a source's
-	// disruption budget before its checkpoint (#42), by result.
-	// Results: allowed | budget_exhausted | in_flight | check_error
+	// BudgetChecksTotal counts the checks of a source's disruption budget
+	// before its checkpoint (#42), most of them dry-run evictions, by result.
+	// Results: allowed | budget_exhausted | in_flight | policy_unavailable | check_error
+	// (policy_unavailable: an admission webhook on evictions with
+	// failurePolicy: Fail couldn't be called, #292)
 	BudgetChecksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "pod_migration_budget_checks_total",
 		Help: "Total number of disruption budget checks (dry-run evictions) before a checkpoint, by result.",

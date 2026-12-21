@@ -197,7 +197,8 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 			logger.Info("Migration checkpoint complete, allowing eviction", "job", jobName, "phase", job.Status.Phase)
 			return admission.Allowed("migration checkpoint complete")
 		case util.FailedOnDisruptionBudget(job):
-			// The job waited in Pending for the PodDisruptionBudget until its
+			// The job waited in Pending for the PodDisruptionBudget, or for an
+			// admission webhook that couldn't be called (#292), until its
 			// deadline and checkpointed nothing (#42). The evictor is still asking,
 			// so replace the expired job instead of falling back to a cold eviction.
 			// It's deleted right before the new job is created, once the checks
@@ -208,7 +209,7 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 			logger.Info("Migration job concluded without restore, allowing eviction (fail-open)", "job", jobName, "phase", job.Status.Phase)
 			return admission.Allowed("migration concluded without restore, falling back to cold eviction")
 		case util.WaitingForDisruptionBudget(job):
-			return denied429("migration job waiting for the PodDisruptionBudget to allow a disruption; nothing has been checkpointed")
+			return denied429("migration job waiting for the PodDisruptionBudget or an eviction admission webhook to allow a disruption; nothing has been checkpointed")
 		default:
 			return denied429(fmt.Sprintf("migration job in progress: status %s", job.Status.Phase))
 		}
@@ -418,10 +419,10 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 	if expiredJob != nil {
 		uid := expiredJob.UID
 		if delErr := a.Client.Delete(ctx, expiredJob, client.Preconditions{UID: &uid}); delErr != nil && !apierrors.IsNotFound(delErr) {
-			logger.Error(delErr, "Failed to delete a job that timed out waiting for the disruption budget", "job", jobName)
-			return denied429("replacing a migration job that timed out waiting for the PodDisruptionBudget, retrying")
+			logger.Error(delErr, "Failed to delete a job that timed out waiting in Pending", "job", jobName, "waitedFor", expiredWait(expiredJob))
+			return denied429(fmt.Sprintf("replacing a migration job that timed out waiting for %s, retrying", expiredWait(expiredJob)))
 		}
-		logger.Info("Replacing a job that timed out waiting for the disruption budget", "job", jobName)
+		logger.Info("Replacing a job that timed out waiting in Pending", "job", jobName, "waitedFor", expiredWait(expiredJob))
 	}
 
 	// Create new PodMigrationJob
@@ -462,10 +463,20 @@ func (a *EvictionGate) Handle(ctx context.Context, req admission.Request) admiss
 	}
 
 	if expiredJob != nil && a.Recorder != nil {
-		a.Recorder.Event(pod, corev1.EventTypeNormal, "MigrationRestartedAfterBudgetWait",
-			"The previous migration job timed out waiting for the PodDisruptionBudget without a checkpoint; started a new one")
+		a.Recorder.Eventf(pod, corev1.EventTypeNormal, "MigrationRestartedAfterBudgetWait",
+			"The previous migration job timed out without a checkpoint while waiting for %s; started a new one", expiredWait(expiredJob))
 	}
 	return denied429("migration job spawned")
+}
+
+// expiredWait names what a job that FailedOnDisruptionBudget waited for, for
+// messages: the PodDisruptionBudget, or an admission webhook on evictions that
+// couldn't be called (#292).
+func expiredWait(job *pmv1alpha1.PodMigrationJob) string {
+	if ready := meta.FindStatusCondition(job.Status.Conditions, "Ready"); ready != nil && ready.Reason == util.ReasonDisruptionPolicyTimeout {
+		return "an admission webhook on evictions that couldn't be called"
+	}
+	return "the PodDisruptionBudget"
 }
 
 // taintToBeDeletedByClusterAutoscaler is the taint the cluster autoscaler puts

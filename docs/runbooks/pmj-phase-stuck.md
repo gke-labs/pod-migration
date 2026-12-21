@@ -3,7 +3,7 @@
 ## Alerts Covered
 
 - **`PodMigrationPhaseDurationElevated`** (`severity: warning`): A migration phase (`Pending`, `Snapshotting`, `Evicting`, or `Restoring`) took longer than 300 seconds (P95) upon completion. (Note: observed when jobs leave a phase; wedged migrations hitting ceilings alert on `PodMigrationJobTimeoutsHigh`).
-- **`PodMigrationJobTimeoutsHigh`** (`severity: warning`): PodMigrationJobs are failing with `timeout` or `budget_timeout` outcomes.
+- **`PodMigrationJobTimeoutsHigh`** (`severity: warning`): PodMigrationJobs are failing with `timeout`, `budget_timeout`, or `policy_timeout` outcomes.
 - **`PodMigrationBudgetExhaustedHigh`** (`severity: warning`): Pre-checkpoint dry-run evictions are repeatedly blocked by PodDisruptionBudgets (`budget_exhausted`).
 - **`PodMigrationControllerDown`** (`severity: critical`): Controller manager process is unreachable or not serving metrics on `:8080/metrics`.
 
@@ -52,6 +52,15 @@ kill $PF_PID
 ```
 
 If `pod_migration_budget_checks_total{result="budget_exhausted"}` is rising, the workload owner configured a strict PDB (`maxUnavailable: 0` or `minAvailable: 100%`) that disallows eviction.
+
+If `pod_migration_budget_checks_total{result="policy_unavailable"}` is rising, an admission webhook on `pods/eviction` with `failurePolicy: Fail` can't be called, so every eviction in its scope fails, not only the migration's dry run. The job's `DisruptionBudgetChecked` condition (reason `PolicyUnavailable`) and its `MigrationDeferredByPolicy` pod event name the webhook, and the controller's log has the full error. Find the webhook, in a validating or a mutating configuration, and check its service and endpoints:
+
+```bash
+kubectl get validatingwebhookconfigurations -o jsonpath='{range .items[*]}{.metadata.name}{": "}{range .webhooks[*]}{.name}{" "}{end}{"\n"}{end}'
+kubectl get mutatingwebhookconfigurations -o jsonpath='{range .items[*]}{.metadata.name}{": "}{range .webhooks[*]}{.name}{" "}{end}{"\n"}{end}'
+```
+
+The job keeps waiting without checkpointing anything. If it times out first, it fails with reason `DisruptionPolicyTimeout` (outcome `policy_timeout`), and the next eviction starts a fresh job (event `MigrationRestartedAfterBudgetWait`).
 
 #### B. If Phase == `Snapshotting` (Checkpoint Stalled)
 

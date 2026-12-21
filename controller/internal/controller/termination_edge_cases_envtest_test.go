@@ -625,6 +625,38 @@ func TestT1_TerminationEdgeCases(t *testing.T) {
 		}
 		waitFor(t, "the eviction webhook to fail open", dryRunEvict(probe), func(err error) bool { return err == nil })
 	}
+	// policyWebhookDown registers a disruption-policy webhook on evictions,
+	// as an external maintenance-window controller does (pods/eviction
+	// CREATE, failurePolicy Fail), pointed at an address nothing serves,
+	// scoped to ns. It waits until a dry-run eviction of probe fails on it.
+	policyWebhookDown := func(t *testing.T, ns string, probe *corev1.Pod) {
+		t.Helper()
+		fail := admissionregistrationv1.Fail
+		none := admissionregistrationv1.SideEffectClassNone
+		timeout := int32(2)
+		url := unreachableURL(t, "/validate-eviction")
+		vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "policy-down-" + ns},
+			Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+				Name:                    "vpolicy.example.com",
+				AdmissionReviewVersions: []string{"v1"},
+				SideEffects:             &none,
+				FailurePolicy:           &fail,
+				TimeoutSeconds:          &timeout,
+				ClientConfig:            admissionregistrationv1.WebhookClientConfig{URL: &url},
+				NamespaceSelector:       nsSelector(ns),
+				Rules: []admissionregistrationv1.RuleWithOperations{{
+					Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods/eviction"}},
+				}},
+			}},
+		}
+		if err := k8sClient.Create(ctx, vwc); err != nil {
+			t.Fatalf("create the unreachable policy webhook: %v", err)
+		}
+		t.Cleanup(func() { _ = k8sClient.Delete(ctx, vwc) })
+		waitFor(t, "the unreachable policy webhook", dryRunEvict(probe), isWebhookCallFailure)
+	}
 
 	// ---- 1. Forced deletion -------------------------------------------------
 
@@ -694,6 +726,23 @@ func TestT1_TerminationEdgeCases(t *testing.T) {
 		reconcile(t, rec, ns, job.Name)
 		wantFailedPodNotFound(t, job, source)
 		wantColdReplacement(t, rs, job, "deny403-replacement")
+	})
+
+	// An external policy webhook with failurePolicy Fail that's down (#292):
+	// the dry run's 500 "failed calling webhook" defers the job, False with
+	// PolicyUnavailable, and nothing is fenced or triggered.
+	t.Run("ForcedDelete_PendingDeferredByUnreachableWebhook500", func(t *testing.T) {
+		ns := createTestNamespace(t, ctx, k8sClient, "t292-webhook500")
+		rec := newJobReconciler()
+		rs := newReplicaSet(t, ns, "webhook500")
+		source := newSource(t, rs, "webhook500-source")
+		policyWebhookDown(t, ns, source)
+
+		job := pendingDeferred(t, rec, rs, source, metav1.ConditionFalse, reasonPolicyUnavailable)
+		forceDelete(t, source)
+		reconcile(t, rec, ns, job.Name)
+		wantFailedPodNotFound(t, job, source)
+		wantColdReplacement(t, rs, job, "webhook500-replacement")
 	})
 
 	t.Run("ForcedDelete_SnapshottingBeforeTheFence", func(t *testing.T) {

@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	pmv1alpha1 "github.com/gke-labs/pod-migration/controller/api/v1alpha1"
 )
@@ -308,5 +309,31 @@ func TestInFlightBudgetChecker_CachedBudgetSkipsTheDryRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestInFlightBudgetChecker_PassesThroughWebhookUnavailable: the in-flight
+// checker that production wraps around the dry run returns the dry run's
+// PolicyUnavailable answer as is, so the job is deferred rather than failed
+// (#292).
+func TestInFlightBudgetChecker_PassesThroughWebhookUnavailable(t *testing.T) {
+	down := webhookCallFailureError(policyWebhook)
+	self := ifJob("self", "a", pmv1alpha1.PodMigrationJobPhasePending)
+	dryRuns := 0
+	c := fake.NewClientBuilder().WithScheme(budgetScheme()).
+		WithObjects(ifPod("a", true), ifPod("b", true), ifPDB(1, "db", nil), self).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceCreate: func(context.Context, client.Client, string, client.Object, client.Object, ...client.SubResourceCreateOption) error {
+				dryRuns++
+				return down
+			},
+		}).Build()
+	checker := &InFlightBudgetChecker{Client: c, DryRun: EvictionBudgetChecker{Client: c}}
+	reason, err := checker.Check(context.Background(), self, "a")
+	if reason != reasonPolicyUnavailable || err == nil || !strings.Contains(err.Error(), "failed calling webhook") {
+		t.Fatalf("Check = (%q, %v), want %q with the webhook call failure", reason, err, reasonPolicyUnavailable)
+	}
+	if dryRuns != 1 {
+		t.Errorf("dry runs = %d, want 1", dryRuns)
 	}
 }
