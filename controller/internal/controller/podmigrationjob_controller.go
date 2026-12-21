@@ -1426,10 +1426,10 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	switch job.Status.Phase {
 	case pmv1alpha1.PodMigrationJobPhasePending:
 		var annotationUpdated bool
-		// Capture PV Names, origin node name (and its machine type and version), and migration timeout before starting checkpoint (pod is guaranteed to exist).
+		// Capture PV Names, origin node name (and its machine type and version), the source pod's origin start time, and migration timeout before starting checkpoint (pod is guaranteed to exist).
 		// A job waiting for the disruption budget checks the source again on every pass,
 		// since the source can be deleted, replaced, or finish during the wait (#42).
-		if len(job.Status.PVsToDetach) == 0 || job.Status.OriginNodeName == "" || (job.Annotations == nil || job.Annotations[util.AnnotationMigrationTimeout] == "") ||
+		if len(job.Status.PVsToDetach) == 0 || job.Status.OriginNodeName == "" || job.Status.OriginPodStartTime == nil || (job.Annotations == nil || job.Annotations[util.AnnotationMigrationTimeout] == "") ||
 			waitingForDisruptionBudget(job) {
 			originPod := &corev1.Pod{}
 			err = r.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: podName}, originPod)
@@ -1532,6 +1532,10 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// Best effort; like OriginNodeName, they go out with the status
 			// write that ends this pass.
 			r.recordSourceNode(ctx, job, originPod.Spec.NodeName)
+			// A StatefulSet creates the replacement only once the source is
+			// gone, so record now too when the source pod was first created
+			// (#298). It goes out with the same status write.
+			recordOriginStartTime(ctx, job, originPod)
 
 			if job.Annotations == nil {
 				job.Annotations = make(map[string]string)
