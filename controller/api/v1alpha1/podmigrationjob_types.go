@@ -70,6 +70,19 @@ type PodMigrationJobStatus struct {
 	// +optional
 	OriginNodeKubeletVersion string `json:"originNodeKubeletVersion,omitempty"`
 
+	// OriginPodStartTime records, while the job is Pending, when the source pod
+	// was first created, counting from the pod it continues if it came from an
+	// earlier warm move (#298): the source pod's
+	// pod-migration.gke.io/origin-start-time annotation when it's RFC 3339 in
+	// UTC with whole seconds and not later than the pod's creationTimestamp,
+	// and otherwise the pod's creationTimestamp. A warm move replaces the pod
+	// with a new Pod object, which gets a new creationTimestamp, and a
+	// StatefulSet creates the replacement only after the source pod is gone,
+	// so the time is held here. Empty when the job was past Pending when the
+	// controller was upgraded.
+	// +optional
+	OriginPodStartTime *metav1.Time `json:"originPodStartTime,omitempty"`
+
 	// CompletionTime is the timestamp when this job transitioned to a terminal phase (Succeeded/Failed).
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
