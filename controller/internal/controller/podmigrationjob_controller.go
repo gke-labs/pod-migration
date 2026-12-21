@@ -1245,6 +1245,13 @@ func (r *PodMigrationJobReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 					reason = util.ReasonDisruptionBudgetTimeout
 					outcome = "budget_timeout"
 					message = fmt.Sprintf("Migration job timed out (exceeded %v limit) waiting for the PodDisruptionBudget; nothing was checkpointed, and the next eviction starts a new job", migrationTimeout)
+				} else if deferredByEvictionPolicy(job) {
+					// Nothing was checkpointed either, and an evictor's eviction
+					// normally fails on the same webhook. The eviction webhook
+					// replaces this job with a fresh one on the next eviction (#292).
+					reason = util.ReasonDisruptionPolicyTimeout
+					outcome = "policy_timeout"
+					message = fmt.Sprintf("Migration job timed out (exceeded %v limit) waiting for an admission webhook on evictions that couldn't be called; nothing was checkpointed, and the next eviction starts a new job", migrationTimeout)
 				}
 				if unanswered, trigger := r.triggerUnanswered(ctx, job); unanswered {
 					message = fmt.Sprintf("Migration job timed out (exceeded %v limit) while its snapshot trigger %s was still unanswered: the engine never named a snapshot for it. The trigger's events may say why (for example WorkOrderInUse or WaitingForWorkOrderDeletion from the CRIU engine): kubectl get events -n %s --field-selector involvedObject.name=%s",

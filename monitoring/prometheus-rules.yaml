@@ -23,14 +23,14 @@ spec:
             runbook_url: "https://github.com/gke-labs/pod-migration/blob/main/docs/runbooks/pmj-phase-stuck.md"
 
         - alert: PodMigrationJobTimeoutsHigh
-          expr: sum(rate(pod_migration_outcomes_total{outcome=~"timeout|budget_timeout"}[15m])) > 0
+          expr: sum(rate(pod_migration_outcomes_total{outcome=~"timeout|budget_timeout|policy_timeout"}[15m])) > 0
           for: 10m
           labels:
             severity: warning
             component: controller
           annotations:
             summary: "Pod migration jobs are timing out"
-            description: 'Pod migration jobs are encountering timeouts (rate: {{ $value | printf "%.4f" }}/s over 15m). Check PodDisruptionBudget availability or snapshot engine progress.'
+            description: 'Pod migration jobs are encountering timeouts (rate: {{ $value | printf "%.4f" }}/s over 15m). Check PodDisruptionBudget availability, admission webhooks on evictions that cannot be called, or snapshot engine progress.'
             runbook_url: "https://github.com/gke-labs/pod-migration/blob/main/docs/runbooks/pmj-phase-stuck.md"
 
         - alert: PodMigrationSchedulingGateWedged

@@ -17,10 +17,13 @@ package controller
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,7 +54,9 @@ func TestEvictionBudgetChecker_Envtest(t *testing.T) {
 			t.Errorf("stopping envtest: %v", err)
 		}
 	})
-	c, err := client.New(cfg, client.Options{Scheme: budgetScheme()})
+	scheme := budgetScheme()
+	_ = admissionregistrationv1.AddToScheme(scheme)
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatalf("creating client: %v", err)
 	}
@@ -146,4 +151,118 @@ func TestEvictionBudgetChecker_Envtest(t *testing.T) {
 	if reason, err := checker.Check(ctx, job, "gone"); reason != reasonBudgetCheckError || !apierrors.IsNotFound(err) {
 		t.Errorf("missing pod: Check = (%q, %v), want %q with a 404", reason, err, reasonBudgetCheckError)
 	}
+
+	// An admission webhook on evictions with failurePolicy: Fail that can't
+	// be called (#292). The API server answers the dry run with its own 500,
+	// "failed calling webhook", which defers the job: the evictor's eviction
+	// fails on the same webhook. The budget is free, so only the webhook
+	// refuses.
+	setAllowed(1)
+	removeWebhook := unreachableEvictionWebhook(t, ctx, c, ns, pod)
+	reason, err = checker.Check(ctx, job, "source")
+	if reason != reasonPolicyUnavailable {
+		t.Fatalf("webhook down: Check = (%q, %v), want %q", reason, err, reasonPolicyUnavailable)
+	}
+	if name, ok := webhookCallFailure(err); !ok || name != envtestPolicyWebhook {
+		t.Errorf("webhook down: webhookCallFailure(%v) = (%q, %t), want (%q, true)", err, name, ok, envtestPolicyWebhook)
+	}
+	if msg := policyUnavailable(err); !strings.Contains(msg, envtestPolicyWebhook) || strings.Contains(msg, "127.0.0.1") {
+		t.Errorf("webhook down: message %q should name the webhook and leave out its URL", msg)
+	}
+	// Authorization comes before admission, so a user that may not create
+	// pods/eviction gets the authorizer's 403 even while the webhook is down.
+	// It stays a CheckError, which still falls back to a cold eviction.
+	user, err := testEnv.AddUser(envtest.User{Name: "no-evictions"}, nil)
+	if err != nil {
+		t.Fatalf("adding user: %v", err)
+	}
+	userClient, err := client.New(user.Config(), client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("creating client: %v", err)
+	}
+	reason, err = EvictionBudgetChecker{Client: userClient}.Check(ctx, job, "source")
+	if reason != reasonBudgetCheckError || !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), `cannot create resource "pods/eviction"`) {
+		t.Errorf("RBAC: Check = (%q, %v), want %q with the authorizer's 403", reason, err, reasonBudgetCheckError)
+	}
+	removeWebhook()
+	if reason, err := checker.Check(ctx, job, "source"); reason != reasonBudgetAllowed {
+		t.Errorf("webhook removed: Check = (%q, %v), want %q", reason, err, reasonBudgetAllowed)
+	}
+}
+
+// envtestPolicyWebhook names the unreachable admission webhook below.
+const envtestPolicyWebhook = "vpolicy.example.com"
+
+// unreachableEvictionWebhook registers a validating webhook on pods/eviction
+// with failurePolicy: Fail, as a disruption-policy controller does, pointed at
+// a local port nothing listens on and scoped to ns. It waits until a dry-run
+// eviction of probe fails on it, and returns a func that removes it and waits
+// until dry runs no longer do.
+func unreachableEvictionWebhook(t *testing.T, ctx context.Context, c client.Client, ns string, probe *corev1.Pod) (remove func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	url := "https://" + l.Addr().String() + "/validate-eviction"
+	_ = l.Close()
+	fail := admissionregistrationv1.Fail
+	none := admissionregistrationv1.SideEffectClassNone
+	timeout := int32(2)
+	vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy-down-" + ns},
+		Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+			Name:                    envtestPolicyWebhook,
+			AdmissionReviewVersions: []string{"v1"},
+			SideEffects:             &none,
+			FailurePolicy:           &fail,
+			TimeoutSeconds:          &timeout,
+			ClientConfig:            admissionregistrationv1.WebhookClientConfig{URL: &url},
+			NamespaceSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns}},
+			Rules: []admissionregistrationv1.RuleWithOperations{{
+				Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+				Rule:       admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods/eviction"}},
+			}},
+		}},
+	}
+	if err := c.Create(ctx, vwc); err != nil {
+		t.Fatalf("creating the unreachable webhook: %v", err)
+	}
+	dryRun := func() error {
+		uid := probe.UID
+		return c.SubResource("eviction").Create(ctx, probe, &policyv1.Eviction{
+			ObjectMeta:    metav1.ObjectMeta{Name: probe.Name, Namespace: probe.Namespace},
+			DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}},
+		}, client.DryRunAll)
+	}
+	failsOnWebhook := func(err error) bool { return err != nil && strings.Contains(err.Error(), "failed calling webhook") }
+	waitUntil := func(what string, done func(error) bool) {
+		t.Helper()
+		deadline := time.Now().Add(60 * time.Second)
+		for {
+			err := dryRun()
+			if done(err) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s; last error: %v", what, err)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	waitUntil("the unreachable webhook", failsOnWebhook)
+	removed := false
+	remove = func() {
+		if removed {
+			return
+		}
+		removed = true
+		if err := c.Delete(ctx, vwc); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("deleting the unreachable webhook: %v", err)
+			return
+		}
+		waitUntil("the unreachable webhook to be removed", func(err error) bool { return !failsOnWebhook(err) })
+	}
+	t.Cleanup(remove)
+	return remove
 }

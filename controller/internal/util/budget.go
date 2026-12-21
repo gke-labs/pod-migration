@@ -33,6 +33,13 @@ const (
 	// eviction webhook replaces it with a fresh job on the next eviction instead
 	// of allowing a cold eviction (#42).
 	ReasonDisruptionBudgetTimeout = "DisruptionBudgetTimeout"
+
+	// ReasonDisruptionPolicyTimeout is the Ready reason of a job that waited in
+	// Pending until its deadline because an admission webhook on evictions,
+	// whose failurePolicy is Fail, couldn't be called on its last check (#292).
+	// Like a DisruptionBudgetTimeout job, it checkpointed nothing, and the
+	// eviction webhook replaces it with a fresh job on the next eviction.
+	ReasonDisruptionPolicyTimeout = "DisruptionPolicyTimeout"
 )
 
 // WaitingForDisruptionBudget reports whether a Pending job's last budget check
@@ -45,11 +52,14 @@ func WaitingForDisruptionBudget(job *pmv1alpha1.PodMigrationJob) bool {
 	return cond != nil && cond.Status != metav1.ConditionTrue
 }
 
-// FailedOnDisruptionBudget reports whether job failed waiting for the budget.
+// FailedOnDisruptionBudget reports whether job failed waiting in Pending, with
+// nothing checkpointed, for the budget or for an admission webhook on
+// evictions that couldn't be called (#292): the jobs that the eviction webhook
+// replaces with a fresh one instead of allowing a cold eviction.
 func FailedOnDisruptionBudget(job *pmv1alpha1.PodMigrationJob) bool {
 	if job == nil || job.Status.Phase != pmv1alpha1.PodMigrationJobPhaseFailed {
 		return false
 	}
 	ready := meta.FindStatusCondition(job.Status.Conditions, "Ready")
-	return ready != nil && ready.Reason == ReasonDisruptionBudgetTimeout
+	return ready != nil && (ready.Reason == ReasonDisruptionBudgetTimeout || ready.Reason == ReasonDisruptionPolicyTimeout)
 }

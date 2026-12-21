@@ -120,8 +120,8 @@ func TestEvictionGate_ReplacesJobThatTimedOutOnBudget(t *testing.T) {
 	}
 	select {
 	case ev := <-recorder.Events:
-		if !strings.Contains(ev, "MigrationRestartedAfterBudgetWait") {
-			t.Errorf("unexpected event %q", ev)
+		if !strings.Contains(ev, "MigrationRestartedAfterBudgetWait") || !strings.Contains(ev, "PodDisruptionBudget") || strings.Contains(ev, "admission webhook") {
+			t.Errorf("unexpected event %q, want MigrationRestartedAfterBudgetWait naming the PodDisruptionBudget", ev)
 		}
 	default:
 		t.Error("expected a MigrationRestartedAfterBudgetWait event")
@@ -142,11 +142,44 @@ func TestEvictionGate_OtherFailedJobsStillFallBackCold(t *testing.T) {
 }
 
 func TestEvictionGate_WaitingForBudgetAnswers429(t *testing.T) {
-	waiting := budgetTestJob(pmv1alpha1.PodMigrationJobPhasePending,
-		metav1.Condition{Type: util.ConditionDisruptionBudgetChecked, Status: metav1.ConditionFalse, Reason: "BudgetExhausted", LastTransitionTime: metav1.Now()})
-	resp, _, _ := handleBudgetEviction(t, budgetTestObjects(waiting), false)
-	if resp.Allowed || resp.Result == nil || resp.Result.Code != 429 || !strings.Contains(resp.Result.Message, "PodDisruptionBudget") {
-		t.Fatalf("expected a 429 that names the PodDisruptionBudget, got allowed=%t result=%+v", resp.Allowed, resp.Result)
+	for _, reason := range []string{"BudgetExhausted", "PolicyUnavailable"} {
+		t.Run(reason, func(t *testing.T) {
+			waiting := budgetTestJob(pmv1alpha1.PodMigrationJobPhasePending,
+				metav1.Condition{Type: util.ConditionDisruptionBudgetChecked, Status: metav1.ConditionFalse, Reason: reason, LastTransitionTime: metav1.Now()})
+			resp, _, _ := handleBudgetEviction(t, budgetTestObjects(waiting), false)
+			if resp.Allowed || resp.Result == nil || resp.Result.Code != 429 || !strings.Contains(resp.Result.Message, "PodDisruptionBudget") {
+				t.Fatalf("expected a 429 that names the PodDisruptionBudget, got allowed=%t result=%+v", resp.Allowed, resp.Result)
+			}
+		})
+	}
+}
+
+// TestEvictionGate_ReplacesJobThatTimedOutOnPolicy: a job that timed out in
+// Pending waiting for an admission webhook that couldn't be called
+// checkpointed nothing, and the evictor couldn't get past that webhook
+// either. Like a job that waited for the budget, it's replaced with a fresh
+// job instead of falling back to a cold eviction (#292).
+func TestEvictionGate_ReplacesJobThatTimedOutOnPolicy(t *testing.T) {
+	expired := budgetTestJob(pmv1alpha1.PodMigrationJobPhaseFailed,
+		metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: util.ReasonDisruptionPolicyTimeout, LastTransitionTime: metav1.Now()})
+	resp, c, recorder := handleBudgetEviction(t, budgetTestObjects(expired), false)
+	if resp.Allowed || resp.Result == nil || resp.Result.Code != 429 {
+		t.Fatalf("expected 429, got allowed=%t result=%+v", resp.Allowed, resp.Result)
+	}
+	job := &pmv1alpha1.PodMigrationJob{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: expired.Name}, job); err != nil {
+		t.Fatalf("expected a new job: %v", err)
+	}
+	if job.UID == expired.UID || job.Status.Phase == pmv1alpha1.PodMigrationJobPhaseFailed {
+		t.Errorf("expected a fresh job, got UID %q phase %q", job.UID, job.Status.Phase)
+	}
+	select {
+	case ev := <-recorder.Events:
+		if !strings.Contains(ev, "MigrationRestartedAfterBudgetWait") || !strings.Contains(ev, "admission webhook") {
+			t.Errorf("unexpected event %q, want MigrationRestartedAfterBudgetWait naming the admission webhook", ev)
+		}
+	default:
+		t.Error("expected a MigrationRestartedAfterBudgetWait event")
 	}
 }
 

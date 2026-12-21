@@ -51,6 +51,11 @@ const (
 	reasonBudgetAllowed    = "Allowed"
 	reasonBudgetExhausted  = "BudgetExhausted"
 	reasonBudgetCheckError = "CheckError"
+	// reasonPolicyUnavailable: an admission webhook on evictions whose
+	// failurePolicy is Fail couldn't be called (#292). An evictor's eviction
+	// normally fails on the same webhook, so the job waits as it does for the
+	// budget, and times out the same way, to be replaced by a fresh job.
+	reasonPolicyUnavailable = "PolicyUnavailable"
 
 	// A waiting job checks the budget again after half the time the budget has
 	// blocked it so far, between budgetRecheckInterval and
@@ -65,7 +70,8 @@ const (
 // its eviction now.
 type DisruptionBudgetChecker interface {
 	// Check returns the condition reason for the result: Allowed, or
-	// BudgetExhausted or CheckError together with the error.
+	// BudgetExhausted, MigrationsInFlight, PolicyUnavailable or CheckError
+	// together with the error.
 	Check(ctx context.Context, job *pmv1alpha1.PodMigrationJob, podName string) (string, error)
 }
 
@@ -89,6 +95,7 @@ func (c EvictionBudgetChecker) Check(ctx context.Context, job *pmv1alpha1.PodMig
 		eviction.DeleteOptions.Preconditions = &metav1.Preconditions{UID: &uid}
 	}
 	err := c.Client.SubResource("eviction").Create(ctx, pod, eviction, client.DryRunAll)
+	_, webhookDown := webhookCallFailure(err)
 	switch {
 	case err == nil:
 		return reasonBudgetAllowed, nil
@@ -97,6 +104,14 @@ func (c EvictionBudgetChecker) Check(ctx context.Context, job *pmv1alpha1.PodMig
 		// 429, such as API Priority and Fairness throttling the request, isn't
 		// the budget's answer.
 		return reasonBudgetExhausted, err
+	case webhookDown:
+		// An admission webhook with failurePolicy: Fail couldn't be called.
+		// Unless the webhook exempts some callers, or fails only dry runs, the
+		// evictor's own eviction fails on it too. Then a cold eviction at the
+		// deadline wouldn't get anyone through sooner: it would only turn the
+		// warm migration that can run once the webhook is back into a cold
+		// one (#292).
+		return reasonPolicyUnavailable, err
 	default:
 		return reasonBudgetCheckError, err
 	}
@@ -123,8 +138,9 @@ func isSpotPreemptionJob(job *pmv1alpha1.PodMigrationJob) bool {
 // proceed=true. A dry run that finds no source pod fails the job, since there's
 // nothing left to migrate. On any other result it records the condition,
 // persists the status if it changed, emits MigrationDeferredByPDB the first
-// time the budget blocks the job, and returns the result that requeues the
-// next check.
+// time the budget blocks the job, or MigrationDeferredByPolicy the first time
+// an admission webhook can't be called, and returns the result that requeues
+// the next check.
 func (r *PodMigrationJobReconciler) checkDisruptionBudget(ctx context.Context, job, origJob *pmv1alpha1.PodMigrationJob, podName string) (res ctrl.Result, proceed bool, err error) {
 	reason, checkErr := r.BudgetChecker.Check(ctx, job, podName)
 	switch reason {
@@ -142,6 +158,8 @@ func (r *PodMigrationJobReconciler) checkDisruptionBudget(ctx context.Context, j
 		metrics.RecordBudgetCheck("budget_exhausted")
 	case reasonMigrationsInFlight:
 		metrics.RecordBudgetCheck("in_flight")
+	case reasonPolicyUnavailable:
+		metrics.RecordBudgetCheck("policy_unavailable")
 	default:
 		reason = reasonBudgetCheckError
 		metrics.RecordBudgetCheck("check_error")
@@ -155,6 +173,10 @@ func (r *PodMigrationJobReconciler) checkDisruptionBudget(ctx context.Context, j
 	// migrations in flight under it. During a drain, a job goes back and forth
 	// between the two as its siblings migrate, which doesn't repeat it.
 	firstBlock := prev == nil || (prev.Reason != reasonBudgetExhausted && prev.Reason != reasonMigrationsInFlight)
+	// Likewise MigrationDeferredByPolicy marks the first check that an
+	// admission webhook couldn't be called for. Decided before the condition
+	// is written below, which overwrites prev in place.
+	firstPolicyBlock := prev == nil || prev.Reason != reasonPolicyUnavailable
 	status := metav1.ConditionFalse
 	refusal := fmt.Sprint(checkErr)
 	if cause, ok := apierrors.StatusCause(checkErr, policyv1.DisruptionBudgetCause); ok {
@@ -167,6 +189,9 @@ func (r *PodMigrationJobReconciler) checkDisruptionBudget(ctx context.Context, j
 		message = fmt.Sprintf("The dry-run eviction of the source failed, so nothing is checkpointed yet: %v", checkErr)
 	case reasonMigrationsInFlight:
 		message = fmt.Sprintf("Other migrations under the PodDisruptionBudget are in flight, so nothing is checkpointed yet: %v", checkErr)
+	case reasonPolicyUnavailable:
+		// Not the error itself: it carries the webhook's URL.
+		message = fmt.Sprintf("A dry-run eviction of the source failed because %s, so nothing is checkpointed yet; the job waits until it can be called", policyUnavailable(checkErr))
 	}
 	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
 		Type:               ConditionDisruptionBudgetChecked,
@@ -189,10 +214,21 @@ func (r *PodMigrationJobReconciler) checkDisruptionBudget(ctx context.Context, j
 		r.recordPodEvent(ctx, job, corev1.EventTypeNormal, "MigrationDeferredByPDB",
 			"Migration is waiting for other migrations under the PodDisruptionBudget to finish (%v); nothing has been checkpointed", checkErr)
 	}
+	if firstPolicyBlock && reason == reasonPolicyUnavailable {
+		r.recordPodEvent(ctx, job, corev1.EventTypeNormal, "MigrationDeferredByPolicy",
+			"Migration is waiting because %s; nothing has been checkpointed", policyUnavailable(checkErr))
+	}
 	deadline := migrationDeadlineAnchor(job).Add(r.getMigrationTimeout(job))
 	after := budgetRecheckAfter(meta.FindStatusCondition(job.Status.Conditions, ConditionDisruptionBudgetChecked),
 		deadline, time.Now())
-	log.FromContext(ctx).Info("Disruption budget doesn't allow the source's eviction yet; waiting in Pending", "reason", reason, "recheckAfter", after)
+	logger := log.FromContext(ctx)
+	if reason == reasonPolicyUnavailable {
+		// The condition and the event leave the error out, since it carries
+		// the webhook's URL. The controller's own log keeps it, so operators
+		// can tell why the webhook couldn't be called.
+		logger = logger.WithValues("dryRunError", fmt.Sprint(checkErr))
+	}
+	logger.Info("Disruption budget doesn't allow the source's eviction yet; waiting in Pending", "reason", reason, "recheckAfter", after)
 	return ctrl.Result{RequeueAfter: after}, false, nil
 }
 
@@ -251,7 +287,8 @@ func waitingForDisruptionBudget(job *pmv1alpha1.PodMigrationJob) bool {
 // webhook answers with a fresh job. A check that keeps failing for another
 // reason, such as an eviction webhook that doesn't support dry runs, times out
 // as a plain Timeout, which falls back to a cold eviction instead of waiting
-// forever.
+// forever. A check deferred because an admission webhook couldn't be called
+// is deferredByEvictionPolicy instead.
 func refusedByDisruptionBudget(job *pmv1alpha1.PodMigrationJob) bool {
 	if job.Status.Phase != pmv1alpha1.PodMigrationJobPhasePending {
 		return false
@@ -259,4 +296,17 @@ func refusedByDisruptionBudget(job *pmv1alpha1.PodMigrationJob) bool {
 	cond := meta.FindStatusCondition(job.Status.Conditions, ConditionDisruptionBudgetChecked)
 	return cond != nil && cond.Status == metav1.ConditionFalse &&
 		(cond.Reason == reasonBudgetExhausted || cond.Reason == reasonMigrationsInFlight)
+}
+
+// deferredByEvictionPolicy reports whether a Pending job's last budget check
+// was deferred because an admission webhook on evictions couldn't be called
+// (#292). Such a job checkpointed nothing either, so it times out as
+// DisruptionPolicyTimeout, which the eviction webhook also answers with a
+// fresh job.
+func deferredByEvictionPolicy(job *pmv1alpha1.PodMigrationJob) bool {
+	if job.Status.Phase != pmv1alpha1.PodMigrationJobPhasePending {
+		return false
+	}
+	cond := meta.FindStatusCondition(job.Status.Conditions, ConditionDisruptionBudgetChecked)
+	return cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == reasonPolicyUnavailable
 }

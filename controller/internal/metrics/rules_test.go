@@ -164,6 +164,7 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 			"failed":                    true,
 			"timeout":                   true,
 			"budget_timeout":            true,
+			"policy_timeout":            true,
 			"fallback":                  true,
 			"succeeded_without_restore": true,
 			"engine_not_registered":     true,
@@ -183,10 +184,11 @@ func TestPrometheusRulesIntegrity(t *testing.T) {
 			"snapshot_gone":      true,
 		},
 		"pod_migration_budget_checks_total:result": {
-			"allowed":          true,
-			"budget_exhausted": true,
-			"in_flight":        true,
-			"check_error":      true,
+			"allowed":            true,
+			"budget_exhausted":   true,
+			"in_flight":          true,
+			"policy_unavailable": true,
+			"check_error":        true,
 		},
 		"pod_migration_source_fence_total:action": {
 			"fenced":   true,
