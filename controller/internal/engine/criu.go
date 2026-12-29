@@ -17,8 +17,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -251,104 +249,27 @@ func (e *CRIU) NamespaceResources(pm *pmv1alpha1.PodMigration) ([]*unstructured.
 	if pm == nil {
 		return nil, errors.New("rendering namespace resources for a nil PodMigration")
 	}
-	location := pm.Spec.Storage.Location
-	bucket, path, err := util.ParseStorageLocation(location)
-	if err != nil {
-		return nil, &StorageLocationError{
-			Location: location,
-			Message:  err.Error(),
-		}
-	}
-	gcs := map[string]interface{}{
-		"bucket": bucket,
-	}
-	if path != "" {
-		gcs["path"] = path
-	}
-
-	group := e.APIGroup()
-	storageConfigName := CRIUPodSnapshotStorageConfigName(pm.Namespace, pm.Name)
-	storageConfig := &unstructured.Unstructured{}
-	storageConfig.SetGroupVersionKind(snapshot.StorageConfigGVK(group))
-	storageConfig.SetName(storageConfigName)
-	storageConfig.SetLabels(map[string]string{
-		OwnerUIDLabel:   string(pm.UID),
-		CRIUPolicyLabel: CRIUName,
+	return renderPodSnapshotNamespaceResources(pm, podSnapshotResourcesSpec{
+		Group:             e.APIGroup(),
+		StorageConfigName: CRIUPodSnapshotStorageConfigName(pm.Namespace, pm.Name),
+		PolicyName:        CRIUPodSnapshotPolicyName(pm.Name),
+		ExtraLabels:       map[string]string{CRIUPolicyLabel: CRIUName},
 	})
-	storageConfig.Object["spec"] = map[string]interface{}{
-		"snapshotStorageConfig": map[string]interface{}{
-			"gcs": gcs,
-		},
-	}
-
-	policy := &unstructured.Unstructured{}
-	policy.SetGroupVersionKind(snapshot.PolicyGVK(group))
-	policy.SetName(CRIUPodSnapshotPolicyName(pm.Name))
-	policy.SetNamespace(pm.Namespace)
-	policy.SetLabels(map[string]string{
-		CRIUPolicyLabel: CRIUName,
-	})
-	policy.Object["spec"] = map[string]interface{}{
-		"storageConfigName": storageConfigName,
-		"selector": map[string]interface{}{
-			"matchExpressions": []interface{}{
-				map[string]interface{}{
-					"key":      migrationEnabledLabel,
-					"operator": "In",
-					"values":   []interface{}{"true"},
-				},
-			},
-		},
-		"triggerConfig": map[string]interface{}{
-			"type":           "manual",
-			"postCheckpoint": "stop",
-		},
-	}
-
-	return []*unstructured.Unstructured{storageConfig, policy}, nil
 }
 
 // OrderRestore implements RestoreOrderer: sets <group>/ps-name to the job's snapshot.
 func (e *CRIU) OrderRestore(pod *corev1.Pod, job *pmv1alpha1.PodMigrationJob) error {
-	if pod == nil || job == nil {
-		return errors.New("ordering a restore needs a pod and a job")
-	}
-	if job.Status.SnapshotRef == "" {
-		return fmt.Errorf("job %s/%s has no snapshot to restore", job.Namespace, job.Name)
-	}
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
-	pod.Annotations[e.RestoreAnnotation()] = job.Status.SnapshotRef
-	return nil
+	return orderRestoreAnnotation(e.RestoreAnnotation(), pod, job)
 }
 
 // OrderColdStartBypass implements RestoreOrderer: sets <group>/ps-name to "".
 func (e *CRIU) OrderColdStartBypass(pod *corev1.Pod) error {
-	if pod == nil {
-		return errors.New("ordering a cold start needs a pod")
-	}
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
-	pod.Annotations[e.RestoreAnnotation()] = ""
-	return nil
+	return orderColdStartBypassAnnotation(e.RestoreAnnotation(), pod)
 }
 
 // InspectRestoreOrder implements RestoreOrderer for <group>/ps-name.
 func (e *CRIU) InspectRestoreOrder(pod *corev1.Pod) (snapshotRef string, coldStartBypass bool, present bool) {
-	if pod == nil || pod.Annotations == nil {
-		return "", false, false
-	}
-	val, exists := pod.Annotations[e.RestoreAnnotation()]
-	if !exists {
-		return "", false, false
-	}
-	trimmed := strings.TrimSpace(val)
-	if trimmed == "" {
-		return "", true, true
-	}
-	return trimmed, false, true
+	return inspectRestoreOrderAnnotation(e.RestoreAnnotation(), pod)
 }
 
 // VerifyRestore implements RestoreVerifier using the CRIU node agent's positive
@@ -410,9 +331,7 @@ func (*CRIU) VerifyRestore(_ context.Context, _ *pmv1alpha1.PodMigrationJob, pod
 // the PodMigration namespace/name for the CRIU engine. The -criu- prefix keeps
 // it distinct from GKE Pod Snapshots even when both engines share an API group.
 func CRIUPodSnapshotStorageConfigName(namespace, name string) string {
-	h := sha256.New()
-	h.Write([]byte(fmt.Sprintf("%s/%s", namespace, name)))
-	return fmt.Sprintf("pssc-criu-%s", hex.EncodeToString(h.Sum(nil))[:16])
+	return podSnapshotStorageConfigName("pssc-criu-", namespace, name)
 }
 
 // CRIUPodSnapshotPolicyName names the CRIU PodSnapshotPolicy of the
