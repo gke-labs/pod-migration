@@ -47,23 +47,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # GitHub clears requested_reviewers once reviews are submitted, so also
-          # skip if a non-author, non-bot reviewer has already left a decisive
-          # review (APPROVED or CHANGES_REQUESTED) before a draft/ready cycle.
-          decisive_review_count="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUMBER/reviews" \
-            | jq --arg author "$PR_AUTHOR" '
-              [.[][]
-               | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")
-               | select((.user.type // "") != "Bot")
-               | select(((.user.login // "") | ascii_downcase) != ($author | ascii_downcase))
-               | select(((.user.login // "") | endswith("[bot]")) | not)
-              ] | length
-            ')"
-          if [ "$decisive_review_count" -gt 0 ]; then
-            echo "PR #$PR_NUMBER already has $decisive_review_count decisive human review(s); skipping auto-assignment."
-            exit 0
-          fi
-
           # Request every active maintainer except the author.  CODEOWNERS may
           # already have requested some of them; requesting them again is a
           # no-op, so this adds to those requests rather than skipping.
@@ -72,11 +55,24 @@ jobs:
           # list when maintainers change): POST .../requested_reviewers rejects
           # the entire request with 422 if any single handle is not a
           # collaborator or has been renamed.
+          maintainers='["bnaylor", "MichelineMedhat", "neomaoo"]'
+
+          # Maintainers who already left a decisive review (APPROVED or
+          # CHANGES_REQUESTED) are not requested again.  Reviews from anyone
+          # outside this list never suppress a request.
+          reviewed="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            | jq -c '[.[][]
+                      | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")
+                      | (.user.login // "") | ascii_downcase] | unique')"
+
           payload="$(jq -n \
             --arg author "$PR_AUTHOR" \
+            --argjson maintainers "$maintainers" \
+            --argjson reviewed "$reviewed" \
             '
-            ["bnaylor", "MichelineMedhat", "neomaoo"]
+            $maintainers
             | map(select(ascii_downcase != ($author | ascii_downcase)))
+            | map(select(ascii_downcase as $h | ($reviewed | index($h)) == null))
             | {reviewers: .}
             ')"
 
